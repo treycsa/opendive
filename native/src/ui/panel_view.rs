@@ -24,6 +24,7 @@ use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
 use crate::steps::{step_place, step_title};
 use crate::ui::assets::icon;
+use crate::voice_language::VoiceLanguageSetting;
 use crate::ui::controls::{
     self, Area, Control, Kind, Listener, back_button, bare_field, group, icon_button, link, mark, pop_up_button, push_button, quiet_button,
     quiet_icon_button, rule, segmented,
@@ -965,6 +966,42 @@ impl PanelView {
                     .px(px(12.))
                     .pb(px(10.))
                     .child(controls::note(settings.microphone.problem().to_owned(), c.danger, s)),
+            );
+        }
+        let language_choices = VoiceLanguageSetting::choices();
+        let language_items: Vec<String> = language_choices.iter().map(|(_, name)| name.clone()).collect();
+        let language_values: Vec<Option<String>> = language_choices.iter().map(|(language, _)| language.clone()).collect();
+        let selected_language = language_choices
+            .iter()
+            .position(|(language, _)| language.as_deref() == settings.voice_language.language());
+        let language_button = pop_up_button(
+            "voice-language",
+            "Transcription language",
+            settings.voice_language.label(),
+            true,
+            s,
+            self.handle("voice-language", cx).as_ref(),
+            &self.provider_area,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let area = this.provider_area.clone();
+            let items = language_items.clone();
+            let values = language_values.clone();
+            this.open_menu(&area, items, selected_language, window, cx, move |panel, index| {
+                if let (Some(settings), Some(language)) = (panel.settings_mut(), values.get(index)) {
+                    settings.voice_language.choose(language.as_deref());
+                }
+            });
+        }));
+        card = card.child(
+            controls::row("Transcription language", Some("Automatic uses your system language".into()), s).child(language_button),
+        );
+        if !settings.voice_language.problem().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.voice_language.problem().to_owned(), c.danger, s)),
             );
         }
         let shortcut = &settings.shortcut;

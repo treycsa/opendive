@@ -25,4 +25,5 @@ pub mod spent;
 pub mod steps;
 pub mod system;
 pub mod tray;
+pub mod voice_language;
 pub mod ui;

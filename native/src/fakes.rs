@@ -86,6 +86,7 @@ pub struct FakeDesktop {
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
+    pub voice_language: RefCell<Option<String>>,
     pub shot: RefCell<Shot>,
     /// The model goals are sent to. Empty when none is set up.
     pub model_name: RefCell<String>,
@@ -127,6 +128,7 @@ impl Default for FakeDesktop {
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
             selected_microphone: RefCell::default(),
+            voice_language: RefCell::default(),
             shot: RefCell::new(shot()),
             model_name: RefCell::new("test-model".to_owned()),
             refusal: RefCell::default(),
@@ -272,6 +274,17 @@ impl Desktop for FakeDesktop {
         }
         *self.selected_microphone.borrow_mut() = microphone.clone();
         Ok(microphone)
+    }
+
+    fn voice_language(&self) -> Option<String> {
+        self.voice_language.borrow().clone()
+    }
+
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String> {
+        self.request(format!("setVoiceLanguage {}", language.unwrap_or("auto")));
+        let language = language.map(str::to_owned);
+        *self.voice_language.borrow_mut() = language.clone();
+        Ok(language)
     }
 
     fn model(&self) -> Result<String, String> {

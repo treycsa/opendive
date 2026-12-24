@@ -57,7 +57,7 @@ Press **Add a model** and pick one that can read a picture.
 
 - Each turn sends your goal, the steps so far and a picture of your main display.
 - Your key and a log of each goal stay on your computer. The log leaves out keys and what was typed.
-- Voice on your computer uses Whisper (60 MB, downloaded once you allow it).
+- Voice on your computer uses Whisper (60 MB, downloaded once you allow it). Choose a transcription language in Settings, or leave it automatic.
 - At start, opendive asks opendive.chat for the newest version. It downloads nothing by itself. A copy from the
   Microsoft Store does not ask: the Store updates it.
 

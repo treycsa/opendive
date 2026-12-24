@@ -167,6 +167,8 @@ pub trait Desktop {
     fn microphones(&self) -> Result<Vec<Microphone>, String>;
     fn microphone(&self) -> Option<Microphone>;
     fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String>;
+    fn voice_language(&self) -> Option<String>;
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String>;
     /// The name of the model that goals are sent to, or why none is set up.
     fn model(&self) -> Result<String, String>;
     /// The setup saved in the app, or nothing when none was.

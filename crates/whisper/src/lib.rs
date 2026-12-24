@@ -19,6 +19,8 @@ pub enum WhisperError {
     Download(String),
     #[error("The voice file could not be read: {0}")]
     File(String),
+    #[error("Whisper does not support the selected language: {0}")]
+    Language(String),
     #[error("Your speech could not be transcribed: {0}")]
     Failed(String),
 }

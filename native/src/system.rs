@@ -145,6 +145,10 @@ impl Folders {
         self.config.join("microphone")
     }
 
+    fn voice_language(&self) -> PathBuf {
+        self.config.join("voice-language")
+    }
+
     fn spent(&self) -> PathBuf {
         self.config.join("spent.json")
     }
@@ -288,8 +292,9 @@ impl SystemDesktop {
     fn start_listening(&self, push_to_talk: Option<Arc<AtomicBool>>) {
         let languages = self.languages.clone();
         let microphone = self.microphone();
+        let language = self.voice_language();
         self.on_a_thread(
-            move |desk| Message::Listened(desk.listen(&languages, microphone.as_ref(), push_to_talk)),
+            move |desk| Message::Listened(desk.listen(&languages, language.as_deref(), microphone.as_ref(), push_to_talk)),
             |broke| Message::Listened(Err(broke)),
         );
     }
@@ -335,6 +340,40 @@ impl Desktop for SystemDesktop {
             match fs::remove_file(self.desk.folders.microphone()) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     Err(format!("Automatic microphone selection could not be saved: {error}"))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn voice_language(&self) -> Option<String> {
+        let path = self.desk.folders.voice_language();
+        let language = fs::read_to_string(&path).ok()?;
+        match Whisper::canonical_language(language.trim()) {
+            Some(language) => Some(language.to_owned()),
+            None => {
+                let _ = fs::remove_file(path);
+                None
+            }
+        }
+    }
+
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String> {
+        if let Some(language) = language {
+            let requested = language.trim();
+            let Some(language) = Whisper::canonical_language(requested) else {
+                return Err(format!("Whisper does not support the language code {requested}."));
+            };
+            let path = self.desk.folders.voice_language();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+            }
+            fs::write(path, language).map_err(|error| format!("The language could not be saved: {error}"))?;
+            Ok(Some(language.to_owned()))
+        } else {
+            match fs::remove_file(self.desk.folders.voice_language()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("Automatic language selection could not be saved: {error}"))
                 }
                 _ => Ok(None),
             }
@@ -649,8 +688,8 @@ impl Desk {
     /// Opens the microphone, which stays open until it is closed. It is refused when what it hears
     /// could not be written down, so nobody speaks for nothing. False when all that is missing is the
     /// voice file.
-    fn listen(&self, languages: &[String], microphone: Option<&Microphone>, push_to_talk: Option<Arc<AtomicBool>>) -> Result<bool, String> {
-        let Some(mut write) = self.writer(languages)? else {
+    fn listen(&self, languages: &[String], language: Option<&str>, microphone: Option<&Microphone>, push_to_talk: Option<Arc<AtomicBool>>) -> Result<bool, String> {
+        let Some(mut write) = self.writer(languages, language)? else {
             return Ok(false);
         };
         let ptt = push_to_talk.is_some();
@@ -736,13 +775,19 @@ impl Desk {
     /// What writes down what is said: the provider's speech model or, where there is none, the one on
     /// this computer. A key lying elsewhere is not used for it without being asked. Nothing when the
     /// one on this computer is needed and has not been downloaded.
-    fn writer(&self, languages: &[String]) -> Result<Option<Writer>, String> {
+    fn writer(
+        &self,
+        languages: &[String],
+        language: Option<&str>,
+    ) -> Result<Option<Writer>, String> {
         let saved = self.saved();
         if let Some(Provider::ChatGpt | Provider::Ollama) = saved.as_ref().map(|settings| settings.provider) {
-            return Ok(self.own_writer(languages));
+            return Ok(self.own_writer(languages, language));
         }
         let unheard = |error: ModelError| failed("writing down speech", &error.into());
-        let model = SpeechModel::over_http(config(saved.as_ref())?).and_then(|model| model.check().map(|()| model));
+        let model = SpeechModel::over_http(config(saved.as_ref())?)
+            .map(|model| model.with_language(language))
+            .and_then(|model| model.check().map(|()| model));
         match model {
             Ok(model) => {
                 let counter = self.counter();
@@ -750,15 +795,16 @@ impl Desk {
                 Ok(Some(Box::new(move |sound| model.words(sound).map_err(unheard))))
             }
             // A server of the person's own that has no speech, or none that was named.
-            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => Ok(self.own_writer(languages)),
+            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => Ok(self.own_writer(languages, language)),
             Err(error) => Err(unheard(error)),
         }
     }
 
     /// The speech model on this computer. Nothing when it has not been downloaded: a file that
     /// cannot be read is as good as none, and downloading it again mends it.
-    fn own_writer(&self, languages: &[String]) -> Option<Writer> {
-        let mut whisper = Whisper::open(&self.folders.voice(), languages).ok()?;
+    fn own_writer(&self, languages: &[String], language: Option<&str>) -> Option<Writer> {
+        let mut whisper =
+            Whisper::open_with_language(&self.folders.voice(), languages, language).ok()?;
         Some(Box::new(move |sound| {
             whisper.words(sound).map_err(|error| {
                 let error = error.to_string();
