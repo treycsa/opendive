@@ -339,6 +339,25 @@ impl Desktop for SystemDesktop {
         open::that_detached(update::DOWNLOADS).map_err(|error| format!("The browser could not be opened: {error}"))
     }
 
+    fn displays(&self) -> Result<Vec<opendive_core::Display>, String> {
+        self.desk.session().displays().map_err(|error| error.to_string())
+    }
+
+    fn selected_display(&self) -> Option<u32> {
+        let session = self.desk.session();
+        let displays = session.displays().ok()?;
+        session
+            .display_id()
+            .or_else(|| displays.iter().find(|display| display.primary).or(displays.first()).map(|display| display.id))
+    }
+
+    fn select_display(&self, id: u32) -> Result<(), String> {
+        self.desk
+            .session()
+            .select_display(id)
+            .map_err(|error| error.to_string())
+    }
+
     fn look(&self) {
         self.on_a_thread(|desk| Message::Looked(desk.look()), |broke| Message::Looked(Err(broke)));
     }

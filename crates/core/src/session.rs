@@ -17,6 +17,8 @@ pub struct Session<S, I> {
     /// The last frame looked at: the one a command's places are on.
     map: Option<FrameMap>,
     scale: Scale,
+    /// A chosen display, or the primary display when none was chosen.
+    display_id: Option<u32>,
 }
 
 impl<S: Screen, I: Input> Session<S, I> {
@@ -26,6 +28,7 @@ impl<S: Screen, I: Input> Session<S, I> {
             executor,
             map: None,
             scale: Scale::default(),
+            display_id: None,
         }
     }
 
@@ -50,14 +53,43 @@ impl<S: Screen, I: Input> Session<S, I> {
         self.executor.set_mode(mode);
     }
 
-    /// A picture of the main display, at most `max_width` wide. Commands that follow point at
+    /// The selected display, or the system's primary display when none was selected.
+    pub fn display_id(&self) -> Option<u32> {
+        self.display_id
+    }
+
+    /// The displays currently connected to the computer.
+    pub fn displays(&self) -> Result<Vec<crate::geometry::Display>, Error> {
+        Ok(self.screen.displays()?)
+    }
+
+    /// Select a display. The next command must use a new picture so coordinates from the old
+    /// display cannot be reused.
+    pub fn select_display(&mut self, id: u32) -> Result<(), Error> {
+        if !self.screen.displays()?.iter().any(|display| display.id == id) {
+            return Err(DesktopError::NoDisplay.into());
+        }
+        self.display_id = Some(id);
+        self.map = None;
+        self.executor.forget_controls();
+        Ok(())
+    }
+
+    /// A picture of the selected display, or the main display by default, at most `max_width`
+    /// wide. Commands that follow point at
     /// places on this picture.
     pub fn look(&mut self, max_width: u32) -> Result<Frame, Error> {
         let displays = self.screen.displays()?;
-        let display = displays
-            .iter()
-            .find(|display| display.primary)
-            .or(displays.first())
+        let display = self
+            .display_id
+            .and_then(|id| displays.iter().find(|display| display.id == id))
+            .or_else(|| {
+                if self.display_id.is_some() {
+                    None
+                } else {
+                    displays.iter().find(|display| display.primary).or(displays.first())
+                }
+            })
             .ok_or(DesktopError::NoDisplay)?;
         let frame = self.screen.capture(display)?.fit_width(max_width);
         self.map = Some(FrameMap {

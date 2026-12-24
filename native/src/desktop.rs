@@ -159,6 +159,12 @@ pub trait Desktop {
     fn ask_update(&self);
     /// Opens the website in the browser, where the newest installer is.
     fn get_update(&self) -> Result<(), String>;
+    /// Displays currently connected to the computer.
+    fn displays(&self) -> Result<Vec<Display>, String>;
+    /// The explicitly selected display, or the primary display by default.
+    fn selected_display(&self) -> Option<u32>;
+    /// Selects a display and invalidates any picture of the previous display.
+    fn select_display(&self, id: u32) -> Result<(), String>;
     /// Takes a picture of the screen. Answered with [`Message::Looked`].
     fn look(&self);
     /// Sends what was written: a command, or a goal in plain words for the model. What happens on
