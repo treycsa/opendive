@@ -106,7 +106,7 @@ impl Input for FakeInput {
 /// A screen with the displays it is given, each a flat grey picture.
 #[derive(Debug, Clone)]
 pub struct FakeScreen {
-    displays: Vec<Display>,
+    displays: Arc<Mutex<Vec<Display>>>,
     /// How many picture pixels one display unit is: 2 on a Retina-like display.
     density: u32,
     captures: Arc<AtomicUsize>,
@@ -126,7 +126,7 @@ impl FakeScreen {
 
     pub fn with_displays(displays: Vec<Display>) -> Self {
         Self {
-            displays,
+            displays: Arc::new(Mutex::new(displays)),
             density: 1,
             captures: Arc::default(),
             broken: Arc::default(),
@@ -148,11 +148,16 @@ impl FakeScreen {
     pub fn break_it(&self) {
         self.broken.store(true, Ordering::SeqCst);
     }
+
+    /// Removes a display, as when it is unplugged.
+    pub fn disconnect(&self, id: u32) {
+        self.displays.lock().unwrap().retain(|display| display.id != id);
+    }
 }
 
 impl Screen for FakeScreen {
     fn displays(&self) -> Result<Vec<Display>, DesktopError> {
-        Ok(self.displays.clone())
+        Ok(self.displays.lock().unwrap().clone())
     }
 
     fn capture(&self, display: &Display) -> Result<Frame, DesktopError> {

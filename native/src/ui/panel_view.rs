@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, Shot, SpeechThreshold, Spot};
+use crate::desktop::{Message, Microphone, Mode, PointerSpeed, NoiseFilter, PhrasePause, Shot, SpeechThreshold, Spot};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -46,6 +46,7 @@ pub struct PanelView {
     /// Where the pop-up buttons were drawn, for their menus.
     provider_area: Area,
     model_area: Area,
+    display_area: Area,
     command: Entity<InputState>,
     key: Entity<InputState>,
     address: Entity<InputState>,
@@ -124,6 +125,7 @@ impl PanelView {
             focus: RefCell::default(),
             provider_area: Area::default(),
             model_area: Area::default(),
+            display_area: Area::default(),
             command,
             key,
             address,
@@ -931,6 +933,33 @@ impl PanelView {
             None => model_row,
         };
         let mut card = group(s).child(model_row);
+        let speed = settings.cursor_speed.speed();
+        let speeds = [
+            (PointerSpeed::Slow, "Slow"),
+            (PointerSpeed::Normal, "Normal"),
+            (PointerSpeed::Fast, "Fast"),
+        ];
+        let focus = ["cursor-speed-slow", "cursor-speed-normal", "cursor-speed-fast"]
+            .into_iter()
+            .map(|id| self.handle(id, cx))
+            .collect();
+        let change = speeds
+            .iter()
+            .map(|&(speed, _)| {
+                self.listener(cx, move |panel| {
+                    if let Some(settings) = panel.settings_mut() {
+                        settings.cursor_speed.choose(speed);
+                    }
+                })
+            })
+            .collect();
+        let speed_picker = segmented("cursor-speed", "Cursor speed", &speeds, speed, true, 150., s, focus, change);
+        let speed_row = controls::row("Cursor speed", Some("How quickly OpenDive moves the pointer".into()), s).child(speed_picker);
+        card = card.child(speed_row);
+        if !settings.cursor_speed.problem().is_empty() {
+            card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(settings.cursor_speed.problem().to_owned(), c.danger, s)));
+        }
+        card = card.child(rule(s));
         let microphone_choices = settings.microphone.choices();
         let microphone_items: Vec<String> = microphone_choices.iter().map(|(_, name)| name.clone()).collect();
         let microphone_values: Vec<Option<Microphone>> = microphone_choices.iter().map(|(device, _)| device.clone()).collect();
@@ -1183,6 +1212,63 @@ impl PanelView {
                     .pb(px(10.))
                     .child(controls::note(settings.log_problem.clone(), c.danger, s)),
             );
+        }
+        if settings.shows_display_picker() {
+            let choices: Vec<(u32, String)> = settings
+                .displays
+                .iter()
+                .map(|display| {
+                    let index = settings.displays.iter().position(|each| each.id == display.id).unwrap_or(0) + 1;
+                    let primary = if display.primary { ", primary" } else { "" };
+                    (
+                        display.id,
+                        format!("Display {index}{primary} · {} × {}", display.size.width, display.size.height),
+                    )
+                })
+                .collect();
+            let selected = settings.selected_display;
+            let shown = choices
+                .iter()
+                .find(|(id, _)| Some(*id) == selected)
+                .map_or_else(|| "Choose display".to_owned(), |(_, label)| label.clone());
+            let button = pop_up_button(
+                "display-list",
+                "Display",
+                shown,
+                !self.panel.busy(),
+                s,
+                self.handle("display-list", cx).as_ref(),
+                &self.display_area,
+            );
+            let selected_index = choices.iter().position(|(id, _)| Some(*id) == selected);
+            card = card.child(rule(s)).child(
+                controls::row("Screen", Some("Choose which display OpenDive watches".into()), s).child(
+                    button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let items: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
+                        let values: Vec<u32> = choices.iter().map(|(id, _)| *id).collect();
+                        let area = this.display_area.clone();
+                        this.open_menu(&area, items, selected_index, window, cx, move |panel, index| {
+                            if let Some(id) = values.get(index) {
+                                panel.select_display(*id);
+                            }
+                        });
+                    })),
+                ),
+            );
+            if !settings.display_problem.is_empty() {
+                card = card.child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(10.))
+                        .child(controls::note(settings.display_problem.clone(), c.danger, s)),
+                );
+            }
+        } else if !settings.display_problem.is_empty() {
+            card = card.child(rule(s)).child(controls::row(
+                "Screen",
+                Some(settings.display_problem.clone().into()),
+                s,
+            ));
         }
         self.page("settings").child(self.header("Settings", cx)).child(card)
     }

@@ -80,6 +80,42 @@ impl Input for SystemInput {
     }
 }
 
+impl SystemInput {
+    /// Moves along a short, smooth path. `cancelled` is checked between steps so stopping a goal
+    /// does not leave the pointer moving through the rest of the requested path.
+    pub fn move_to_at_speed(
+        &mut self,
+        at: Point,
+        duration: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), DesktopError> {
+        if cancelled() {
+            return Ok(());
+        }
+        let mut enigo = connect()?;
+        let (x, y) = enigo.location().map_err(failed)?;
+        glide_for(&mut enigo, Point::new(x, y), at, duration, cancelled)
+    }
+
+    /// Drags at the selected speed, always releasing the mouse button even when the goal stops.
+    pub fn drag_at_speed(
+        &mut self,
+        from: Point,
+        to: Point,
+        duration: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), DesktopError> {
+        if cancelled() {
+            return Ok(());
+        }
+        let mut enigo = connect()?;
+        enigo.button(enigo::Button::Left, Direction::Press).map_err(failed)?;
+        let moved = glide_for(&mut enigo, from, to, duration, cancelled);
+        let released = enigo.button(enigo::Button::Left, Direction::Release).map_err(failed);
+        moved.and(released)
+    }
+}
+
 /// How many moves a drag is made in. A program takes one jump with the button held for a click
 /// that slipped, and a run of small moves for a drag.
 const DRAG_MOVES: i32 = 12;
@@ -95,6 +131,31 @@ fn glide(enigo: &mut Enigo, from: Point, to: Point) -> Result<(), DesktopError> 
         let y = from.y + (to.y - from.y) * step / DRAG_MOVES;
         enigo.move_mouse(x, y, Coordinate::Abs).map_err(failed)?;
         thread::sleep(DRAG_PAUSE);
+    }
+    Ok(())
+}
+
+fn glide_for(
+    enigo: &mut Enigo,
+    from: Point,
+    to: Point,
+    duration: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), DesktopError> {
+    let pause = duration / DRAG_MOVES as u32;
+    for step in 1..=DRAG_MOVES {
+        if cancelled() {
+            return Ok(());
+        }
+        if !pause.is_zero() {
+            thread::sleep(pause);
+        }
+        if cancelled() {
+            return Ok(());
+        }
+        let x = from.x + (to.x - from.x) * step / DRAG_MOVES;
+        let y = from.y + (to.y - from.y) * step / DRAG_MOVES;
+        enigo.move_mouse(x, y, Coordinate::Abs).map_err(failed)?;
     }
     Ok(())
 }

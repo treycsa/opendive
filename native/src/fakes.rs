@@ -12,7 +12,7 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
+    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
     VoicePreferences,
 };
 
@@ -87,7 +87,12 @@ pub struct FakeDesktop {
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
     pub voice_language: RefCell<Option<String>>,
+    pub cursor_speed: Cell<PointerSpeed>,
     pub shot: RefCell<Shot>,
+    /// Displays connected to the test computer.
+    pub displays: RefCell<Vec<Display>>,
+    /// The explicitly selected display, or none when using the system default.
+    pub selected_display: Cell<Option<u32>>,
     /// The model goals are sent to. Empty when none is set up.
     pub model_name: RefCell<String>,
     /// When set, look, send, getting the update and opening the log are refused with this sentence.
@@ -123,13 +128,17 @@ pub struct FakeDesktop {
 
 impl Default for FakeDesktop {
     fn default() -> Self {
+        let display = shot().display;
         Self {
             requests: RefCell::default(),
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
             selected_microphone: RefCell::default(),
             voice_language: RefCell::default(),
+            cursor_speed: Cell::new(PointerSpeed::Normal),
             shot: RefCell::new(shot()),
+            displays: RefCell::new(vec![display]),
+            selected_display: Cell::new(Some(display.id)),
             model_name: RefCell::new("test-model".to_owned()),
             refusal: RefCell::default(),
             saved: RefCell::default(),
@@ -287,6 +296,16 @@ impl Desktop for FakeDesktop {
         Ok(language)
     }
 
+    fn pointer_speed(&self) -> PointerSpeed {
+        self.cursor_speed.get()
+    }
+
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String> {
+        self.request(format!("setPointerSpeed {}", speed.label()));
+        self.cursor_speed.set(speed);
+        Ok(speed)
+    }
+
     fn model(&self) -> Result<String, String> {
         self.request("model");
         let name = self.model_name.borrow();
@@ -433,6 +452,24 @@ impl Desktop for FakeDesktop {
     fn get_update(&self) -> Result<(), String> {
         self.request("getUpdate");
         self.refused().map_or(Ok(()), Err)
+    }
+
+    fn displays(&self) -> Result<Vec<Display>, String> {
+        self.request("displays");
+        Ok(self.displays.borrow().clone())
+    }
+
+    fn selected_display(&self) -> Option<u32> {
+        self.selected_display.get()
+    }
+
+    fn select_display(&self, id: u32) -> Result<(), String> {
+        self.request(format!("selectDisplay {id}"));
+        if !self.displays.borrow().iter().any(|display| display.id == id) {
+            return Err("No display was found.".to_owned());
+        }
+        self.selected_display.set(Some(id));
+        Ok(())
     }
 
     fn look(&self) {

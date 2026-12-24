@@ -21,6 +21,7 @@ With [Ollama](#models), the model and the voice both run on your computer. Nothi
 - [x] Asks for your **Yes** before it sends, buys, deletes, installs or closes something
 - [x] Change your mind while it works, or press Esc to stop it
 - [x] Waits while you move the mouse
+- [x] Choose how quickly its cursor moves, so you can follow each step
 - [x] Dry-run, to only see where it would act
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says

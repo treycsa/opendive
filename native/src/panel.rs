@@ -10,6 +10,7 @@ use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 use crate::desktop::{
     Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
+use crate::cursor_speed::CursorSpeedSetting;
 use crate::model_settings::{Done, ModelSettings};
 use crate::microphone::MicrophoneSetting;
 use crate::shortcut::{KeyPress, PushToTalkSetting, ShortcutSetting};
@@ -143,8 +144,25 @@ pub struct SettingsView {
     pub voice_preferences: VoicePreferences,
     pub voice_preferences_problem: String,
     pub push_to_talk: PushToTalkSetting,
+    pub cursor_speed: CursorSpeedSetting,
+    /// Displays that can be selected for screen pictures.
+    pub displays: Vec<crate::desktop::Display>,
+    /// The display used by new screen pictures.
+    pub selected_display: Option<u32>,
+    /// Why the display list could not be read.
+    pub display_problem: String,
     /// Why the log could not be opened.
     pub log_problem: String,
+}
+
+impl SettingsView {
+    /// Whether the display picker is useful: there is a choice, or the selected display vanished.
+    pub fn shows_display_picker(&self) -> bool {
+        self.displays.len() > 1
+            || self
+                .selected_display
+                .is_some_and(|selected| !self.displays.iter().any(|display| display.id == selected))
+    }
 }
 
 /// How many of the microphone's levels are kept to be drawn: the last few seconds.
@@ -256,6 +274,10 @@ impl Panel {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy || self.looking
     }
 
     /// The mode cannot change under a goal that is being worked on.
@@ -976,6 +998,32 @@ impl Panel {
         }
     }
 
+    /// Selects the display used for future pictures. Existing coordinates and the old picture are
+    /// discarded before a fresh picture is requested.
+    pub fn select_display(&mut self, id: u32) {
+        if self.busy || self.page() != Some(Page::Settings) {
+            return;
+        }
+        let result = self.desktop.select_display(id);
+        let Some(settings) = self.settings.as_mut() else { return };
+        let selected = match result {
+            Ok(()) => {
+                settings.selected_display = Some(id);
+                settings.display_problem.clear();
+                true
+            }
+            Err(failure) => {
+                settings.display_problem = message_of(&failure);
+                false
+            }
+        };
+        if selected {
+            self.shot = None;
+            self.aim = None;
+            self.look();
+        }
+    }
+
     /// "Version 0.2.0 is out": the website opens, where the installer is.
     pub fn get_update(&mut self) {
         if let Err(failure) = self.desktop.get_update() {
@@ -1055,14 +1103,31 @@ impl Panel {
         if now == before {
             return;
         }
-        self.settings = (now == Some(Page::Settings)).then(|| SettingsView {
-            microphone: MicrophoneSetting::new(Rc::clone(&self.desktop)),
-            voice_language: VoiceLanguageSetting::new(Rc::clone(&self.desktop)),
-            shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
-            voice_preferences: self.desktop.voice_preferences(),
-            voice_preferences_problem: String::new(),
-            push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
-            log_problem: String::new(),
+        self.settings = (now == Some(Page::Settings)).then(|| {
+            let (displays, mut display_problem) = self
+                .desktop
+                .displays()
+                .map(|displays| (displays, String::new()))
+                .unwrap_or_else(|failure| (Vec::new(), message_of(&failure)));
+            let selected_display = self.desktop.selected_display();
+            if display_problem.is_empty()
+                && selected_display.is_some_and(|id| !displays.iter().any(|display| display.id == id))
+            {
+                display_problem = "The selected display is no longer connected.".to_owned();
+            }
+            SettingsView {
+                cursor_speed: CursorSpeedSetting::new(Rc::clone(&self.desktop)),
+                shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
+                microphone: MicrophoneSetting::new(Rc::clone(&self.desktop)),
+                voice_language: VoiceLanguageSetting::new(Rc::clone(&self.desktop)),
+                voice_preferences: self.desktop.voice_preferences(),
+                voice_preferences_problem: String::new(),
+                push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
+                displays,
+                selected_display,
+                display_problem,
+                log_problem: String::new(),
+            }
         });
         self.model_settings = (now == Some(Page::Model)).then(|| ModelSettings::new(Rc::clone(&self.desktop)));
     }
