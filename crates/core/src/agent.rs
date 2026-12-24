@@ -64,7 +64,8 @@ impl Stop {
         self.0.load(Ordering::SeqCst)
     }
 
-    fn clear(&self) {
+    /// Reset a completed run's stop before dispatching the next manual command or task.
+    pub fn clear(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }

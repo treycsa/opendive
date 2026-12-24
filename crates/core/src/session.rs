@@ -76,8 +76,7 @@ impl<S: Screen, I: Input> Session<S, I> {
     }
 
     /// A picture of the selected display, or the main display by default, at most `max_width`
-    /// wide. Commands that follow point at
-    /// places on this picture.
+    /// wide. Commands that follow point at places on this picture.
     pub fn look(&mut self, max_width: u32) -> Result<Frame, Error> {
         let frame = self.peek(max_width)?;
         self.map = Some(FrameMap {

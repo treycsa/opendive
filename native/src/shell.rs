@@ -169,6 +169,11 @@ impl Shell {
                 }
                 self.tell(message, cx);
             }
+            Signal::Recording(id, message) => {
+                if self.desktop.current_recording(id) {
+                    self.tell(message, cx);
+                }
+            }
             Signal::Step(step) => {
                 if let Some(overlay) = self.overlay {
                     let _ = overlay.update(cx, |view, _, cx| view.step(step, cx));
@@ -191,6 +196,8 @@ impl Shell {
             }
             Signal::Key(Pressed::Stop) | Signal::Choose(Choice::Stop) => self.desktop.ask_to_stop(),
             Signal::Key(Pressed::Summon) => self.toggle(false, cx),
+            Signal::Key(Pressed::TalkDown) if self.desktop.holding_talk() => {}
+            Signal::Key(Pressed::TalkUp) if !self.desktop.holding_talk() => {}
             Signal::Key(Pressed::TalkDown) => {
                 self.show(cx);
                 self.tell(Message::Progress(crate::desktop::Progress::PushToTalkDown), cx);

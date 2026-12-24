@@ -7,8 +7,8 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -152,8 +152,13 @@ impl Keys {
         if self.push_to_talk.get().is_some_and(|old| old.shortcut == shortcut && !old.taken) {
             return Ok(self.push_to_talk());
         }
-        let manager = self.manager.as_ref().ok_or_else(|| "Global shortcuts are unavailable.".to_owned())?;
-        manager.register(shortcut).map_err(|_| "Another app is using those keys.".to_owned())?;
+        let manager = self
+            .manager
+            .as_ref()
+            .ok_or_else(|| "Global shortcuts are unavailable.".to_owned())?;
+        manager
+            .register(shortcut)
+            .map_err(|_| "Another app is using those keys.".to_owned())?;
         let old = self.push_to_talk.get();
         let old_id = old.filter(|old| !old.taken).map_or(0, |old| old.shortcut.id());
         self.push_to_talk_id.store(shortcut.id(), Ordering::Relaxed);
@@ -174,6 +179,9 @@ impl Keys {
     /// saved, so a refusal leaves everything as it was.
     pub fn change(&self, keys: Option<&str>) -> Result<Summon, String> {
         let shortcut = keys.map_or_else(|| Ok(usual()), |keys| read(keys, MAC))?;
+        if self.push_to_talk.get().is_some_and(|ptt| ptt.shortcut == shortcut) {
+            return Err("Choose a shortcut different from Push to talk.".to_owned());
+        }
         let old = self.chosen.get();
         if shortcut == old.shortcut && !old.taken {
             return Ok(old.shown());

@@ -7,12 +7,12 @@ use std::rc::Rc;
 
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
+use crate::cursor_speed::CursorSpeedSetting;
 use crate::desktop::{
     Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
-use crate::cursor_speed::CursorSpeedSetting;
-use crate::model_settings::{Done, ModelSettings};
 use crate::microphone::MicrophoneSetting;
+use crate::model_settings::{Done, ModelSettings};
 use crate::shortcut::{KeyPress, PushToTalkSetting, ShortcutSetting};
 use crate::spent::spent_text;
 use crate::steps::{step_place, step_title};
@@ -448,25 +448,33 @@ impl Panel {
     }
 
     pub fn set_speech_threshold(&mut self, value: SpeechThreshold) {
-        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else { return };
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
         settings.activity.threshold = value;
         self.save_voice_preferences(settings);
     }
 
     pub fn set_noise_filter(&mut self, value: NoiseFilter) {
-        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else { return };
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
         settings.activity.noise_filter = value;
         self.save_voice_preferences(settings);
     }
 
     pub fn set_phrase_pause(&mut self, value: PhrasePause) {
-        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else { return };
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
         settings.activity.pause = value;
         self.save_voice_preferences(settings);
     }
 
     pub fn set_review_transcript(&mut self, value: bool) {
-        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else { return };
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
         settings.review_transcript = value;
         self.save_voice_preferences(settings);
     }
@@ -567,7 +575,7 @@ impl Panel {
                 self.waiting = false;
                 self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
                 self.entries.push(Entry::Note {
-                    text: "The screen changed; looking again.".to_owned(),
+                    text: "The screen changed. Looking again.".to_owned(),
                     about: None,
                 });
             }
@@ -576,7 +584,7 @@ impl Panel {
                 self.waiting = false;
                 self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
                 self.entries.push(Entry::Note {
-                    text: "Direction updated; rethinking the next step.".to_owned(),
+                    text: "Direction updated. Checking the next step.".to_owned(),
                     about: None,
                 });
             }
@@ -1019,7 +1027,7 @@ impl Panel {
     /// Selects the display used for future pictures. Existing coordinates and the old picture are
     /// discarded before a fresh picture is requested.
     pub fn select_display(&mut self, id: u32) {
-        if self.busy || self.page() != Some(Page::Settings) {
+        if self.busy() || self.page() != Some(Page::Settings) {
             return;
         }
         let result = self.desktop.select_display(id);
@@ -1128,9 +1136,7 @@ impl Panel {
                 .map(|displays| (displays, String::new()))
                 .unwrap_or_else(|failure| (Vec::new(), message_of(&failure)));
             let selected_display = self.desktop.selected_display();
-            if display_problem.is_empty()
-                && selected_display.is_some_and(|id| !displays.iter().any(|display| display.id == id))
-            {
+            if display_problem.is_empty() && selected_display.is_some_and(|id| !displays.iter().any(|display| display.id == id)) {
                 display_problem = "The selected display is no longer connected.".to_owned();
             }
             SettingsView {
