@@ -260,7 +260,8 @@ fn the_settings_open_the_model_and_back_goes_one_page_at_a_time(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn the_shortcut_button_waits_for_keys_and_takes_them(cx: &mut TestAppContext) {
-    let shown = show(FakeDesktop::default(), cx);
+    // Tall enough for the whole settings page: the shortcut button is below the fold at the usual size.
+    let shown = show_at(FakeDesktop::default(), 400., 2000., cx);
     shown.desktop.open(Opening::Settings);
     shown.settle(cx);
 
@@ -277,7 +278,8 @@ fn the_shortcut_button_waits_for_keys_and_takes_them(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_log_is_opened_from_the_settings(cx: &mut TestAppContext) {
-    let shown = show(FakeDesktop::default(), cx);
+    // Tall enough for the whole settings page: the log button is at the bottom, below the fold.
+    let shown = show_at(FakeDesktop::default(), 400., 3000., cx);
     shown.desktop.open(Opening::Settings);
     shown.settle(cx);
 
