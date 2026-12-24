@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Mode, Shot, Spot};
+use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechThreshold, Spot};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -31,6 +31,7 @@ use crate::ui::controls::{
 use crate::ui::keys::{Held, let_go, modifier, press_of};
 use crate::ui::menus::{Minimize, Zoom};
 use crate::ui::theme::{FONT, Platform, Style};
+use crate::voice_language::VoiceLanguageSetting;
 use opendive_core::Command;
 
 /// When the panel last lost the keyboard, for the tray icon: see [`crate::place::JUST_LEFT`].
@@ -44,7 +45,10 @@ pub struct PanelView {
     focus: RefCell<HashMap<SharedString, FocusHandle>>,
     /// Where the pop-up buttons were drawn, for their menus.
     provider_area: Area,
+    microphone_area: Area,
+    language_area: Area,
     model_area: Area,
+    display_area: Area,
     command: Entity<InputState>,
     key: Entity<InputState>,
     address: Entity<InputState>,
@@ -108,6 +112,7 @@ impl PanelView {
                     this.left.set(Some(Instant::now()));
                     if let Some(settings) = this.panel.settings_mut() {
                         settings.shortcut.blur();
+                        settings.push_to_talk.blur();
                     }
                     cx.notify();
                 }
@@ -121,7 +126,10 @@ impl PanelView {
             style,
             focus: RefCell::default(),
             provider_area: Area::default(),
+            microphone_area: Area::default(),
+            language_area: Area::default(),
             model_area: Area::default(),
+            display_area: Area::default(),
             command,
             key,
             address,
@@ -253,6 +261,13 @@ impl PanelView {
             cx.stop_propagation();
             return self.after(window, cx);
         }
+        if let Some(settings) = self.panel.settings_mut()
+            && settings.push_to_talk.recording()
+        {
+            settings.push_to_talk.key_down(&press);
+            cx.stop_propagation();
+            return self.after(window, cx);
+        }
         let alone = !press.ctrl && !press.shift && !press.alt && !press.meta;
         if press.code == "Space" && press.ctrl && !press.shift && !press.alt && !press.meta {
             cx.stop_propagation();
@@ -278,8 +293,16 @@ impl PanelView {
         if let Some(settings) = self.panel.settings_mut()
             && settings.shortcut.recording()
         {
-            for name in gone {
+            for name in gone.iter().copied() {
                 settings.shortcut.key_up(&modifier(name, now));
+            }
+            self.after(window, cx);
+        }
+        if let Some(settings) = self.panel.settings_mut()
+            && settings.push_to_talk.recording()
+        {
+            for name in gone {
+                settings.push_to_talk.key_up(&modifier(name, now));
             }
             self.after(window, cx);
         }
@@ -914,6 +937,163 @@ impl PanelView {
             None => model_row,
         };
         let mut card = group(s).child(model_row);
+        if settings.shows_display_picker() {
+            let choices: Vec<(u32, String)> = settings
+                .displays
+                .iter()
+                .map(|display| {
+                    let index = settings.displays.iter().position(|each| each.id == display.id).unwrap_or(0) + 1;
+                    let primary = if display.primary { ", primary" } else { "" };
+                    (
+                        display.id,
+                        format!("Display {index}{primary} · {} × {}", display.size.width, display.size.height),
+                    )
+                })
+                .collect();
+            let selected = settings.selected_display;
+            let shown = choices
+                .iter()
+                .find(|(id, _)| Some(*id) == selected)
+                .map_or_else(|| "Choose display".to_owned(), |(_, label)| label.clone());
+            let button = pop_up_button(
+                "display-list",
+                "Display",
+                shown,
+                !self.panel.busy(),
+                s,
+                self.handle("display-list", cx).as_ref(),
+                &self.display_area,
+            );
+            let selected_index = choices.iter().position(|(id, _)| Some(*id) == selected);
+            card = card.child(rule(s)).child(
+                controls::row("Screen", Some("Choose which display OpenDive watches".into()), s).child(button.on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let items: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
+                        let values: Vec<u32> = choices.iter().map(|(id, _)| *id).collect();
+                        let area = this.display_area.clone();
+                        this.open_menu(&area, items, selected_index, window, cx, move |panel, index| {
+                            if let Some(id) = values.get(index) {
+                                panel.select_display(*id);
+                            }
+                        });
+                    },
+                ))),
+            );
+            if !settings.display_problem.is_empty() {
+                card = card.child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(10.))
+                        .child(controls::note(settings.display_problem.clone(), c.danger, s)),
+                );
+            }
+        } else if !settings.display_problem.is_empty() {
+            card = card
+                .child(rule(s))
+                .child(controls::row("Screen", Some(settings.display_problem.clone().into()), s));
+        }
+        let speed = settings.cursor_speed.speed();
+        let speeds = [
+            (PointerSpeed::Slow, "Slow"),
+            (PointerSpeed::Normal, "Normal"),
+            (PointerSpeed::Fast, "Fast"),
+        ];
+        let focus = ["cursor-speed-slow", "cursor-speed-normal", "cursor-speed-fast"]
+            .into_iter()
+            .map(|id| self.handle(id, cx))
+            .collect();
+        let change = speeds
+            .iter()
+            .map(|&(speed, _)| {
+                self.listener(cx, move |panel| {
+                    if let Some(settings) = panel.settings_mut() {
+                        settings.cursor_speed.choose(speed);
+                    }
+                })
+            })
+            .collect();
+        let speed_picker = segmented("cursor-speed", "Cursor speed", &speeds, speed, true, 150., s, focus, change);
+        let speed_row = controls::row("Cursor speed", Some("How quickly OpenDive moves the pointer".into()), s).child(speed_picker);
+        card = card.child(rule(s)).child(speed_row);
+        if !settings.cursor_speed.problem().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.cursor_speed.problem().to_owned(), c.danger, s)),
+            );
+        }
+        card = card.child(rule(s));
+        let microphone_choices = settings.microphone.choices();
+        let microphone_items: Vec<String> = microphone_choices.iter().map(|(_, name)| name.clone()).collect();
+        let microphone_values: Vec<Option<Microphone>> = microphone_choices.iter().map(|(device, _)| device.clone()).collect();
+        let selected_microphone = microphone_choices
+            .iter()
+            .position(|(device, _)| device.as_ref() == settings.microphone.selected());
+        let microphone_button = pop_up_button(
+            "microphone",
+            "Microphone",
+            settings.microphone.label(),
+            true,
+            s,
+            self.handle("microphone", cx).as_ref(),
+            &self.microphone_area,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let area = this.microphone_area.clone();
+            let items = microphone_items.clone();
+            let values = microphone_values.clone();
+            this.open_menu(&area, items, selected_microphone, window, cx, move |panel, index| {
+                if let Some(settings) = panel.settings_mut() {
+                    let microphone = values.get(index).and_then(|microphone| microphone.as_ref()).cloned();
+                    settings.microphone.choose(microphone);
+                }
+            });
+        }));
+        card = card.child(controls::row("Microphone", Some("Used from the next recording.".into()), s).child(microphone_button));
+        if !settings.microphone.problem().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.microphone.problem().to_owned(), c.danger, s)),
+            );
+        }
+        let language_choices = VoiceLanguageSetting::choices();
+        let language_items: Vec<String> = language_choices.iter().map(|(_, name)| name.clone()).collect();
+        let language_values: Vec<Option<String>> = language_choices.iter().map(|(language, _)| language.clone()).collect();
+        let selected_language = language_choices
+            .iter()
+            .position(|(language, _)| language.as_deref() == settings.voice_language.language());
+        let language_button = pop_up_button(
+            "voice-language",
+            "Transcription language",
+            settings.voice_language.label(),
+            true,
+            s,
+            self.handle("voice-language", cx).as_ref(),
+            &self.language_area,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let area = this.language_area.clone();
+            let items = language_items.clone();
+            let values = language_values.clone();
+            this.open_menu(&area, items, selected_language, window, cx, move |panel, index| {
+                if let (Some(settings), Some(language)) = (panel.settings_mut(), values.get(index)) {
+                    settings.voice_language.choose(language.as_deref());
+                }
+            });
+        }));
+        card = card
+            .child(rule(s))
+            .child(controls::row("Language", Some("Applies to the next recording.".into()), s).child(language_button));
+        if !settings.voice_language.problem().is_empty() {
+            card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                settings.voice_language.problem().to_owned(),
+                c.danger,
+                s,
+            )));
+        }
         let shortcut = &settings.shortcut;
         if shortcut.shown() {
             let mut row = controls::row("Shortcut", Some("Shows or hides Opendive".into()), s);
@@ -954,6 +1134,157 @@ impl PanelView {
                         .child(controls::note(shortcut.note().to_owned(), c.danger, s)),
                 );
             }
+        }
+        let threshold_options = [
+            (SpeechThreshold::Quiet, "Soft"),
+            (SpeechThreshold::Normal, "Normal"),
+            (SpeechThreshold::Loud, "Loud"),
+        ];
+        let threshold = segmented(
+            "speech-threshold",
+            "Minimum voice level",
+            &threshold_options,
+            settings.voice_preferences.activity.threshold,
+            true,
+            160.,
+            s,
+            (0..threshold_options.len())
+                .map(|index| self.handle(format!("speech-threshold-{index}"), cx))
+                .collect(),
+            threshold_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_speech_threshold(value))
+                })
+                .collect(),
+        );
+        let noise_options = [
+            (NoiseFilter::Less, "Light"),
+            (NoiseFilter::Balanced, "Balanced"),
+            (NoiseFilter::More, "Strong"),
+        ];
+        let noise = segmented(
+            "noise-filter",
+            "Background noise filter",
+            &noise_options,
+            settings.voice_preferences.activity.noise_filter,
+            true,
+            160.,
+            s,
+            (0..noise_options.len())
+                .map(|index| self.handle(format!("noise-filter-{index}"), cx))
+                .collect(),
+            noise_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_noise_filter(value))
+                })
+                .collect(),
+        );
+        let pause_options = [
+            (PhrasePause::Short, "0.5 s"),
+            (PhrasePause::Normal, "0.9 s"),
+            (PhrasePause::Long, "1.4 s"),
+        ];
+        let pause = segmented(
+            "phrase-pause",
+            "Pause before send",
+            &pause_options,
+            settings.voice_preferences.activity.pause,
+            true,
+            160.,
+            s,
+            (0..pause_options.len())
+                .map(|index| self.handle(format!("phrase-pause-{index}"), cx))
+                .collect(),
+            pause_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_phrase_pause(value))
+                })
+                .collect(),
+        );
+        let review_options = [(true, "Review first"), (false, "Send now")];
+        let review = segmented(
+            "voice-transcript-review",
+            "Voice transcript handling",
+            &review_options,
+            settings.voice_preferences.review_transcript,
+            true,
+            160.,
+            s,
+            (0..review_options.len())
+                .map(|index| self.handle(format!("voice-transcript-review-{index}"), cx))
+                .collect(),
+            review_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_review_transcript(value))
+                })
+                .collect(),
+        );
+        card = card
+            .child(rule(s))
+            .child(controls::row("Voice activity", Some("Applies next time you open Talk.".into()), s))
+            .child(controls::row("Voice level", Some("Accept softer speech or filter quiet sounds.".into()), s).child(threshold))
+            .child(controls::row("Noise filter", Some("Stronger settings reduce steady background noise.".into()), s).child(noise))
+            .child(controls::row("End pause", Some("Wait for quiet before sending the phrase.".into()), s).child(pause))
+            .child(controls::row("Talk transcripts", Some("Push to talk always opens a draft.".into()), s).child(review));
+        if !settings.voice_preferences_problem.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.voice_preferences_problem.clone(), c.danger, s)),
+            );
+        }
+        let push_to_talk = &settings.push_to_talk;
+        let mut row = controls::row("Push to talk", Some("Hold to record, then release to review.".into()), s);
+        if push_to_talk.offers_disable() {
+            row = row.child(
+                push_button(
+                    "disable-push-to-talk",
+                    "Disable",
+                    Kind::Plain,
+                    true,
+                    s,
+                    self.handle("disable-push-to-talk", cx).as_ref(),
+                )
+                .on_click(self.on(cx, |panel| {
+                    if let Some(settings) = panel.settings_mut() {
+                        settings.push_to_talk.disable();
+                    }
+                })),
+            );
+        }
+        row = row.child(
+            push_button(
+                "push-to-talk",
+                push_to_talk.button(),
+                Kind::Plain,
+                true,
+                s,
+                self.handle("push-to-talk", cx).as_ref(),
+            )
+            .aria_description("Press, then the keys to hold while recording")
+            .on_click(self.on(cx, |panel| {
+                if let Some(settings) = panel.settings_mut() {
+                    settings.push_to_talk.press();
+                }
+            })),
+        );
+        card = card.child(rule(s)).child(row);
+        if !push_to_talk.note().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(push_to_talk.note().to_owned(), c.danger, s)),
+            );
         }
         // The folder is opened where the system shows files: named as the system names it.
         let open = if s.platform == Platform::Mac {
@@ -1473,7 +1804,10 @@ fn entry_line(entry: &Entry, now: bool, s: Style) -> (String, Node, gpui_kit::An
         ),
         Entry::Draft(text) => (
             format!("Model: {text}"),
-            Node::Step { color: c.tertiary, done: false },
+            Node::Step {
+                color: c.tertiary,
+                done: false,
+            },
             div()
                 .min_w_0()
                 .flex_1()

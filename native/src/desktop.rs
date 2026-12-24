@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-pub use opendive_core::{Display, Ending, Mode, Point, Size, Spot, Step};
+use serde::{Deserialize, Serialize};
+
+pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, Spot, SpeechThreshold, Step};
+pub use opendive_platform::InputDevice as Microphone;
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
 pub use opendive_model::{Provider, Spent};
@@ -29,6 +32,15 @@ pub struct Shot {
     /// The picture, as a JPEG.
     pub preview: Arc<[u8]>,
     pub took_ms: u64,
+}
+
+/// Voice input behavior saved on this computer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoicePreferences {
+    pub activity: PhraseSettings,
+    /// When true, recognized words go into the composer for review and editing before submission.
+    pub review_transcript: bool,
 }
 
 /// The setup saved in the app. The key itself never comes back: only how it ends, or nothing for
@@ -60,6 +72,57 @@ pub struct Summon {
     pub usual: bool,
 }
 
+/// A separate global key that records while held and transcribes on release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushToTalk {
+    pub keys: String,
+    /// Another program holds it, so it cannot start recording.
+    pub taken: bool,
+}
+
+/// How long the agent takes to move the pointer between two points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerSpeed {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+impl PointerSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slow => "Slow",
+            Self::Normal => "Normal",
+            Self::Fast => "Fast",
+        }
+    }
+
+    pub fn milliseconds(self) -> u64 {
+        match self {
+            Self::Slow => 500,
+            Self::Normal => 180,
+            Self::Fast => 60,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Slow => 0,
+            Self::Normal => 1,
+            Self::Fast => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Slow,
+            2 => Self::Fast,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// What the panel is shown with, from the shortcut or the tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
@@ -76,8 +139,18 @@ pub enum Progress {
     Asking { turn: usize, esc: bool },
     /// Provisional text from the model, shown while its answer is still being generated.
     TextDelta(String),
-    /// The model has finished its answer; provisional text can be removed before steps are shown.
+    /// The provisional reply is over; its draft can be removed before the answer is handled.
     Replied,
+    /// A global push-to-talk key was pressed.
+    PushToTalkDown,
+    /// A global push-to-talk key was released; transcription is running.
+    PushToTalkUp,
+    /// Push-to-talk transcription has finished or its startup was cancelled.
+    PushToTalkStopped,
+    /// The mouse or desktop changed, so the provisional answer was discarded and a fresh screen will be asked about.
+    Retrying,
+    /// The person added a direction, so the provisional answer was discarded and the task will be re-asked.
+    Redirected,
     /// A command, carried out or in dry-run only shown.
     Step(Step),
     /// A line the model wrote that could not be carried out.
@@ -95,6 +168,8 @@ pub enum Progress {
     Writing,
     /// What was said, written down. Empty when no words were in it.
     Heard(String),
+    /// What push-to-talk wrote down, left in the command box for review.
+    PushToTalkHeard(String),
     /// What was said could not be written down, with why.
     Unheard(String),
     /// How loud the open microphone was, from 0 to 1, for each twentieth of a second since it was
@@ -136,10 +211,25 @@ pub enum Message {
 pub trait Desktop {
     fn mode(&self) -> Mode;
     fn set_mode(&self, mode: Mode) -> Result<(), String>;
+    fn microphones(&self) -> Result<Vec<Microphone>, String>;
+    fn microphone(&self) -> Option<Microphone>;
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String>;
+    fn voice_language(&self) -> Option<String>;
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String>;
+    fn pointer_speed(&self) -> PointerSpeed;
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String>;
     /// The name of the model that goals are sent to, or why none is set up.
     fn model(&self) -> Result<String, String>;
     /// The setup saved in the app, or nothing when none was.
     fn settings(&self) -> Option<Saved>;
+    /// Voice input preferences, with defaults when none were saved.
+    fn voice_preferences(&self) -> VoicePreferences {
+        VoicePreferences::default()
+    }
+    /// Saves voice input preferences.
+    fn save_voice_preferences(&self, _settings: VoicePreferences) -> Result<(), String> {
+        Ok(())
+    }
     /// Saves a setup, or says why it was not saved.
     fn save_settings(&self, change: Change) -> Result<(), String>;
     /// Deletes the saved setup, key and all.
@@ -153,12 +243,22 @@ pub trait Desktop {
     /// Changes the shortcut at once, to keys such as "ctrl+shift+Space" or, with nothing, the usual
     /// ones. When they cannot be used, says why, and the old ones still work.
     fn set_shortcut(&self, keys: Option<&str>) -> Result<Summon, String>;
+    /// The optional push-to-talk key. Nothing when the feature is disabled.
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String>;
+    /// Registers or disables the push-to-talk key.
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String>;
     /// Everything spent through the app on this computer.
     fn spent(&self) -> Spent;
     /// Asks whether a newer version is out. Answered with [`Message::Newer`].
     fn ask_update(&self);
     /// Opens the website in the browser, where the newest installer is.
     fn get_update(&self) -> Result<(), String>;
+    /// Displays currently connected to the computer.
+    fn displays(&self) -> Result<Vec<Display>, String>;
+    /// The explicitly selected display, or the primary display by default.
+    fn selected_display(&self) -> Option<u32>;
+    /// Selects a display and invalidates any picture of the previous display.
+    fn select_display(&self, id: u32) -> Result<(), String>;
     /// Takes a picture of the screen. Answered with [`Message::Looked`].
     fn look(&self);
     /// Sends what was written: a command, or a goal in plain words for the model. What happens on
@@ -174,6 +274,10 @@ pub trait Desktop {
     /// [`Message::Listened`]: false, and it stays closed, when the voice file must be downloaded
     /// first. Reading the speech model off the disk takes a moment, so the window does not wait.
     fn listen(&self);
+    /// Begins a recording tied to the configured global push-to-talk key.
+    fn push_to_talk_down(&self);
+    /// Ends a push-to-talk recording and starts transcription.
+    fn push_to_talk_up(&self);
     /// Downloads the voice file. How far it is comes as progress, and the end as [`Message::Voice`].
     fn get_voice(&self);
     fn cancel_voice(&self);

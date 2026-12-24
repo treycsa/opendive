@@ -163,6 +163,25 @@ impl Config {
     pub fn key(&self) -> Option<&str> {
         self.key.as_deref()
     }
+
+    /// Whether this is an explicitly selected OpenAI Realtime model with image input.
+    pub fn is_realtime_vision(&self) -> bool {
+        self.provider == Provider::OpenAi
+            && matches!(
+                self.model.as_str(),
+                "gpt-realtime" | "gpt-realtime-2" | "gpt-realtime-2.1" | "gpt-realtime-2.1-mini"
+            )
+    }
+
+    /// OpenAI's WebSocket endpoint for the selected Realtime model.
+    pub(crate) fn realtime_url(&self) -> Option<String> {
+        if !self.is_realtime_vision() {
+            return None;
+        }
+        let mut url = url::Url::parse("wss://api.openai.com/v1/realtime").ok()?;
+        url.query_pairs_mut().append_pair("model", &self.model);
+        Some(url.into())
+    }
 }
 
 /// The key is never printed, in a log or an error.

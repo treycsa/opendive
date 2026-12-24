@@ -77,6 +77,49 @@ fn it_looks_at_the_main_display() {
 }
 
 #[test]
+fn selecting_a_display_uses_its_frame_and_clears_old_coordinates() {
+    let side = Display {
+        id: 7,
+        origin: Point::new(-1280, 0),
+        size: Size::new(1280, 720),
+        primary: false,
+    };
+    let main = Display {
+        id: 8,
+        origin: Point::new(0, 0),
+        size: Size::new(1920, 1080),
+        primary: true,
+    };
+    let input = FakeInput::new();
+    let mut session = session(&FakeScreen::with_displays(vec![side, main]), &input);
+    session.look(1280).unwrap();
+
+    session.select_display(side.id).unwrap();
+
+    assert_eq!(session.plan("click 1 1"), Err(Error::NoFrame));
+    assert_eq!(session.look(1280).unwrap().display(), side);
+    session.set_mode(Mode::Drive);
+    session.act("move 1 1").unwrap();
+    assert_eq!(input.sent(), [Sent::Move(Point::new(-1279, 1))]);
+}
+
+#[test]
+fn a_selected_display_that_was_unplugged_is_not_replaced_silently() {
+    let side = Display {
+        id: 7,
+        origin: Point::new(-1280, 0),
+        size: Size::new(1280, 720),
+        primary: false,
+    };
+    let screen = FakeScreen::with_displays(vec![side]);
+    let mut session = session(&screen, &FakeInput::new());
+    session.select_display(side.id).unwrap();
+    screen.disconnect(side.id);
+
+    assert_eq!(session.look(1280), Err(Error::Desktop(DesktopError::NoDisplay)));
+}
+
+#[test]
 fn with_no_main_display_it_looks_at_the_first() {
     let only = Display {
         id: 7,

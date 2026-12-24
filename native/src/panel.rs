@@ -7,11 +7,16 @@ use std::rc::Rc;
 
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
-use crate::desktop::{Desktop, Message, Opening, Progress, Shot, Spent, message_of};
+use crate::cursor_speed::CursorSpeedSetting;
+use crate::desktop::{
+    Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
+};
+use crate::microphone::MicrophoneSetting;
 use crate::model_settings::{Done, ModelSettings};
-use crate::shortcut::{KeyPress, ShortcutSetting};
+use crate::shortcut::{KeyPress, PushToTalkSetting, ShortcutSetting};
 use crate::spent::spent_text;
 use crate::steps::{step_place, step_title};
+use crate::voice_language::VoiceLanguageSetting;
 
 /// What each mode does, in one line.
 pub fn mode_about(mode: Mode) -> &'static str {
@@ -133,9 +138,31 @@ impl Answer {
 
 /// The settings: one row each. One that takes more than a row, as the model does, has a page of its own.
 pub struct SettingsView {
+    pub microphone: MicrophoneSetting,
+    pub voice_language: VoiceLanguageSetting,
     pub shortcut: ShortcutSetting,
+    pub voice_preferences: VoicePreferences,
+    pub voice_preferences_problem: String,
+    pub push_to_talk: PushToTalkSetting,
+    pub cursor_speed: CursorSpeedSetting,
+    /// Displays that can be selected for screen pictures.
+    pub displays: Vec<crate::desktop::Display>,
+    /// The display used by new screen pictures.
+    pub selected_display: Option<u32>,
+    /// Why the display list could not be read.
+    pub display_problem: String,
     /// Why the log could not be opened.
     pub log_problem: String,
+}
+
+impl SettingsView {
+    /// Whether the display picker is useful: there is a choice, or the selected display vanished.
+    pub fn shows_display_picker(&self) -> bool {
+        self.displays.len() > 1
+            || self
+                .selected_display
+                .is_some_and(|selected| !self.displays.iter().any(|display| display.id == selected))
+    }
 }
 
 /// How many of the microphone's levels are kept to be drawn: the last few seconds.
@@ -168,6 +195,8 @@ pub struct Panel {
     spent: Spent,
     error: String,
     voice: Voice,
+    /// Whether recognized speech is staged for review instead of sent right away.
+    review_transcript: bool,
     /// How loud the microphone was lately, oldest first, while it is open.
     levels: VecDeque<f32>,
     offer: Option<Offer>,
@@ -223,6 +252,7 @@ impl Panel {
             spent: Spent::default(),
             error: String::new(),
             voice: Voice::Off,
+            review_transcript: false,
             levels: VecDeque::new(),
             offer: None,
             pages: Vec::new(),
@@ -244,6 +274,10 @@ impl Panel {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy || self.looking
     }
 
     /// The mode cannot change under a goal that is being worked on.
@@ -413,6 +447,51 @@ impl Panel {
         self.settings.as_mut().filter(|_| shown)
     }
 
+    pub fn set_speech_threshold(&mut self, value: SpeechThreshold) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.activity.threshold = value;
+        self.save_voice_preferences(settings);
+    }
+
+    pub fn set_noise_filter(&mut self, value: NoiseFilter) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.activity.noise_filter = value;
+        self.save_voice_preferences(settings);
+    }
+
+    pub fn set_phrase_pause(&mut self, value: PhrasePause) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.activity.pause = value;
+        self.save_voice_preferences(settings);
+    }
+
+    pub fn set_review_transcript(&mut self, value: bool) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.review_transcript = value;
+        self.save_voice_preferences(settings);
+    }
+
+    fn save_voice_preferences(&mut self, settings: VoicePreferences) {
+        let result = self.desktop.save_voice_preferences(settings);
+        if let Some(view) = self.settings_mut() {
+            match result {
+                Ok(()) => {
+                    view.voice_preferences = settings;
+                    view.voice_preferences_problem.clear();
+                }
+                Err(problem) => view.voice_preferences_problem = problem,
+            }
+        }
+    }
+
     pub fn model_settings(&self) -> Option<&ModelSettings> {
         self.model_settings.as_ref().filter(|_| self.page() == Some(Page::Model))
     }
@@ -475,6 +554,39 @@ impl Panel {
             Progress::Replied => {
                 self.asking = false;
                 self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
+            }
+            Progress::PushToTalkDown => {
+                self.voice = Voice::Listening;
+                self.levels.clear();
+                self.error.clear();
+                self.offer = None;
+            }
+            Progress::PushToTalkUp => {
+                if self.voice != Voice::Off {
+                    self.voice = Voice::Writing;
+                }
+            }
+            Progress::PushToTalkStopped => {
+                self.voice = Voice::Off;
+                self.levels.clear();
+            }
+            Progress::Retrying => {
+                self.asking = false;
+                self.waiting = false;
+                self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
+                self.entries.push(Entry::Note {
+                    text: "The screen changed. Looking again.".to_owned(),
+                    about: None,
+                });
+            }
+            Progress::Redirected => {
+                self.asking = false;
+                self.waiting = false;
+                self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
+                self.entries.push(Entry::Note {
+                    text: "Direction updated. Checking the next step.".to_owned(),
+                    about: None,
+                });
             }
             Progress::Asking { turn, esc } => {
                 if turn == 1 {
@@ -541,6 +653,7 @@ impl Panel {
                 }
                 self.hear(open, &words);
             }
+            Progress::PushToTalkHeard(words) => self.write(&words),
             Progress::Unheard(message) => {
                 if self.voice != Voice::Off {
                     self.voice = Voice::Listening;
@@ -582,6 +695,10 @@ impl Panel {
         // It may have come from a film or from someone else, so a risky step takes a press.
         if self.approval.is_some() && is_yes(words) {
             PRESS_YES.clone_into(&mut self.error);
+            return;
+        }
+        if self.review_transcript {
+            self.write(words);
             return;
         }
         if self.working {
@@ -791,6 +908,7 @@ impl Panel {
             self.desktop.stop_listening();
             return;
         }
+        self.review_transcript = self.desktop.voice_preferences().review_transcript;
         self.voice = Voice::Listening;
         self.levels.clear();
         self.error.clear();
@@ -906,6 +1024,32 @@ impl Panel {
         }
     }
 
+    /// Selects the display used for future pictures. Existing coordinates and the old picture are
+    /// discarded before a fresh picture is requested.
+    pub fn select_display(&mut self, id: u32) {
+        if self.busy() || self.page() != Some(Page::Settings) {
+            return;
+        }
+        let result = self.desktop.select_display(id);
+        let Some(settings) = self.settings.as_mut() else { return };
+        let selected = match result {
+            Ok(()) => {
+                settings.selected_display = Some(id);
+                settings.display_problem.clear();
+                true
+            }
+            Err(failure) => {
+                settings.display_problem = message_of(&failure);
+                false
+            }
+        };
+        if selected {
+            self.shot = None;
+            self.aim = None;
+            self.look();
+        }
+    }
+
     /// "Version 0.2.0 is out": the website opens, where the installer is.
     pub fn get_update(&mut self) {
         if let Err(failure) = self.desktop.get_update() {
@@ -985,9 +1129,29 @@ impl Panel {
         if now == before {
             return;
         }
-        self.settings = (now == Some(Page::Settings)).then(|| SettingsView {
-            shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
-            log_problem: String::new(),
+        self.settings = (now == Some(Page::Settings)).then(|| {
+            let (displays, mut display_problem) = self
+                .desktop
+                .displays()
+                .map(|displays| (displays, String::new()))
+                .unwrap_or_else(|failure| (Vec::new(), message_of(&failure)));
+            let selected_display = self.desktop.selected_display();
+            if display_problem.is_empty() && selected_display.is_some_and(|id| !displays.iter().any(|display| display.id == id)) {
+                display_problem = "The selected display is no longer connected.".to_owned();
+            }
+            SettingsView {
+                cursor_speed: CursorSpeedSetting::new(Rc::clone(&self.desktop)),
+                shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
+                microphone: MicrophoneSetting::new(Rc::clone(&self.desktop)),
+                voice_language: VoiceLanguageSetting::new(Rc::clone(&self.desktop)),
+                voice_preferences: self.desktop.voice_preferences(),
+                voice_preferences_problem: String::new(),
+                push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
+                displays,
+                selected_display,
+                display_problem,
+                log_problem: String::new(),
+            }
         });
         self.model_settings = (now == Some(Page::Model)).then(|| ModelSettings::new(Rc::clone(&self.desktop)));
     }

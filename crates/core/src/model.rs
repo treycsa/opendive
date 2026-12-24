@@ -70,6 +70,26 @@ pub trait Model {
         self.next(ask)
     }
 
+    /// Asks for a streamed answer until the person stops the run. Models that cannot cancel a request
+    /// still honor the stop before using its reply once the request returns.
+    fn next_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        if should_stop() {
+            return Err(ModelError::Stopped);
+        }
+        let reply = self.next_stream(ask, on_delta)?;
+        if should_stop() { Err(ModelError::Stopped) } else { Ok(reply) }
+    }
+
+    /// Some protocols only commit provisional text once a response completes successfully.
+    fn needs_completed_reply(&self) -> bool {
+        false
+    }
+
     /// What the X and Y of its commands count.
     fn scale(&self) -> Scale {
         Scale::Pixels
@@ -86,7 +106,20 @@ impl<M: Model + ?Sized> Model for Box<M> {
         (**self).scale()
     }
 
+    fn needs_completed_reply(&self) -> bool {
+        (**self).needs_completed_reply()
+    }
+
     fn next_stream(&mut self, ask: &Ask<'_>, on_delta: &mut dyn FnMut(&str)) -> Result<String, ModelError> {
         (**self).next_stream(ask, on_delta)
+    }
+
+    fn next_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        (**self).next_stream_until(ask, on_delta, should_stop)
     }
 }

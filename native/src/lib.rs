@@ -8,11 +8,13 @@
 //! them with no window and no waiting. [`fakes`] stands in for the computer.
 
 pub mod companion;
+pub mod cursor_speed;
 pub mod desktop;
 pub mod fakes;
 pub mod hotkeys;
 pub mod input;
 pub mod log;
+pub mod microphone;
 pub mod model_settings;
 pub mod models;
 pub mod panel;
@@ -24,4 +26,5 @@ pub mod spent;
 pub mod steps;
 pub mod system;
 pub mod tray;
+pub mod voice_language;
 pub mod ui;

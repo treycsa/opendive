@@ -5,9 +5,11 @@
 //! What takes a while is done on a thread of its own, and what it has to say comes back as a
 //! [`Signal`], which the windows take in turn. Nothing here draws or waits for a window.
 
+use std::cell::Cell;
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,11 +20,13 @@ use opendive_core::{
     Agent, Command, Consent, Ending, Error, Event, Executor, FRAME_WIDTH, Mode, Model, ModelError, Phrases, Said, Session, Sound, Step,
     Stop, Written,
 };
-use opendive_model::{ChatModel, CodexModel, Config, OllamaModel, Provider, Settings, SpeechModel, Spent, codex, ollama, update};
+use opendive_model::{
+    ChatModel, CodexModel, Config, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
+};
 use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
-use crate::desktop::{Change, Desktop, Message, Progress, Saved, Shot, Summon};
+use crate::desktop::{Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
 use crate::log;
@@ -39,6 +43,8 @@ const HEARD_EVERY: Duration = Duration::from_millis(100);
 
 /// A microphone that gave nothing but zeros for this long is not heard at all: no room is that quiet.
 const NO_SOUND_FOR: Duration = Duration::from_millis(1500);
+/// A held push-to-talk key records for at most two minutes.
+const PUSH_TO_TALK_LIMIT: Duration = Duration::from_secs(120);
 
 /// What the model is called in the panel when it is the usual one of a ChatGPT subscription,
 /// which only Codex can name.
@@ -60,6 +66,8 @@ type Computer = Session<SystemScreen, MainInput>;
 pub enum Signal {
     /// For the panel.
     Panel(Message),
+    /// Only the currently selected recording may change the voice UI or steer a task.
+    Recording(u64, Message),
     /// For the overlay: where the pointer is going, and later what was done there.
     Step(Step),
     /// A goal waits for an answer: a hidden panel is shown, and its button asks for attention.
@@ -138,6 +146,18 @@ impl Folders {
         self.config.join("settings.json")
     }
 
+    fn microphone(&self) -> PathBuf {
+        self.config.join("microphone")
+    }
+
+    fn voice_language(&self) -> PathBuf {
+        self.config.join("voice-language")
+    }
+
+    fn pointer_speed(&self) -> PathBuf {
+        self.config.join("pointer-speed")
+    }
+
     fn spent(&self) -> PathBuf {
         self.config.join("spent.json")
     }
@@ -148,6 +168,39 @@ impl Folders {
 
     fn voice(&self) -> PathBuf {
         self.local.join(download::NAME)
+    }
+
+    fn voice_preferences(&self) -> PathBuf {
+        self.config.join("voice-preferences.json")
+    }
+
+    fn read_voice_preferences(&self) -> VoicePreferences {
+        std::fs::read(self.voice_preferences())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
+        let file = self.voice_preferences();
+        std::fs::create_dir_all(&self.config)
+            .and_then(|()| serde_json::to_vec_pretty(&settings).map_err(std::io::Error::other))
+            .and_then(|bytes| std::fs::write(&file, bytes))
+            .map_err(|error| format!("Voice activity settings could not be saved: {error}"))
+    }
+}
+
+struct Recording {
+    id: u64,
+    open: Arc<AtomicBool>,
+    ptt: bool,
+    preferences: VoicePreferences,
+    signals: Signals,
+}
+
+impl Recording {
+    fn tell(&self, progress: Progress) {
+        self.signals.send(Signal::Recording(self.id, Message::Progress(progress)));
     }
 }
 
@@ -163,9 +216,6 @@ struct Desk {
     consent: Consent,
     /// Whether a goal is being worked on.
     working: AtomicBool,
-    /// Whether the microphone is open. Setting it to false closes the microphone. The rest of the
-    /// time there is none.
-    listening: Mutex<Option<Arc<AtomicBool>>>,
     /// Setting it to true ends the download of the voice file. Nothing when there was none.
     fetching: Mutex<Option<Arc<AtomicBool>>>,
     /// Held while the total spent is added to: a goal and the microphone may both have cost
@@ -184,6 +234,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct SystemDesktop {
     desk: Arc<Desk>,
     keys: Keys,
+    recording: Cell<u64>,
+    listening: Cell<Option<Arc<AtomicBool>>>,
+    holding: Cell<bool>,
+    pointer_speed: Arc<AtomicU8>,
     /// The languages of the computer: what is said is most likely in one of them.
     languages: Vec<String>,
 }
@@ -192,7 +246,14 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
-        let executor = Executor::new(MainInput)
+        let pointer_speed = Arc::new(AtomicU8::new(
+            fs::read_to_string(folders.pointer_speed())
+                .ok()
+                .and_then(|code| code.trim().parse().ok())
+                .map_or(PointerSpeed::default().code(), |code| PointerSpeed::from_code(code).code()),
+        ));
+        let stop = Stop::default();
+        let executor = Executor::new(MainInput::new(pointer_speed.clone(), stop.clone()))
             .with_controls(SystemControls::default())
             .with_launcher(SystemLauncher);
         let mut session = Session::new(SystemScreen, executor);
@@ -204,17 +265,20 @@ impl SystemDesktop {
         Self {
             desk: Arc::new(Desk {
                 session: Mutex::new(session),
-                stop: Stop::default(),
+                stop,
                 said: Said::default(),
                 consent: Consent::default(),
                 working: AtomicBool::default(),
-                listening: Mutex::default(),
                 fetching: Mutex::default(),
                 counting: Arc::default(),
                 folders,
                 signals,
             }),
             keys,
+            recording: Cell::default(),
+            listening: Cell::default(),
+            holding: Cell::default(),
+            pointer_speed,
             languages: sys_locale::get_locales().collect(),
         }
     }
@@ -255,6 +319,43 @@ impl SystemDesktop {
             desk.signals.answer(answer);
         });
     }
+
+    // Reserve the microphone before the writer starts loading. A slow previous
+    // startup must never reopen the microphone after a stop or a newer press.
+    fn start_listening(&self, ptt: bool) {
+        self.stop_listening();
+        let id = self.recording.get();
+        self.holding.set(ptt);
+        let open = Arc::new(AtomicBool::new(true));
+        self.listening.set(Some(open.clone()));
+        let desk = self.desk.clone();
+        let languages = self.languages.clone();
+        let microphone = self.microphone();
+        let language = self.voice_language();
+        let preferences = self.voice_preferences();
+        thread::spawn(move || {
+            let recording = Recording {
+                id,
+                open,
+                ptt,
+                preferences,
+                signals: desk.signals.clone(),
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                desk.listen(&languages, language.as_deref(), microphone.as_ref(), recording)
+            }))
+            .unwrap_or_else(|_| Err(BROKE.to_owned()));
+            desk.signals.send(Signal::Recording(id, Message::Listened(result)));
+        });
+    }
+
+    pub fn current_recording(&self, id: u64) -> bool {
+        self.recording.get() == id
+    }
+
+    pub fn holding_talk(&self) -> bool {
+        self.holding.get()
+    }
 }
 
 impl Desktop for SystemDesktop {
@@ -265,6 +366,90 @@ impl Desktop for SystemDesktop {
     fn set_mode(&self, mode: Mode) -> Result<(), String> {
         locked(&self.desk.session).set_mode(mode);
         Ok(())
+    }
+
+    fn microphones(&self) -> Result<Vec<Microphone>, String> {
+        let mut devices = opendive_platform::input_devices().map_err(|error| error.to_string())?;
+        devices.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+        Ok(devices)
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        let saved = fs::read_to_string(self.desk.folders.microphone()).ok()?;
+        let (id, name) = saved.split_once('\n')?;
+        let id = id.trim().to_owned();
+        let name = name.trim_end().to_owned();
+        (!name.is_empty()).then_some(Microphone { id, name })
+    }
+
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
+        if let Some(microphone) = microphone {
+            if !self.microphones()?.contains(&microphone) {
+                return Err("That input device is no longer available. Choose another microphone.".to_owned());
+            }
+            let path = self.desk.folders.microphone();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+            }
+            fs::write(path, format!("{}\n{}", microphone.id, microphone.name))
+                .map_err(|error| format!("The microphone could not be saved: {error}"))?;
+            Ok(Some(microphone))
+        } else {
+            match fs::remove_file(self.desk.folders.microphone()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("Automatic microphone selection could not be saved: {error}"))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn voice_language(&self) -> Option<String> {
+        let path = self.desk.folders.voice_language();
+        let language = fs::read_to_string(&path).ok()?;
+        match Whisper::canonical_language(language.trim()) {
+            Some(language) => Some(language.to_owned()),
+            None => {
+                let _ = fs::remove_file(path);
+                None
+            }
+        }
+    }
+
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String> {
+        if let Some(language) = language {
+            let requested = language.trim();
+            let Some(language) = Whisper::canonical_language(requested) else {
+                return Err(format!("Whisper does not support the language code {requested}."));
+            };
+            let path = self.desk.folders.voice_language();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+            }
+            fs::write(path, language).map_err(|error| format!("The language could not be saved: {error}"))?;
+            Ok(Some(language.to_owned()))
+        } else {
+            match fs::remove_file(self.desk.folders.voice_language()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("Automatic language selection could not be saved: {error}"))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn pointer_speed(&self) -> PointerSpeed {
+        PointerSpeed::from_code(self.pointer_speed.load(Ordering::Relaxed))
+    }
+
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String> {
+        let path = self.desk.folders.pointer_speed();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+        }
+        fs::write(path, speed.code().to_string()).map_err(|error| format!("The pointer speed could not be saved: {error}"))?;
+        self.pointer_speed.store(speed.code(), Ordering::Relaxed);
+        Ok(speed)
     }
 
     fn model(&self) -> Result<String, String> {
@@ -283,6 +468,14 @@ impl Desktop for SystemDesktop {
             key_end: settings.key_end().to_owned(),
             address: settings.address.clone().unwrap_or_default(),
         })
+    }
+
+    fn voice_preferences(&self) -> VoicePreferences {
+        self.desk.folders.read_voice_preferences()
+    }
+
+    fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
+        self.desk.folders.save_voice_preferences(settings)
     }
 
     fn save_settings(&self, change: Change) -> Result<(), String> {
@@ -319,6 +512,17 @@ impl Desktop for SystemDesktop {
         self.keys.change(keys)
     }
 
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String> {
+        Ok(self.keys.push_to_talk())
+    }
+
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
+        if self.holding_talk() {
+            return Err("Release the recording shortcut before changing it.".to_owned());
+        }
+        self.keys.set_push_to_talk(keys)
+    }
+
     fn spent(&self) -> Spent {
         Spent::read(&self.desk.folders.spent())
     }
@@ -339,11 +543,33 @@ impl Desktop for SystemDesktop {
         open::that_detached(update::DOWNLOADS).map_err(|error| format!("The browser could not be opened: {error}"))
     }
 
+    fn displays(&self) -> Result<Vec<opendive_core::Display>, String> {
+        self.desk.session().displays().map_err(|error| error.to_string())
+    }
+
+    fn selected_display(&self) -> Option<u32> {
+        let session = self.desk.session();
+        let displays = session.displays().ok()?;
+        session.display_id().or_else(|| {
+            displays
+                .iter()
+                .find(|display| display.primary)
+                .or(displays.first())
+                .map(|display| display.id)
+        })
+    }
+
+    fn select_display(&self, id: u32) -> Result<(), String> {
+        self.desk.session().select_display(id).map_err(|error| error.to_string())
+    }
+
     fn look(&self) {
         self.on_a_thread(|desk| Message::Looked(desk.look()), |broke| Message::Looked(Err(broke)));
     }
 
     fn send(&self, line: &str) {
+        // A manual command uses the same cancellable input as the agent, but skips Agent::run.
+        self.desk.stop.clear();
         // Esc stops the run from anywhere, for as long as the run lasts. The keys are the system's to
         // lend, and only to this thread.
         let esc = self.keys.hold_esc();
@@ -369,11 +595,22 @@ impl Desktop for SystemDesktop {
     /// of it is kept. Where the connection has no speech it goes nowhere: it is written down on this
     /// computer.
     fn listen(&self) {
-        let languages = self.languages.clone();
-        self.on_a_thread(
-            move |desk| Message::Listened(desk.listen(&languages)),
-            |broke| Message::Listened(Err(broke)),
-        );
+        self.start_listening(false);
+    }
+
+    fn push_to_talk_down(&self) {
+        if !self.holding.get() {
+            self.start_listening(true);
+        }
+    }
+
+    fn push_to_talk_up(&self) {
+        // Release ends capture but the final transcript still belongs in the composer.
+        if self.holding.replace(false)
+            && let Some(open) = self.listening.take()
+        {
+            open.store(false, Ordering::Release);
+        }
     }
 
     fn get_voice(&self) {
@@ -396,8 +633,10 @@ impl Desktop for SystemDesktop {
 
     /// What was being said in that moment is left.
     fn stop_listening(&self) {
-        if let Some(open) = locked(&self.desk.listening).take() {
-            open.store(false, Ordering::Relaxed);
+        self.holding.set(false);
+        self.recording.set(self.recording.get().wrapping_add(1));
+        if let Some(open) = self.listening.take() {
+            open.store(false, Ordering::Release);
         }
     }
 
@@ -489,7 +728,11 @@ impl Desk {
                 })?;
                 name = Some(config.model.clone());
                 let counter = self.counter();
-                Box::new(ChatModel::over_http(config).with_spent(move |spent| counter.count(spent)))
+                if config.is_realtime_vision() {
+                    Box::new(RealtimeModel::over_websocket(config).with_spent(move |spent| counter.count(spent)))
+                } else {
+                    Box::new(ChatModel::over_http(config).with_spent(move |spent| counter.count(spent)))
+                }
             }
         };
         log::write(&format!(
@@ -535,6 +778,8 @@ impl Desk {
                     self.signals.send(Signal::Call);
                 }
                 Event::Replied => self.signals.tell(Progress::Replied),
+                Event::Retrying => self.signals.tell(Progress::Retrying),
+                Event::Redirected => self.signals.tell(Progress::Redirected),
                 Event::Answered { .. } => {}
             }
         };
@@ -547,28 +792,64 @@ impl Desk {
     /// Opens the microphone, which stays open until it is closed. It is refused when what it hears
     /// could not be written down, so nobody speaks for nothing. False when all that is missing is the
     /// voice file.
-    fn listen(&self, languages: &[String]) -> Result<bool, String> {
-        let Some(mut write) = self.writer(languages)? else {
+    fn listen(
+        &self,
+        languages: &[String],
+        language: Option<&str>,
+        microphone: Option<&Microphone>,
+        recording: Recording,
+    ) -> Result<bool, String> {
+        let Some(mut write) = self.writer(languages, language)? else {
             return Ok(false);
         };
-        let listening = Listening::start().map_err(|error| {
+        if !recording.open.load(Ordering::Acquire) {
+            recording.tell(Progress::PushToTalkStopped);
+            return Ok(true);
+        }
+        let listening = Listening::start_with_device(microphone).map_err(|error| {
             let error = error.to_string();
             log::write(&format!("the microphone failed: {}", words::reason(&error)));
             error
         })?;
-        let open = Arc::new(AtomicBool::new(true));
-        // One that was left open is closed by being replaced.
-        if let Some(old) = locked(&self.listening).replace(open.clone()) {
-            old.store(false, Ordering::Relaxed);
-        }
-        let signals = self.signals.clone();
+        let open = recording.open.clone();
+        let ptt = recording.ptt;
+        let voice_preferences = recording.preferences;
+        let signals = recording;
         // The microphone is read by a thread of its own, and closed when that thread ends.
         thread::spawn(move || {
-            let mut phrases = Phrases::default();
+            if ptt {
+                let started = Instant::now();
+                let mut samples = Vec::new();
+                while open.load(Ordering::Relaxed) && started.elapsed() < PUSH_TO_TALK_LIMIT {
+                    thread::sleep(HEARD_EVERY);
+                    let sound = listening.take();
+                    signals.tell(Progress::Level(levels(&sound)));
+                    samples.extend_from_slice(sound.samples());
+                }
+                if started.elapsed() >= PUSH_TO_TALK_LIMIT {
+                    open.store(false, Ordering::Relaxed);
+                }
+                let tail = listening.finish();
+                samples.extend_from_slice(tail.samples());
+                let recording = Sound::new(tail.rate(), samples);
+                if !recording.too_short() {
+                    signals.tell(Progress::Writing);
+                    match write(&recording) {
+                        Ok(words) => signals.tell(Progress::PushToTalkHeard(words)),
+                        Err(message) => signals.tell(Progress::Unheard(message)),
+                    }
+                }
+                signals.tell(Progress::PushToTalkStopped);
+                return;
+            }
+            let mut phrases = Phrases::with_settings(voice_preferences.activity);
             let started = Instant::now();
             let mut sounded = false;
-            while open.load(Ordering::Relaxed) {
+            while open.load(Ordering::Acquire) {
                 thread::sleep(HEARD_EVERY);
+                if !open.load(Ordering::Acquire) {
+                    break;
+                }
                 let sound = listening.take();
                 sounded |= sound.samples().iter().any(|&sample| sample != 0);
                 if !sounded && started.elapsed() >= NO_SOUND_FOR {
@@ -578,6 +859,9 @@ impl Desk {
                 }
                 signals.tell(Progress::Level(levels(&sound)));
                 for phrase in phrases.hear(&sound) {
+                    if !open.load(Ordering::Acquire) {
+                        break;
+                    }
                     signals.tell(Progress::Writing);
                     match write(&phrase) {
                         Ok(words) => signals.tell(Progress::Heard(words)),
@@ -592,13 +876,15 @@ impl Desk {
     /// What writes down what is said: the provider's speech model or, where there is none, the one on
     /// this computer. A key lying elsewhere is not used for it without being asked. Nothing when the
     /// one on this computer is needed and has not been downloaded.
-    fn writer(&self, languages: &[String]) -> Result<Option<Writer>, String> {
+    fn writer(&self, languages: &[String], language: Option<&str>) -> Result<Option<Writer>, String> {
         let saved = self.saved();
         if let Some(Provider::ChatGpt | Provider::Ollama) = saved.as_ref().map(|settings| settings.provider) {
-            return Ok(self.own_writer(languages));
+            return Ok(self.own_writer(languages, language));
         }
         let unheard = |error: ModelError| failed("writing down speech", &error.into());
-        let model = SpeechModel::over_http(config(saved.as_ref())?).and_then(|model| model.check().map(|()| model));
+        let model = SpeechModel::over_http(config(saved.as_ref())?)
+            .map(|model| model.with_language(language))
+            .and_then(|model| model.check().map(|()| model));
         match model {
             Ok(model) => {
                 let counter = self.counter();
@@ -606,15 +892,15 @@ impl Desk {
                 Ok(Some(Box::new(move |sound| model.words(sound).map_err(unheard))))
             }
             // A server of the person's own that has no speech, or none that was named.
-            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => Ok(self.own_writer(languages)),
+            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => Ok(self.own_writer(languages, language)),
             Err(error) => Err(unheard(error)),
         }
     }
 
     /// The speech model on this computer. Nothing when it has not been downloaded: a file that
     /// cannot be read is as good as none, and downloading it again mends it.
-    fn own_writer(&self, languages: &[String]) -> Option<Writer> {
-        let mut whisper = Whisper::open(&self.folders.voice(), languages).ok()?;
+    fn own_writer(&self, languages: &[String], language: Option<&str>) -> Option<Writer> {
+        let mut whisper = Whisper::open_with_language(&self.folders.voice(), languages, language).ok()?;
         Some(Box::new(move |sound| {
             whisper.words(sound).map_err(|error| {
                 let error = error.to_string();
