@@ -671,9 +671,9 @@ impl Panel {
                 if self.voice != Voice::Off {
                     self.voice = Voice::Off;
                     self.error = if self.mac {
-                        "No sound from the microphone. Please check System Settings › Privacy & Security › Microphone."
+                        "No input from the microphone for 10 seconds. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
                     } else {
-                        "No sound from the microphone. Please check Settings › Privacy & security › Microphone."
+                        "No input from the microphone for 10 seconds. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
                     }
                     .to_owned();
                 }

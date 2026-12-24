@@ -20,8 +20,9 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait};
 use opendive_core::{Executor, Launcher, Mode, Screen, Session};
-use opendive_platform::{Listening, SystemControls, SystemInput, SystemLauncher, SystemScreen};
+use opendive_platform::{Listening, SystemControls, SystemInput, SystemLauncher, SystemScreen, input_devices};
 
 /// The width of the picture `act` and `drive` point at.
 const FRAME_WIDTH: u32 = 1280;
@@ -47,6 +48,15 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["displays"] => {
             for display in SystemScreen.displays().map_err(|error| error.to_string())? {
                 println!("{display:?}");
+            }
+        }
+        ["inputs"] => {
+            let default = cpal::default_host()
+                .default_input_device()
+                .and_then(|device| device.description().ok().map(|description| description.name().to_owned()));
+            println!("default\t{}", default.as_deref().unwrap_or("none"));
+            for input in input_devices().map_err(|error| error.to_string())? {
+                println!("{}\t{}", input.id, input.name);
             }
         }
         ["shot", path, rest @ ..] => {
@@ -126,7 +136,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Use: probe displays | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
+                "Use: probe displays | inputs | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
             );
         }
     }
