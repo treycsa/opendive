@@ -191,6 +191,15 @@ impl Shell {
             }
             Signal::Key(Pressed::Stop) | Signal::Choose(Choice::Stop) => self.desktop.ask_to_stop(),
             Signal::Key(Pressed::Summon) => self.toggle(false, cx),
+            Signal::Key(Pressed::TalkDown) => {
+                self.show(cx);
+                self.tell(Message::Progress(crate::desktop::Progress::PushToTalkDown), cx);
+                self.desktop.push_to_talk_down();
+            }
+            Signal::Key(Pressed::TalkUp) => {
+                self.tell(Message::Progress(crate::desktop::Progress::PushToTalkUp), cx);
+                self.desktop.push_to_talk_up();
+            }
             Signal::Choose(Choice::Toggle) => {
                 let just_left = self.left.get().is_some_and(|left| left.elapsed() < JUST_LEFT);
                 self.toggle(just_left, cx);

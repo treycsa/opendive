@@ -22,7 +22,7 @@ use opendive_model::{ChatModel, CodexModel, Config, OllamaModel, Provider, Setti
 use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
-use crate::desktop::{Change, Desktop, Message, Progress, Saved, Shot, Summon, VoicePreferences};
+use crate::desktop::{Change, Desktop, Message, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
 use crate::log;
@@ -39,6 +39,8 @@ const HEARD_EVERY: Duration = Duration::from_millis(100);
 
 /// A microphone that gave nothing but zeros for this long is not heard at all: no room is that quiet.
 const NO_SOUND_FOR: Duration = Duration::from_millis(1500);
+/// A held push-to-talk key records for at most two minutes.
+const PUSH_TO_TALK_LIMIT: Duration = Duration::from_secs(120);
 
 /// What the model is called in the panel when it is the usual one of a ChatGPT subscription,
 /// which only Codex can name.
@@ -185,6 +187,8 @@ struct Desk {
     /// Whether the microphone is open. Setting it to false closes the microphone. The rest of the
     /// time there is none.
     listening: Mutex<Option<Arc<AtomicBool>>>,
+    /// Whether the configured push-to-talk key is currently held.
+    push_to_talk_held: Arc<AtomicBool>,
     /// Setting it to true ends the download of the voice file. Nothing when there was none.
     fetching: Mutex<Option<Arc<AtomicBool>>>,
     /// Held while the total spent is added to: a goal and the microphone may both have cost
@@ -228,6 +232,7 @@ impl SystemDesktop {
                 consent: Consent::default(),
                 working: AtomicBool::default(),
                 listening: Mutex::default(),
+                push_to_talk_held: Arc::default(),
                 fetching: Mutex::default(),
                 counting: Arc::default(),
                 folders,
@@ -273,6 +278,14 @@ impl SystemDesktop {
             let answer = catch_unwind(AssertUnwindSafe(|| work(&desk))).unwrap_or_else(|_| Message::Sent(Err(GOAL_BROKE.to_owned())));
             desk.signals.answer(answer);
         });
+    }
+
+    fn start_listening(&self, push_to_talk: Option<Arc<AtomicBool>>) {
+        let languages = self.languages.clone();
+        self.on_a_thread(
+            move |desk| Message::Listened(desk.listen(&languages, push_to_talk)),
+            |broke| Message::Listened(Err(broke)),
+        );
     }
 }
 
@@ -346,6 +359,14 @@ impl Desktop for SystemDesktop {
         self.keys.change(keys)
     }
 
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String> {
+        Ok(self.keys.push_to_talk())
+    }
+
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
+        self.keys.set_push_to_talk(keys)
+    }
+
     fn spent(&self) -> Spent {
         Spent::read(&self.desk.folders.spent())
     }
@@ -396,11 +417,23 @@ impl Desktop for SystemDesktop {
     /// of it is kept. Where the connection has no speech it goes nowhere: it is written down on this
     /// computer.
     fn listen(&self) {
-        let languages = self.languages.clone();
-        self.on_a_thread(
-            move |desk| Message::Listened(desk.listen(&languages)),
-            |broke| Message::Listened(Err(broke)),
-        );
+        self.start_listening(None);
+    }
+
+    fn push_to_talk_down(&self) {
+        if self.desk.push_to_talk_held.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let open = Arc::new(AtomicBool::new(true));
+        if let Some(old) = locked(&self.desk.listening).replace(open.clone()) {
+            old.store(false, Ordering::Relaxed);
+        }
+        self.start_listening(Some(open));
+    }
+
+    fn push_to_talk_up(&self) {
+        self.desk.push_to_talk_held.store(false, Ordering::Relaxed);
+        self.stop_listening();
     }
 
     fn get_voice(&self) {
@@ -574,24 +607,65 @@ impl Desk {
     /// Opens the microphone, which stays open until it is closed. It is refused when what it hears
     /// could not be written down, so nobody speaks for nothing. False when all that is missing is the
     /// voice file.
-    fn listen(&self, languages: &[String]) -> Result<bool, String> {
+    fn listen(&self, languages: &[String], push_to_talk: Option<Arc<AtomicBool>>) -> Result<bool, String> {
         let Some(mut write) = self.writer(languages)? else {
             return Ok(false);
         };
+        let ptt = push_to_talk.is_some();
+        let held = self.push_to_talk_held.clone();
+        if ptt && (!held.load(Ordering::Relaxed) || !push_to_talk.as_ref().is_some_and(|open| open.load(Ordering::Relaxed))) {
+            self.signals.tell(Progress::PushToTalkStopped);
+            return Ok(true);
+        }
         let listening = Listening::start().map_err(|error| {
             let error = error.to_string();
             log::write(&format!("the microphone failed: {}", words::reason(&error)));
             error
         })?;
-        let open = Arc::new(AtomicBool::new(true));
-        // One that was left open is closed by being replaced.
-        if let Some(old) = locked(&self.listening).replace(open.clone()) {
-            old.store(false, Ordering::Relaxed);
+        let open = push_to_talk.unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        {
+            let mut current = locked(&self.listening);
+            if ptt && (!held.load(Ordering::Relaxed) || !open.load(Ordering::Relaxed)) {
+                self.signals.tell(Progress::PushToTalkStopped);
+                return Ok(true);
+            }
+            let same = current.as_ref().is_some_and(|current| Arc::ptr_eq(current, &open));
+            if !same {
+                if let Some(old) = current.replace(open.clone()) {
+                    old.store(false, Ordering::Relaxed);
+                }
+            }
         }
         let signals = self.signals.clone();
         let voice_preferences = self.folders.read_voice_preferences();
         // The microphone is read by a thread of its own, and closed when that thread ends.
         thread::spawn(move || {
+            if ptt {
+                let started = Instant::now();
+                let mut samples = Vec::new();
+                while open.load(Ordering::Relaxed) && started.elapsed() < PUSH_TO_TALK_LIMIT {
+                    thread::sleep(HEARD_EVERY);
+                    let sound = listening.take();
+                    signals.tell(Progress::Level(levels(&sound)));
+                    samples.extend_from_slice(sound.samples());
+                }
+                if started.elapsed() >= PUSH_TO_TALK_LIMIT {
+                    open.store(false, Ordering::Relaxed);
+                    held.store(false, Ordering::Relaxed);
+                }
+                let tail = listening.finish();
+                samples.extend_from_slice(tail.samples());
+                let recording = Sound::new(tail.rate(), samples);
+                if !recording.too_short() {
+                    signals.tell(Progress::Writing);
+                    match write(&recording) {
+                        Ok(words) => signals.tell(Progress::PushToTalkHeard(words)),
+                        Err(message) => signals.tell(Progress::Unheard(message)),
+                    }
+                }
+                signals.tell(Progress::PushToTalkStopped);
+                return;
+            }
             let mut phrases = Phrases::with_settings(voice_preferences.activity);
             let started = Instant::now();
             let mut sounded = false;

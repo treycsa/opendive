@@ -7,12 +7,14 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use opendive_model::shortcut;
 
-use crate::desktop::Summon;
+use crate::desktop::{PushToTalk, Summon};
 
 pub const MAC: bool = cfg!(target_os = "macos");
 
@@ -23,6 +25,10 @@ pub enum Pressed {
     Summon,
     /// Esc: stop the goal.
     Stop,
+    /// The configured push-to-talk key went down.
+    TalkDown,
+    /// The configured push-to-talk key was released.
+    TalkUp,
 }
 
 /// Beside Ctrl+Space, which is the microphone while the panel is in front. Ctrl+Space itself
@@ -57,6 +63,8 @@ pub struct Keys {
     /// Nothing where the system lends no keys: then the shortcut is taken, and Esc never stops a goal.
     manager: Option<GlobalHotKeyManager>,
     chosen: Cell<Chosen>,
+    push_to_talk: Cell<Option<Chosen>>,
+    push_to_talk_id: Arc<AtomicU32>,
     /// The file the shortcut is saved in, which is the file of the settings.
     file: PathBuf,
     /// Whether Esc is held now.
@@ -67,18 +75,46 @@ impl Keys {
     /// Takes the saved shortcut, or the usual one. Each press of a key held here is told to `pressed`.
     pub fn start(file: PathBuf, pressed: impl Fn(Pressed) + Send + Sync + 'static) -> Self {
         let stop = stop_key().id();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.state() == HotKeyState::Pressed {
-                pressed(if event.id() == stop { Pressed::Stop } else { Pressed::Summon });
-            }
-        }));
         let manager = GlobalHotKeyManager::new().ok();
         let saved = shortcut::read(&file);
         let shortcut = saved.and_then(|keys| read(&keys, MAC).ok()).unwrap_or_else(usual);
         let taken = manager.as_ref().is_none_or(|manager| manager.register(shortcut).is_err());
+        let push_to_talk_id = Arc::new(AtomicU32::new(0));
+        let push_to_talk = shortcut::read_push_to_talk(&file).and_then(|keys| {
+            let Ok(key) = read(&keys, MAC) else {
+                let _ = shortcut::save_push_to_talk(&file, None);
+                return None;
+            };
+            if key == shortcut || key == stop_key() {
+                let _ = shortcut::save_push_to_talk(&file, None);
+                return None;
+            }
+            let taken = manager.as_ref().is_none_or(|manager| manager.register(key).is_err());
+            if !taken {
+                push_to_talk_id.store(key.id(), Ordering::Relaxed);
+            }
+            Some(Chosen { shortcut: key, taken })
+        });
+        let event_push_to_talk_id = push_to_talk_id.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.id() == stop {
+                if event.state() == HotKeyState::Pressed {
+                    pressed(Pressed::Stop);
+                }
+            } else if event_push_to_talk_id.load(Ordering::Relaxed) == event.id() && event.id() != 0 {
+                pressed(match event.state() {
+                    HotKeyState::Pressed => Pressed::TalkDown,
+                    HotKeyState::Released => Pressed::TalkUp,
+                });
+            } else if event.state() == HotKeyState::Pressed {
+                pressed(Pressed::Summon);
+            }
+        }));
         Self {
             manager,
             chosen: Cell::new(Chosen { shortcut, taken }),
+            push_to_talk: Cell::new(push_to_talk),
+            push_to_talk_id,
             file,
             esc: Cell::new(false),
         }
@@ -86,6 +122,52 @@ impl Keys {
 
     pub fn now(&self) -> Summon {
         self.chosen.get().shown()
+    }
+
+    pub fn push_to_talk(&self) -> Option<PushToTalk> {
+        self.push_to_talk.get().map(|chosen| PushToTalk {
+            keys: label(chosen.shortcut, MAC),
+            taken: chosen.taken,
+        })
+    }
+
+    /// Registers and saves a separate push-to-talk key, or disables it. A failed registration or
+    /// save leaves the old key in place.
+    pub fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
+        let Some(keys) = keys else {
+            shortcut::save_push_to_talk(&self.file, None).map_err(|error| format!("The setting could not be saved: {error}"))?;
+            if let Some(old) = self.push_to_talk.take()
+                && !old.taken
+                && let Some(manager) = &self.manager
+            {
+                let _ = manager.unregister(old.shortcut);
+            }
+            self.push_to_talk_id.store(0, Ordering::Relaxed);
+            return Ok(None);
+        };
+        let shortcut = read(keys, MAC).map_err(str::to_owned)?;
+        if shortcut == self.chosen.get().shortcut || shortcut == stop_key() {
+            return Err("Choose a key that is different from the summon and stop shortcuts.".to_owned());
+        }
+        if self.push_to_talk.get().is_some_and(|old| old.shortcut == shortcut && !old.taken) {
+            return Ok(self.push_to_talk());
+        }
+        let manager = self.manager.as_ref().ok_or_else(|| "Global shortcuts are unavailable.".to_owned())?;
+        manager.register(shortcut).map_err(|_| "Another app is using those keys.".to_owned())?;
+        let old = self.push_to_talk.get();
+        let old_id = old.filter(|old| !old.taken).map_or(0, |old| old.shortcut.id());
+        self.push_to_talk_id.store(shortcut.id(), Ordering::Relaxed);
+        if let Err(error) = shortcut::save_push_to_talk(&self.file, Some(keys)) {
+            self.push_to_talk_id.store(old_id, Ordering::Relaxed);
+            let _ = manager.unregister(shortcut);
+            return Err(format!("The setting could not be saved: {error}"));
+        }
+        if let Some(old) = self.push_to_talk.replace(Some(Chosen { shortcut, taken: false }))
+            && !old.taken
+        {
+            let _ = manager.unregister(old.shortcut);
+        }
+        Ok(self.push_to_talk())
     }
 
     /// Changes the shortcut and saves it. The old one is let go only once the new one is held and

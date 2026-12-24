@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::desktop::{Desktop, Summon, message_of};
+use crate::desktop::{Desktop, PushToTalk, Summon, message_of};
 
 /// The names of the keys that are only ever held with another.
 const MODIFIERS: [&str; 5] = ["Control", "Shift", "Alt", "Meta", "AltGraph"];
@@ -175,6 +175,91 @@ impl ShortcutSetting {
         self.problem.clear();
         match self.desktop.set_shortcut(keys) {
             Ok(shortcut) => self.shortcut = Some(shortcut),
+            Err(failure) => self.problem = message_of(&failure),
+        }
+    }
+}
+
+/// The separately configurable global key that records while held.
+pub struct PushToTalkSetting {
+    desktop: Rc<dyn Desktop>,
+    mac: bool,
+    shortcut: Option<PushToTalk>,
+    recording: bool,
+    problem: String,
+}
+
+impl PushToTalkSetting {
+    pub fn new(desktop: Rc<dyn Desktop>, mac: bool) -> Self {
+        let (shortcut, problem) = match desktop.push_to_talk() {
+            Ok(shortcut) => (shortcut, String::new()),
+            Err(failure) => (None, message_of(&failure)),
+        };
+        Self { desktop, mac, shortcut, recording: false, problem }
+    }
+
+    pub fn recording(&self) -> bool {
+        self.recording
+    }
+
+    pub fn button(&self) -> String {
+        if self.recording {
+            "Press keys".to_owned()
+        } else {
+            self.shortcut.as_ref().map_or_else(|| "Set Shortcut".to_owned(), |shortcut| shortcut.keys.clone())
+        }
+    }
+
+    pub fn offers_disable(&self) -> bool {
+        self.shortcut.is_some() && !self.recording
+    }
+
+    pub fn note(&self) -> &str {
+        if !self.problem.is_empty() {
+            &self.problem
+        } else if self.shortcut.as_ref().is_some_and(|shortcut| shortcut.taken) {
+            TAKEN
+        } else {
+            ""
+        }
+    }
+
+    pub fn press(&mut self) {
+        self.problem.clear();
+        self.recording = !self.recording;
+    }
+
+    pub fn disable(&mut self) {
+        self.change(None);
+    }
+
+    pub fn key_down(&mut self, press: &KeyPress) {
+        if !self.recording || press.repeat || press.is_modifier() {
+            return;
+        }
+        if press.key == "Escape" && !press.held() {
+            self.recording = false;
+        } else {
+            let keys = keys_of(press, self.mac);
+            self.change(Some(&keys));
+        }
+    }
+
+    pub fn key_up(&mut self, press: &KeyPress) {
+        if self.recording && press.is_modifier() {
+            HELD_ELSEWHERE.clone_into(&mut self.problem);
+        }
+    }
+
+    pub fn blur(&mut self) {
+        self.recording = false;
+    }
+
+    fn change(&mut self, keys: Option<&str>) {
+        self.recording = false;
+        self.problem.clear();
+        match self.desktop.set_push_to_talk(keys) {
+            Ok(shortcut) => self.shortcut = shortcut,
             Err(failure) => self.problem = message_of(&failure),
         }
     }

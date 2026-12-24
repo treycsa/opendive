@@ -12,7 +12,7 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, Progress, Provider, Saved, Shot, Size, Spent, Summon,
+    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
     VoicePreferences,
 };
 
@@ -101,6 +101,7 @@ pub struct FakeDesktop {
     /// Everything spent so far.
     pub total: Cell<Spent>,
     pub summon: RefCell<Summon>,
+    pub push_to_talk: RefCell<Option<PushToTalk>>,
     /// When set, the shortcut cannot be changed, with this sentence.
     pub no_shortcut: RefCell<String>,
     /// When set, settings cannot be saved or forgotten, with this sentence.
@@ -137,6 +138,7 @@ impl Default for FakeDesktop {
                 taken: false,
                 usual: true,
             }),
+            push_to_talk: RefCell::new(None),
             no_shortcut: RefCell::default(),
             no_saving: RefCell::default(),
             no_microphone: RefCell::default(),
@@ -366,6 +368,17 @@ impl Desktop for FakeDesktop {
         Ok(summon)
     }
 
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String> {
+        Ok(self.push_to_talk.borrow().clone())
+    }
+
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
+        self.request(format!("setPushToTalk {}", keys.unwrap_or("null")));
+        let setting = keys.map(|keys| PushToTalk { keys: keys.to_owned(), taken: false });
+        *self.push_to_talk.borrow_mut() = setting.clone();
+        Ok(setting)
+    }
+
     fn spent(&self) -> Spent {
         self.request("spent");
         self.total.get()
@@ -427,6 +440,18 @@ impl Desktop for FakeDesktop {
             Err(refusal)
         };
         self.answer(Message::Listened(listened));
+    }
+
+    fn push_to_talk_down(&self) {
+        self.request("pushToTalkDown");
+        self.tell(Progress::PushToTalkDown);
+        self.answer(Message::Listened(Ok(!self.no_voice.get())));
+    }
+
+    fn push_to_talk_up(&self) {
+        self.request("pushToTalkUp");
+        self.tell(Progress::PushToTalkUp);
+        self.tell(Progress::PushToTalkStopped);
     }
 
     /// Stays open until the test ends it with `voice_came` or `voice_failed`, also once it is

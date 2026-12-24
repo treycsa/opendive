@@ -108,6 +108,7 @@ impl PanelView {
                     this.left.set(Some(Instant::now()));
                     if let Some(settings) = this.panel.settings_mut() {
                         settings.shortcut.blur();
+                        settings.push_to_talk.blur();
                     }
                     cx.notify();
                 }
@@ -253,6 +254,13 @@ impl PanelView {
             cx.stop_propagation();
             return self.after(window, cx);
         }
+        if let Some(settings) = self.panel.settings_mut()
+            && settings.push_to_talk.recording()
+        {
+            settings.push_to_talk.key_down(&press);
+            cx.stop_propagation();
+            return self.after(window, cx);
+        }
         let alone = !press.ctrl && !press.shift && !press.alt && !press.meta;
         if press.code == "Space" && press.ctrl && !press.shift && !press.alt && !press.meta {
             cx.stop_propagation();
@@ -278,8 +286,16 @@ impl PanelView {
         if let Some(settings) = self.panel.settings_mut()
             && settings.shortcut.recording()
         {
-            for name in gone {
+            for name in gone.iter().copied() {
                 settings.shortcut.key_up(&modifier(name, now));
+            }
+            self.after(window, cx);
+        }
+        if let Some(settings) = self.panel.settings_mut()
+            && settings.push_to_talk.recording()
+        {
+            for name in gone {
+                settings.push_to_talk.key_up(&modifier(name, now));
             }
             self.after(window, cx);
         }
@@ -1035,11 +1051,43 @@ impl PanelView {
             .child(controls::row("End pause", Some("Wait for quiet before sending the phrase.".into()), s).child(pause))
             .child(controls::row("Voice transcript", Some("Review and edit first, or send immediately.".into()), s).child(review));
         if !settings.voice_preferences_problem.is_empty() {
+            card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(settings.voice_preferences_problem.clone(), c.danger, s)));
+        }
+        let push_to_talk = &settings.push_to_talk;
+        let mut row = controls::row("Push to talk", Some("Hold to record, then release to review.".into()), s);
+        if push_to_talk.offers_disable() {
+            row = row.child(
+                push_button("disable-push-to-talk", "Disable", Kind::Plain, true, s, self.handle("disable-push-to-talk", cx).as_ref())
+                    .on_click(self.on(cx, |panel| {
+                        if let Some(settings) = panel.settings_mut() {
+                            settings.push_to_talk.disable();
+                        }
+                    })),
+            );
+        }
+        row = row.child(
+            push_button(
+                "push-to-talk",
+                push_to_talk.button(),
+                Kind::Plain,
+                true,
+                s,
+                self.handle("push-to-talk", cx).as_ref(),
+            )
+            .aria_description("Press, then the keys to hold while recording")
+            .on_click(self.on(cx, |panel| {
+                if let Some(settings) = panel.settings_mut() {
+                    settings.push_to_talk.press();
+                }
+            })),
+        );
+        card = card.child(rule(s)).child(row);
+        if !push_to_talk.note().is_empty() {
             card = card.child(
                 div()
                     .px(px(12.))
                     .pb(px(10.))
-                    .child(controls::note(settings.voice_preferences_problem.clone(), c.danger, s)),
+                    .child(controls::note(push_to_talk.note().to_owned(), c.danger, s)),
             );
         }
         // The folder is opened where the system shows files: named as the system names it.

@@ -13,6 +13,8 @@ use crate::settings::write;
 
 /// What the shortcut is called in the file.
 pub(crate) const SHORTCUT: &str = "shortcut";
+/// The optional shortcut that records until it is released.
+pub(crate) const PUSH_TO_TALK: &str = "push_to_talk";
 
 /// The shortcut saved at `path`, or nothing for the usual one.
 pub fn read(path: &Path) -> Option<String> {
@@ -25,6 +27,21 @@ pub fn save(path: &Path, shortcut: Option<&str>) -> io::Result<()> {
     match shortcut {
         Some(shortcut) => file.insert(SHORTCUT.to_owned(), shortcut.into()),
         None => file.remove(SHORTCUT),
+    };
+    write(path, &file)
+}
+
+/// The push-to-talk shortcut saved at `path`, when enabled.
+pub fn read_push_to_talk(path: &Path) -> Option<String> {
+    Some(saved(path).ok()?.get(PUSH_TO_TALK)?.as_str()?.to_owned())
+}
+
+/// Saves or disables push-to-talk without changing the summon shortcut or model settings.
+pub fn save_push_to_talk(path: &Path, shortcut: Option<&str>) -> io::Result<()> {
+    let mut file = saved(path)?;
+    match shortcut {
+        Some(shortcut) => file.insert(PUSH_TO_TALK.to_owned(), shortcut.into()),
+        None => file.remove(PUSH_TO_TALK),
     };
     write(path, &file)
 }

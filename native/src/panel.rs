@@ -11,7 +11,7 @@ use crate::desktop::{
     Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
 use crate::model_settings::{Done, ModelSettings};
-use crate::shortcut::{KeyPress, ShortcutSetting};
+use crate::shortcut::{KeyPress, PushToTalkSetting, ShortcutSetting};
 use crate::spent::spent_text;
 use crate::steps::{step_place, step_title};
 
@@ -138,6 +138,7 @@ pub struct SettingsView {
     pub shortcut: ShortcutSetting,
     pub voice_preferences: VoicePreferences,
     pub voice_preferences_problem: String,
+    pub push_to_talk: PushToTalkSetting,
     /// Why the log could not be opened.
     pub log_problem: String,
 }
@@ -520,6 +521,21 @@ impl Panel {
                 self.asking = false;
                 self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
             }
+            Progress::PushToTalkDown => {
+                self.voice = Voice::Listening;
+                self.levels.clear();
+                self.error.clear();
+                self.offer = None;
+            }
+            Progress::PushToTalkUp => {
+                if self.voice != Voice::Off {
+                    self.voice = Voice::Writing;
+                }
+            }
+            Progress::PushToTalkStopped => {
+                self.voice = Voice::Off;
+                self.levels.clear();
+            }
             Progress::Asking { turn, esc } => {
                 if turn == 1 {
                     // The goal is with the model now. The box is free for what the person says next.
@@ -585,6 +601,7 @@ impl Panel {
                 }
                 self.hear(open, &words);
             }
+            Progress::PushToTalkHeard(words) => self.write(&words),
             Progress::Unheard(message) => {
                 if self.voice != Voice::Off {
                     self.voice = Voice::Listening;
@@ -1038,6 +1055,7 @@ impl Panel {
             shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
             voice_preferences: self.desktop.voice_preferences(),
             voice_preferences_problem: String::new(),
+            push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
             log_problem: String::new(),
         });
         self.model_settings = (now == Some(Page::Model)).then(|| ModelSettings::new(Rc::clone(&self.desktop)));

@@ -71,6 +71,14 @@ pub struct Summon {
     pub usual: bool,
 }
 
+/// A separate global key that records while held and transcribes on release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushToTalk {
+    pub keys: String,
+    /// Another program holds it, so it cannot start recording.
+    pub taken: bool,
+}
+
 /// What the panel is shown with, from the shortcut or the tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
@@ -89,6 +97,12 @@ pub enum Progress {
     TextDelta(String),
     /// The model has finished its answer; provisional text can be removed before steps are shown.
     Replied,
+    /// A global push-to-talk key was pressed.
+    PushToTalkDown,
+    /// A global push-to-talk key was released; transcription is running.
+    PushToTalkUp,
+    /// Push-to-talk transcription has finished or its startup was cancelled.
+    PushToTalkStopped,
     /// A command, carried out or in dry-run only shown.
     Step(Step),
     /// A line the model wrote that could not be carried out.
@@ -106,6 +120,8 @@ pub enum Progress {
     Writing,
     /// What was said, written down. Empty when no words were in it.
     Heard(String),
+    /// What push-to-talk wrote down, left in the command box for review.
+    PushToTalkHeard(String),
     /// What was said could not be written down, with why.
     Unheard(String),
     /// How loud the open microphone was, from 0 to 1, for each twentieth of a second since it was
@@ -172,6 +188,10 @@ pub trait Desktop {
     /// Changes the shortcut at once, to keys such as "ctrl+shift+Space" or, with nothing, the usual
     /// ones. When they cannot be used, says why, and the old ones still work.
     fn set_shortcut(&self, keys: Option<&str>) -> Result<Summon, String>;
+    /// The optional push-to-talk key. Nothing when the feature is disabled.
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String>;
+    /// Registers or disables the push-to-talk key.
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String>;
     /// Everything spent through the app on this computer.
     fn spent(&self) -> Spent;
     /// Asks whether a newer version is out. Answered with [`Message::Newer`].
@@ -193,6 +213,10 @@ pub trait Desktop {
     /// [`Message::Listened`]: false, and it stays closed, when the voice file must be downloaded
     /// first. Reading the speech model off the disk takes a moment, so the window does not wait.
     fn listen(&self);
+    /// Begins a recording tied to the configured global push-to-talk key.
+    fn push_to_talk_down(&self);
+    /// Ends a push-to-talk recording and starts transcription.
+    fn push_to_talk_up(&self);
     /// Downloads the voice file. How far it is comes as progress, and the end as [`Message::Voice`].
     fn get_voice(&self);
     fn cancel_voice(&self);
