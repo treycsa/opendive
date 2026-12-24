@@ -5,7 +5,6 @@
 //! What takes a while is done on a thread of its own, and what it has to say comes back as a
 //! [`Signal`], which the windows take in turn. Nothing here draws or waits for a window.
 
-use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::fs;
 use std::path::PathBuf;
@@ -20,7 +19,9 @@ use opendive_core::{
     Agent, Command, Consent, Ending, Error, Event, Executor, FRAME_WIDTH, Mode, Model, ModelError, Phrases, Said, Session, Sound,
     Step, Stop, Written,
 };
-use opendive_model::{ChatModel, CodexModel, Config, OllamaModel, Provider, Settings, SpeechModel, Spent, codex, ollama, update};
+use opendive_model::{
+    ChatModel, CodexModel, Config, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
+};
 use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
@@ -677,7 +678,11 @@ impl Desk {
                 })?;
                 name = Some(config.model.clone());
                 let counter = self.counter();
-                Box::new(ChatModel::over_http(config).with_spent(move |spent| counter.count(spent)))
+                if config.is_realtime_vision() {
+                    Box::new(RealtimeModel::over_websocket(config).with_spent(move |spent| counter.count(spent)))
+                } else {
+                    Box::new(ChatModel::over_http(config).with_spent(move |spent| counter.count(spent)))
+                }
             }
         };
         log::write(&format!(
@@ -723,6 +728,8 @@ impl Desk {
                     self.signals.send(Signal::Call);
                 }
                 Event::Replied => self.signals.tell(Progress::Replied),
+                Event::Retrying => self.signals.tell(Progress::Retrying),
+                Event::Redirected => self.signals.tell(Progress::Redirected),
                 Event::Answered { .. } => {}
             }
         };

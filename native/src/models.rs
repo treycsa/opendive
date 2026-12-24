@@ -4,7 +4,7 @@
 use crate::desktop::{Offered, Provider};
 
 /// The models of a provider that takes a key, or nothing for the others. All of them read pictures
-/// and answer over the chat API. The empty one is the provider's usual one, which is chosen in
+/// and answer over chat or Realtime. The empty one is the provider's usual one, which is chosen in
 /// `crates/model/src/config.rs`: its label must match.
 pub fn models(provider: Provider) -> Option<Vec<Offered>> {
     let listed: &[(&str, &str)] = match provider {
@@ -25,6 +25,8 @@ pub fn models(provider: Provider) -> Option<Vec<Offered>> {
             ("gpt-6.3-astra", "GPT-6.3 Astra"),
             ("gpt-6.1-terra", "GPT-6.1 Terra"),
             ("gpt-6-luna", "GPT-6 Luna"),
+            ("gpt-realtime-2.1", "GPT Realtime 2.1"),
+            ("gpt-realtime-2.1-mini", "GPT Realtime 2.1 mini"),
         ],
         Provider::ChatGpt | Provider::Ollama | Provider::Other => return None,
     };

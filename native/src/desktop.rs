@@ -139,7 +139,7 @@ pub enum Progress {
     Asking { turn: usize, esc: bool },
     /// Provisional text from the model, shown while its answer is still being generated.
     TextDelta(String),
-    /// The model has finished its answer; provisional text can be removed before steps are shown.
+    /// The provisional reply is over; its draft can be removed before the answer is handled.
     Replied,
     /// A global push-to-talk key was pressed.
     PushToTalkDown,
@@ -147,6 +147,10 @@ pub enum Progress {
     PushToTalkUp,
     /// Push-to-talk transcription has finished or its startup was cancelled.
     PushToTalkStopped,
+    /// The mouse or desktop changed, so the provisional answer was discarded and a fresh screen will be asked about.
+    Retrying,
+    /// The person added a direction, so the provisional answer was discarded and the task will be re-asked.
+    Redirected,
     /// A command, carried out or in dry-run only shown.
     Step(Step),
     /// A line the model wrote that could not be carried out.

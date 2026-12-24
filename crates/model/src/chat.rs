@@ -75,6 +75,18 @@ impl<T: Transport> Model for ChatModel<T> {
     }
 
     fn next_stream(&mut self, ask: &Ask<'_>, on_delta: &mut dyn FnMut(&str)) -> Result<String, ModelError> {
+        self.next_stream_until(ask, on_delta, &mut || false)
+    }
+
+    fn next_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        if should_stop() {
+            return Err(ModelError::Stopped);
+        }
         let mut request = self.body(ask)?;
         request["stream"] = Value::Bool(true);
         let bytes = request.to_string();
@@ -88,12 +100,15 @@ impl<T: Transport> Model for ChatModel<T> {
                         parse_error = Some(error);
                     }
                 }
-                parse_error.is_none() && !stream.done
+                parse_error.is_none() && !stream.done && !should_stop()
             })
             .map_err(ModelError::Unreachable)?;
 
         if let Some(error) = parse_error {
             return Err(error);
+        }
+        if should_stop() {
+            return Err(ModelError::Stopped);
         }
         if !(200..300).contains(&answer.status) {
             return match answer.json() {
