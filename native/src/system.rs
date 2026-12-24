@@ -42,7 +42,7 @@ const PREVIEW_QUALITY: u8 = 72;
 const HEARD_EVERY: Duration = Duration::from_millis(100);
 
 /// A microphone that gave nothing but zeros for this long is not heard at all: no room is that quiet.
-const NO_SOUND_FOR: Duration = Duration::from_millis(1500);
+const NO_SOUND_FOR: Duration = Duration::from_secs(10);
 /// A held push-to-talk key records for at most two minutes.
 const PUSH_TO_TALK_LIMIT: Duration = Duration::from_secs(120);
 
