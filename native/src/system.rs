@@ -6,8 +6,9 @@
 //! [`Signal`], which the windows take in turn. Nothing here draws or waits for a window.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use opendive_model::{ChatModel, CodexModel, Config, OllamaModel, Provider, Setti
 use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
-use crate::desktop::{Change, Desktop, Message, Progress, Saved, Shot, Summon};
+use crate::desktop::{Change, Desktop, Message, PointerSpeed, Progress, Saved, Shot, Summon};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
 use crate::log;
@@ -138,6 +139,10 @@ impl Folders {
         self.config.join("settings.json")
     }
 
+    fn pointer_speed(&self) -> PathBuf {
+        self.config.join("pointer-speed")
+    }
+
     fn spent(&self) -> PathBuf {
         self.config.join("spent.json")
     }
@@ -184,6 +189,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct SystemDesktop {
     desk: Arc<Desk>,
     keys: Keys,
+    pointer_speed: Arc<AtomicU8>,
     /// The languages of the computer: what is said is most likely in one of them.
     languages: Vec<String>,
 }
@@ -192,7 +198,14 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
-        let executor = Executor::new(MainInput)
+        let pointer_speed = Arc::new(AtomicU8::new(
+            fs::read_to_string(folders.pointer_speed())
+                .ok()
+                .and_then(|code| code.trim().parse().ok())
+                .map_or(PointerSpeed::default().code(), |code| PointerSpeed::from_code(code).code()),
+        ));
+        let stop = Stop::default();
+        let executor = Executor::new(MainInput::new(pointer_speed.clone(), stop.clone()))
             .with_controls(SystemControls::default())
             .with_launcher(SystemLauncher);
         let mut session = Session::new(SystemScreen, executor);
@@ -204,7 +217,7 @@ impl SystemDesktop {
         Self {
             desk: Arc::new(Desk {
                 session: Mutex::new(session),
-                stop: Stop::default(),
+                stop,
                 said: Said::default(),
                 consent: Consent::default(),
                 working: AtomicBool::default(),
@@ -215,6 +228,7 @@ impl SystemDesktop {
                 signals,
             }),
             keys,
+            pointer_speed,
             languages: sys_locale::get_locales().collect(),
         }
     }
@@ -265,6 +279,20 @@ impl Desktop for SystemDesktop {
     fn set_mode(&self, mode: Mode) -> Result<(), String> {
         locked(&self.desk.session).set_mode(mode);
         Ok(())
+    }
+
+    fn pointer_speed(&self) -> PointerSpeed {
+        PointerSpeed::from_code(self.pointer_speed.load(Ordering::Relaxed))
+    }
+
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String> {
+        let path = self.desk.folders.pointer_speed();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+        }
+        fs::write(path, speed.code().to_string()).map_err(|error| format!("The pointer speed could not be saved: {error}"))?;
+        self.pointer_speed.store(speed.code(), Ordering::Relaxed);
+        Ok(speed)
     }
 
     fn model(&self) -> Result<String, String> {

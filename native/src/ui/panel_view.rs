@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Mode, Shot, Spot};
+use crate::desktop::{Message, Mode, PointerSpeed, Shot, Spot};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -916,6 +916,37 @@ impl PanelView {
             None => model_row,
         };
         let mut card = group(s).child(model_row);
+        let speed = settings.cursor_speed.speed();
+        let speeds = [
+            (PointerSpeed::Slow, "Slow"),
+            (PointerSpeed::Normal, "Normal"),
+            (PointerSpeed::Fast, "Fast"),
+        ];
+        let focus = ["cursor-speed-slow", "cursor-speed-normal", "cursor-speed-fast"]
+            .into_iter()
+            .map(|id| self.handle(id, cx))
+            .collect();
+        let change = speeds
+            .iter()
+            .map(|&(speed, _)| {
+                self.listener(cx, move |panel| {
+                    if let Some(settings) = panel.settings_mut() {
+                        settings.cursor_speed.choose(speed);
+                    }
+                })
+            })
+            .collect();
+        let speed_picker = segmented("cursor-speed", "Cursor speed", &speeds, speed, true, 150., s, focus, change);
+        let speed_row = controls::row("Cursor speed", Some("How quickly OpenDive moves the pointer".into()), s).child(speed_picker);
+        card = card.child(speed_row);
+        if !settings.cursor_speed.problem().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.cursor_speed.problem().to_owned(), c.danger, s)),
+            );
+        }
         let shortcut = &settings.shortcut;
         if shortcut.shown() {
             let mut row = controls::row("Shortcut", Some("Shows or hides Opendive".into()), s);

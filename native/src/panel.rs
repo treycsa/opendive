@@ -8,6 +8,7 @@ use std::rc::Rc;
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
 use crate::desktop::{Desktop, Message, Opening, Progress, Shot, Spent, message_of};
+use crate::cursor_speed::CursorSpeedSetting;
 use crate::model_settings::{Done, ModelSettings};
 use crate::shortcut::{KeyPress, ShortcutSetting};
 use crate::spent::spent_text;
@@ -133,6 +134,7 @@ impl Answer {
 
 /// The settings: one row each. One that takes more than a row, as the model does, has a page of its own.
 pub struct SettingsView {
+    pub cursor_speed: CursorSpeedSetting,
     pub shortcut: ShortcutSetting,
     /// Displays that can be selected for screen pictures.
     pub displays: Vec<crate::desktop::Display>,
@@ -1044,6 +1046,7 @@ impl Panel {
                 display_problem = "The selected display is no longer connected.".to_owned();
             }
             SettingsView {
+                cursor_speed: CursorSpeedSetting::new(Rc::clone(&self.desktop)),
                 shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
                 displays,
                 selected_display,

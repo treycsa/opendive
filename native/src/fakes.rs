@@ -12,7 +12,8 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, Progress, Provider, Saved, Shot, Size, Spent, Summon,
+    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, PointerSpeed, Progress, Provider, Saved, Shot, Size,
+    Spent, Summon,
 };
 
 /// A 1280×720 picture of a 1920×1080 screen. Its JPEG is a stand-in: tests never hold a real one.
@@ -83,6 +84,7 @@ pub struct FakeDesktop {
     /// "stop", "listen", "stopListening", "close".
     pub requests: RefCell<Vec<String>>,
     pub current: Cell<Mode>,
+    pub cursor_speed: Cell<PointerSpeed>,
     pub shot: RefCell<Shot>,
     /// Displays connected to the test computer.
     pub displays: RefCell<Vec<Display>>,
@@ -125,6 +127,7 @@ impl Default for FakeDesktop {
         Self {
             requests: RefCell::default(),
             current: Cell::new(Mode::DryRun),
+            cursor_speed: Cell::new(PointerSpeed::Normal),
             shot: RefCell::new(shot()),
             displays: RefCell::new(vec![display]),
             selected_display: Cell::new(Some(display.id)),
@@ -247,6 +250,16 @@ impl Desktop for FakeDesktop {
         ));
         self.current.set(mode);
         Ok(())
+    }
+
+    fn pointer_speed(&self) -> PointerSpeed {
+        self.cursor_speed.get()
+    }
+
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String> {
+        self.request(format!("setPointerSpeed {}", speed.label()));
+        self.cursor_speed.set(speed);
+        Ok(speed)
     }
 
     fn model(&self) -> Result<String, String> {

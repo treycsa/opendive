@@ -60,6 +60,49 @@ pub struct Summon {
     pub usual: bool,
 }
 
+/// How long the agent takes to move the pointer between two points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerSpeed {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+impl PointerSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slow => "Slow",
+            Self::Normal => "Normal",
+            Self::Fast => "Fast",
+        }
+    }
+
+    pub fn milliseconds(self) -> u64 {
+        match self {
+            Self::Slow => 500,
+            Self::Normal => 180,
+            Self::Fast => 60,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Slow => 0,
+            Self::Normal => 1,
+            Self::Fast => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Slow,
+            2 => Self::Fast,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// What the panel is shown with, from the shortcut or the tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
@@ -136,6 +179,8 @@ pub enum Message {
 pub trait Desktop {
     fn mode(&self) -> Mode;
     fn set_mode(&self, mode: Mode) -> Result<(), String>;
+    fn pointer_speed(&self) -> PointerSpeed;
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String>;
     /// The name of the model that goals are sent to, or why none is set up.
     fn model(&self) -> Result<String, String>;
     /// The setup saved in the app, or nothing when none was.
