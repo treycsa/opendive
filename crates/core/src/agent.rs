@@ -1,9 +1,10 @@
 //! A goal, worked on turn by turn: look at the screen, ask the model for the next commands,
 //! carry them out, and look again.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -11,6 +12,7 @@ use crate::command::Command;
 use crate::desktop::{Input, Screen};
 use crate::error::Error;
 use crate::executor::{Mode, Step};
+use crate::frame::Frame;
 use crate::gate::Danger;
 use crate::geometry::{Point, Scale};
 use crate::model::{Ask, Model, ModelError, Turn};
@@ -45,6 +47,9 @@ const COMES_BACK: usize = 8;
 /// taken as not moved. A mouse lying still can shiver by a unit or two.
 const SHIVER: i32 = 3;
 
+/// How often a streamed answer checks whether the desktop has changed since its picture was taken.
+const SCREEN_CHECK: Duration = Duration::from_millis(500);
+
 /// A way to stop a run from somewhere else, such as a button. A clone stops the same run.
 #[derive(Debug, Clone, Default)]
 pub struct Stop(Arc<AtomicBool>);
@@ -59,7 +64,8 @@ impl Stop {
         self.0.load(Ordering::SeqCst)
     }
 
-    fn clear(&self) {
+    /// Reset a completed run's stop before dispatching the next manual command or task.
+    pub fn clear(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
@@ -96,6 +102,11 @@ impl Said {
     /// What was said since the run last read.
     fn take(&self) -> Vec<String> {
         self.unread().as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Whether a person has added a direction the run has not read yet.
+    fn has_words(&self) -> bool {
+        self.unread().as_ref().is_some_and(|words| !words.is_empty())
     }
 
     /// The run means to end. If something was said that it has not read, that comes back and the
@@ -144,9 +155,14 @@ impl Consent {
 pub enum Event<'a> {
     /// The screen is being looked at and the model asked. Turns count from 1.
     Asking { turn: usize },
-    /// The model answered the turn.
+    /// The provisional reply ended, successfully or after its stream was interrupted.
     Replied,
-    /// A provisional part of the model's answer. It is not executed until the full answer arrives.
+    /// The mouse or desktop changed while the model answered, so a fresh screen will be asked about.
+    Retrying,
+    /// The person added a direction, so the reply will be discarded and asked again.
+    Redirected,
+    /// A part of the model's answer as it arrives. A complete command may be handled before the
+    /// rest of the answer, through the same approval and screen checks as a finished reply.
     TextDelta(&'a str),
     /// Where the next command will act, before it does.
     Aim(&'a Step),
@@ -288,12 +304,96 @@ impl<M: Model> Agent<M> {
                 controls: &controls,
                 past: &past,
             };
-            let reply = self.model.next_stream(&ask, &mut |text| on(Event::TextDelta(text)));
+            // If the person takes the mouse or the desktop changes while the model answers, stop
+            // that reply and ask again from a fresh picture. Its old picture is no longer current.
+            let cursor_at = session.pointer().ok();
+            let mut mouse_moved = false;
+            let mut screen_changed = false;
+            let stop = self.stop.clone();
+            let mut streamed = String::new();
+            let wait_for_completion = self.model.needs_completed_reply();
+            let mut first_command = None;
+            let command_ready = Cell::new(false);
+            let mut redirected = false;
+            // Check immediately before the request starts, then at most twice a second while it streams.
+            let mut checked_screen = Instant::now() - SCREEN_CHECK;
+            let mut should_stop = || {
+                if stop.asked() {
+                    return true;
+                }
+                if let Some(before) = cursor_at
+                    && let Ok(now) = session.pointer()
+                {
+                    mouse_moved |= now.x.abs_diff(before.x) > SHIVER as u32 || now.y.abs_diff(before.y) > SHIVER as u32;
+                }
+                if !screen_changed && checked_screen.elapsed() >= SCREEN_CHECK {
+                    checked_screen = Instant::now();
+                    if let Ok(current) = session.peek(FRAME_WIDTH) {
+                        screen_changed = frame_changed(&picture, &current);
+                    }
+                }
+                redirected |= self.said.has_words();
+                mouse_moved || screen_changed || command_ready.get() || redirected
+            };
+            let reply = self.model.next_stream_until(
+                &ask,
+                &mut |text| {
+                    on(Event::TextDelta(text));
+                    if first_command.is_none() {
+                        streamed.push_str(text);
+                        // split_terminator also returns an unterminated tail. A syntactically
+                        // valid prefix like "click 1 2" may still become "click 1 234".
+                        if wait_for_completion || !text.contains('\n') {
+                            return;
+                        }
+                        if let Some((complete, _)) = streamed.rsplit_once('\n')
+                            && let Some(line) = command_lines(complete).next()
+                            && line.parse::<Command>().is_ok()
+                        {
+                            first_command = Some(line.to_owned());
+                            command_ready.set(true);
+                        }
+                    }
+                },
+                &mut should_stop,
+            );
+            // A direction can arrive between the transport's last poll and its return, or while
+            // it is reporting a transport error. Let it supersede that response too.
+            redirected |= self.said.has_words();
             // A model that is stopped while it is asked fails, but the run was only stopped.
             if self.stop.asked() {
                 return Ok(Ending::Stopped);
             }
-            let reply = reply?;
+            if mouse_moved || screen_changed {
+                on(Event::Retrying);
+                if mouse_moved {
+                    if left.is_none() {
+                        left = cursor_at;
+                    }
+                    self.give_way(session, &mut left, &mut on)?;
+                }
+            }
+            if redirected {
+                let said = self.said.take();
+                if !said.is_empty() {
+                    on(Event::Redirected);
+                    past.push(Turn {
+                        reply: streamed,
+                        results: vec!["(the reply was stopped when the person added a direction)".to_owned()],
+                        said,
+                    });
+                    continue;
+                }
+            }
+            if mouse_moved || screen_changed {
+                continue;
+            }
+            // The first full command line is enough to start the existing gated action path.
+            // Ignore the rest of the answer and ask again from a fresh picture after it runs.
+            let reply = match (first_command, reply) {
+                (Some(command), Ok(_) | Err(ModelError::Stopped)) => command,
+                (_, result) => result?,
+            };
             on(Event::Replied);
 
             match no_command(&reply) {
@@ -309,7 +409,8 @@ impl<M: Model> Agent<M> {
 
             let mut results = Vec::new();
             let mut said = Vec::new();
-            for line in command_lines(&reply).take(MAX_LINES) {
+            let limit = if wait_for_completion { 1 } else { MAX_LINES };
+            for line in command_lines(&reply).take(limit) {
                 if self.stop.asked() {
                     return Ok(Ending::Stopped);
                 }
@@ -327,8 +428,9 @@ impl<M: Model> Agent<M> {
                 if !results.is_empty() && is_for_the_person(line) {
                     break;
                 }
-                match self.allowed(session, line, &mut left, &mut on) {
-                    Ok(Answer::Yes) => {}
+                let approved_at = match self.allowed(session, line, &mut left, &mut on) {
+                    Ok(Answer::Yes) => None,
+                    Ok(Answer::Confirmed(at)) => Some(at),
                     // It was stopped instead, which is seen below.
                     Ok(Answer::Stopped) => break,
                     Ok(Answer::No(words)) => {
@@ -341,6 +443,36 @@ impl<M: Model> Agent<M> {
                         results.push(left_out(line, &error, &mut on));
                         break;
                     }
+                };
+                // A fast reply can beat the next sample. The person may also have used
+                // the mouse to approve, so compare against its position after hand-back.
+                if session.mode() == Mode::Drive && (results.is_empty() || approved_at.is_some()) {
+                    let current = session.peek(FRAME_WIDTH)?;
+                    let baseline = approved_at.or(cursor_at);
+                    let moved = if let Some(at) = baseline {
+                        let now = session.pointer()?;
+                        now.x.abs_diff(at.x) > SHIVER as u32 || now.y.abs_diff(at.y) > SHIVER as u32
+                    } else {
+                        false
+                    };
+                    if moved || frame_changed(&picture, &current) {
+                        on(Event::Retrying);
+                        if moved {
+                            left = baseline;
+                        }
+                        results.push(format!("{line} (skipped because the desktop changed)"));
+                        break;
+                    }
+                }
+                if self.stop.asked() {
+                    return Ok(Ending::Stopped);
+                }
+                // Approval and mouse hand-back can take time. Recheck at the action boundary so
+                // a direction received during either wait still wins over this stale command.
+                said = self.said.take();
+                if !said.is_empty() {
+                    results.push(format!("{line} (not carried out: the person added a direction first)"));
+                    break;
                 }
                 match carry_out(session, line, &mut left, &mut on) {
                     Ok(step) => {
@@ -404,8 +536,10 @@ impl<M: Model> Agent<M> {
 
 /// What the person said to a risky step.
 enum Answer {
-    /// Yes, or the step is plain and they were not asked.
+    /// The step is plain and they were not asked.
     Yes,
+    /// They approved, and gave the pointer back at this position.
+    Confirmed(Point),
     /// Anything else, in their words.
     No(Vec<String>),
     Stopped,
@@ -454,7 +588,11 @@ impl<M> Agent<M> {
             at = now;
             // The yes was to this, and to nothing that came in its place.
             if back && rests && session.weigh(line)?.as_ref() == Some(&danger) {
-                return Ok(if self.stop.asked() { Answer::Stopped } else { Answer::Yes });
+                return Ok(if self.stop.asked() {
+                    Answer::Stopped
+                } else {
+                    Answer::Confirmed(at)
+                });
             }
         }
         Err(Error::Changed)
@@ -504,6 +642,37 @@ impl<M> Agent<M> {
         }
         Ok(true)
     }
+}
+
+/// Whether enough sampled screen areas changed that a streamed answer should be discarded.
+fn frame_changed(before: &Frame, after: &Frame) -> bool {
+    if before.display() != after.display() || before.size() != after.size() {
+        return true;
+    }
+    const ACROSS: u32 = 48;
+    const DOWN: u32 = 27;
+    const PIXEL_DELTA: i16 = 48;
+    let size = before.size();
+    if size.width == 0 || size.height == 0 {
+        return false;
+    }
+    let before = before.rgba();
+    let after = after.rgba();
+    let mut changed = 0;
+    for y in 0..DOWN {
+        let py = (y * size.height / DOWN).min(size.height - 1) as usize;
+        for x in 0..ACROSS {
+            let px = (x * size.width / ACROSS).min(size.width - 1) as usize;
+            let at = (py * size.width as usize + px) * 4;
+            let different = (0..3).any(|channel| (i16::from(before[at + channel]) - i16::from(after[at + channel])).abs() >= PIXEL_DELTA);
+            if different {
+                changed += 1;
+            }
+        }
+    }
+    // A handful of cursor, caret, or animation pixels should not interrupt a reply. A broad
+    // change such as a dialog, navigation, or window switch means the old picture is stale.
+    changed >= (ACROSS * DOWN / 20) as usize
 }
 
 /// What is wrong with a reply that does not begin with a command, or nothing when it does.

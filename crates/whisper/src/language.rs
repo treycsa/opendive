@@ -10,23 +10,36 @@ const LANGUAGES: &str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi f
 pub fn spoken(tags: &[String]) -> Vec<u32> {
     let mut spoken = vec![0];
     for tag in tags {
-        let code = tag.split(['-', '_']).next().unwrap_or_default().to_lowercase();
-        // The names some systems use for the same languages.
-        let code = match code.as_str() {
-            "nb" => "no",
-            "fil" => "tl",
-            "iw" => "he",
-            "jv" => "jw",
-            code => code,
-        };
-        let number = (0..).zip(LANGUAGES.split_whitespace()).find(|&(_, known)| known == code);
-        if let Some((number, _)) = number
+        if let Some(number) = number(tag)
             && !spoken.contains(&number)
         {
             spoken.push(number);
         }
     }
     spoken
+}
+
+/// The number of one language tag that the model knows.
+pub fn number(tag: &str) -> Option<u32> {
+    let code = tag.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    // The names some systems use for the same languages.
+    let code = match code.as_str() {
+        "nb" => "no",
+        "fil" => "tl",
+        "iw" => "he",
+        "jv" => "jw",
+        code => code,
+    };
+    (0..).zip(LANGUAGES.split_whitespace()).find(|&(_, known)| known == code).map(|(number, _)| number)
+}
+
+pub fn canonical(tag: &str) -> Option<&'static str> {
+    let number = number(tag)? as usize;
+    LANGUAGES.split_whitespace().nth(number)
+}
+
+pub fn codes() -> Vec<&'static str> {
+    LANGUAGES.split_whitespace().collect()
 }
 
 #[cfg(test)]

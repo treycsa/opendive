@@ -17,6 +17,7 @@ const BOUNDARY: &str = "opendive-part-7f3a9c41d2e84b06a5c1e97d";
 pub struct SpeechModel<T = HttpTransport> {
     config: Config,
     model: String,
+    language: Option<String>,
     transport: T,
     on_spent: OnSpent,
 }
@@ -38,9 +39,17 @@ impl<T: Transport> SpeechModel<T> {
         Ok(Self {
             config,
             model,
+            language: None,
             transport,
             on_spent: Box::new(|_| {}),
         })
+    }
+
+    /// Uses one language tag in transcription requests. Nothing keeps the endpoint's current
+    /// automatic language behavior.
+    pub fn with_language(mut self, language: Option<&str>) -> Self {
+        self.language = language.map(str::to_owned);
+        self
     }
 
     /// Calls `on_spent` with what each answer cost.
@@ -59,7 +68,7 @@ impl<T: Transport> SpeechModel<T> {
         if self.config.provider != Provider::Other {
             return Ok(());
         }
-        let answer = self.send(&form(&self.model, &quiet().wav()))?;
+        let answer = self.send(&form(&self.model, &quiet().wav(), None))?;
         if let 401 | 403 = answer.status {
             return answer.json().map(drop);
         }
@@ -73,7 +82,7 @@ impl<T: Transport> SpeechModel<T> {
 
     /// The words said in `sound`. Empty when the model heard none.
     pub fn words(&self, sound: &Sound) -> Result<String, ModelError> {
-        let answer = self.send(&form(&self.model, &sound.wav()))?;
+        let answer = self.send(&form(&self.model, &sound.wav(), self.language.as_deref()))?;
         let body = answer.json()?;
         if let Some(spent) = Spent::on(&body, self.config.provider) {
             (self.on_spent)(spent);
@@ -93,12 +102,25 @@ impl<T: Transport> SpeechModel<T> {
 }
 
 /// The form a speech endpoint takes: the name of the model, and the sound as a file.
-fn form(model: &str, wav: &[u8]) -> Vec<u8> {
+fn form(model: &str, wav: &[u8], language: Option<&str>) -> Vec<u8> {
     let mut form = format!(
-        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n\
-         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
     )
     .into_bytes();
+    if let Some(language) = language {
+        form.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    form.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
     form.extend_from_slice(wav);
     form.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     form

@@ -33,6 +33,8 @@ opendive-model.workspace = true
 opendive-platform.workspace = true
 opendive-whisper.workspace = true
 opendive-window.workspace = true
+serde_json.workspace = true
+serde.workspace = true
 # The languages of the computer, which speech written down on it is most likely in.
 sys-locale = "0.3"
 time = { version = "0.3", features = ["formatting"] }

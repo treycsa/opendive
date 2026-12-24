@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::address;
 use crate::config::{BASE_URL, MODEL, PROVIDER, Provider, SPEECH_MODEL, USUAL_SPEECH_MODEL};
-use crate::shortcut::{self, SHORTCUT};
+use crate::shortcut::{self, PUSH_TO_TALK, SHORTCUT};
 
 /// The fewest characters a key must have for its end to be shown: the end of a shorter one
 /// would give too much of it away.
@@ -107,19 +107,29 @@ impl Settings {
         serde_json::from_slice(&fs::read(path).ok()?).ok()
     }
 
-    /// Writes the settings to `path`. A shortcut saved there stays.
+    /// Writes the settings to `path`. Saved shortcuts stay.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut file = serde_json::to_value(self).map_err(io::Error::other)?;
         if let Some(shortcut) = shortcut::read(path) {
             file[SHORTCUT] = shortcut.into();
         }
+        if let Some(shortcut) = shortcut::read_push_to_talk(path) {
+            file[PUSH_TO_TALK] = shortcut.into();
+        }
         write(path, &file)
     }
 
-    /// Deletes the settings saved at `path`. Having none is fine, and a shortcut saved there stays.
+    /// Deletes the settings saved at `path`. Having none is fine, and saved shortcuts stay.
     pub fn forget(path: &Path) -> io::Result<()> {
+        let mut shortcuts = serde_json::Map::new();
         if let Some(shortcut) = shortcut::read(path) {
-            return write(path, &serde_json::json!({ SHORTCUT: shortcut }));
+            shortcuts.insert(SHORTCUT.to_owned(), shortcut.into());
+        }
+        if let Some(shortcut) = shortcut::read_push_to_talk(path) {
+            shortcuts.insert(PUSH_TO_TALK.to_owned(), shortcut.into());
+        }
+        if !shortcuts.is_empty() {
+            return write(path, &shortcuts);
         }
         match fs::remove_file(path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),

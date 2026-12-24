@@ -556,6 +556,37 @@ fn opens_them_from_the_gear_which_shuts_them_again() {
 }
 
 #[test]
+fn settings_expose_connected_displays_and_switch_with_a_fresh_picture() {
+    let mut window = open();
+    window.panel.press_settings();
+
+    let settings = window.panel.settings().unwrap();
+    assert_eq!(settings.displays.len(), 1);
+    assert_eq!(settings.selected_display, Some(1));
+
+    window.panel.select_display(1);
+    assert!(window.panel.shot_info().is_none());
+    assert!(window.sent("selectDisplay ").iter().any(|request| request == "selectDisplay 1"));
+    assert!(window.sent("look").iter().any(|request| request == "look"));
+    window.settle();
+    assert_eq!(window.panel.shot_info().as_deref(), Some("1280 × 720 · 38 ms"));
+}
+
+#[test]
+fn settings_keep_the_display_picker_when_the_selected_display_disconnected() {
+    let desktop = FakeDesktop::default();
+    desktop.selected_display.set(Some(2));
+    // Only display 1 remains connected, but display 2 is still selected in the Session.
+    let mut window = start(desktop);
+    window.panel.press_settings();
+
+    let settings = window.panel.settings().unwrap();
+    assert_eq!(settings.displays.len(), 1);
+    assert_eq!(settings.selected_display, Some(2));
+    assert!(settings.shows_display_picker());
+}
+
+#[test]
 fn goes_back_from_the_model_to_where_it_was_opened_from() {
     let mut window = open();
     window.panel.press_settings();

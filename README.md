@@ -16,10 +16,14 @@ With [Ollama](#models), the model and the voice both run on your computer. Nothi
 ## Features
 
 - [x] Say it or write it
+- [x] Choose a display, microphone and transcription language
+- [x] Hold a shortcut to dictate, then review the words before sending
+- [x] Adjust voice detection, background noise filtering and the pause that ends a phrase
 - [x] Clicks, types, scrolls, drags, and opens apps, folders and websites by name
 - [x] Asks for your **Yes** before it sends, buys, deletes, installs or closes something
 - [x] Change your mind while it works, or press Esc to stop it
 - [x] Waits while you move the mouse
+- [x] Choose how quickly its cursor moves, so you can follow each step
 - [x] Dry-run, to only see where it would act
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says
@@ -54,9 +58,10 @@ Press **Add a model** and pick one that can read a picture.
 | Ollama | Pick a model, such as `qwen3-vl:4b` | Stays on your computer | Stays on your computer |
 | Server | Its address and model | That address | That address, or stays on your computer |
 
-- Each turn sends your goal, the steps so far and a picture of your main display.
+- Each turn sends your goal, the steps so far and a picture of the display you selected in Settings. The main display is the default.
+- OpenAI's **GPT Realtime 2.1** choices use the Realtime WebSocket API for streamed text and image input. They are billed through your OpenAI API account; they do not use a ChatGPT plan or send continuous video.
 - Your key and a log of each goal stay on your computer. The log leaves out keys and what was typed.
-- Voice on your computer uses Whisper (60 MB, downloaded once you allow it).
+- Voice on your computer uses Whisper (60 MB, downloaded once you allow it). Choose a transcription language in Settings, or leave it automatic.
 - At start, opendive asks opendive.chat for the newest version. It downloads nothing by itself. A copy from the
   Microsoft Store does not ask: the Store updates it.
 

@@ -61,6 +61,19 @@ impl Whisper {
     /// Reads the model from its file. `languages` are those of the person's computer, named as in
     /// `en-US`: what is said is taken to be in one of them, or in English.
     pub fn open(path: &Path, languages: &[String]) -> Result<Self, WhisperError> {
+        Self::open_with_language(path, languages, None)
+    }
+
+    /// Reads the model and uses `language` alone when one was selected, or the computer's
+    /// languages when it is left on automatic selection.
+    pub fn open_with_language(
+        path: &Path,
+        locales: &[String],
+        language: Option<&str>,
+    ) -> Result<Self, WhisperError> {
+        let selected = language
+            .map(|language| language::number(language).ok_or_else(|| WhisperError::Language(language.to_owned())))
+            .transpose()?;
         let bytes = fs::read(path).map_err(|error| WhisperError::File(error.to_string()))?;
         let Parts {
             config,
@@ -72,11 +85,12 @@ impl Whisper {
             return Err(WhisperError::File("it is for another kind of model".to_owned()));
         }
         let weights = VarBuilder::from_tensors(weights, DType::F32, &Device::Cpu);
-        let model = model::Whisper::load(&weights, config.clone()).map_err(|error| WhisperError::File(error.to_string()))?;
-        let languages = language::spoken(languages);
+        let model = model::Whisper::load(&weights, config.clone())
+            .map_err(|error| WhisperError::File(error.to_string()))?;
+        let languages = selected.map_or_else(|| language::spoken(locales), |number| vec![number]);
         let mut opening = Vec::new();
         // The hint is in English, and would pull another language towards it.
-        if languages.len() == 1 {
+        if languages.len() == 1 && languages.first() == Some(&0) {
             opening.push(SAID_BEFORE);
             opening.extend(in_pieces(HINT, &pieces[..END as usize]));
         }
@@ -89,6 +103,18 @@ impl Whisper {
             languages,
             opening,
         })
+    }
+
+    pub fn supports_language(language: &str) -> bool {
+        language::number(language).is_some()
+    }
+
+    pub fn canonical_language(language: &str) -> Option<&'static str> {
+        language::canonical(language)
+    }
+
+    pub fn language_codes() -> Vec<&'static str> {
+        language::codes()
     }
 
     /// The words said in `sound`, of which the first 30 seconds are heard. Empty when there were none.

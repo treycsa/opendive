@@ -12,7 +12,8 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, Progress, Provider, Saved, Shot, Size, Spent, Summon,
+    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
+    VoicePreferences,
 };
 
 /// A 1280×720 picture of a 1920×1080 screen. Its JPEG is a stand-in: tests never hold a real one.
@@ -83,13 +84,22 @@ pub struct FakeDesktop {
     /// "stop", "listen", "stopListening", "close".
     pub requests: RefCell<Vec<String>>,
     pub current: Cell<Mode>,
+    pub available_microphones: RefCell<Vec<Microphone>>,
+    pub selected_microphone: RefCell<Option<Microphone>>,
+    pub voice_language: RefCell<Option<String>>,
+    pub cursor_speed: Cell<PointerSpeed>,
     pub shot: RefCell<Shot>,
+    /// Displays connected to the test computer.
+    pub displays: RefCell<Vec<Display>>,
+    /// The explicitly selected display, or none when using the system default.
+    pub selected_display: Cell<Option<u32>>,
     /// The model goals are sent to. Empty when none is set up.
     pub model_name: RefCell<String>,
     /// When set, look, send, getting the update and opening the log are refused with this sentence.
     pub refusal: RefCell<String>,
     /// The setup saved in the app, and the key that goes with it.
     pub saved: RefCell<Option<Saved>>,
+    pub voice_preferences: RefCell<VoicePreferences>,
     pub saved_key: RefCell<String>,
     /// What Codex says of itself. Nothing while it has not answered: then it never does.
     pub codex: RefCell<Option<CodexState>>,
@@ -99,6 +109,7 @@ pub struct FakeDesktop {
     /// Everything spent so far.
     pub total: Cell<Spent>,
     pub summon: RefCell<Summon>,
+    pub push_to_talk: RefCell<Option<PushToTalk>>,
     /// When set, the shortcut cannot be changed, with this sentence.
     pub no_shortcut: RefCell<String>,
     /// When set, settings cannot be saved or forgotten, with this sentence.
@@ -117,13 +128,21 @@ pub struct FakeDesktop {
 
 impl Default for FakeDesktop {
     fn default() -> Self {
+        let display = shot().display;
         Self {
             requests: RefCell::default(),
             current: Cell::new(Mode::DryRun),
+            available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
+            selected_microphone: RefCell::default(),
+            voice_language: RefCell::default(),
+            cursor_speed: Cell::new(PointerSpeed::Normal),
             shot: RefCell::new(shot()),
+            displays: RefCell::new(vec![display]),
+            selected_display: Cell::new(Some(display.id)),
             model_name: RefCell::new("test-model".to_owned()),
             refusal: RefCell::default(),
             saved: RefCell::default(),
+            voice_preferences: RefCell::default(),
             saved_key: RefCell::default(),
             codex: RefCell::new(Some(CodexState::Missing)),
             ollama: RefCell::new(OllamaState::Missing),
@@ -134,6 +153,7 @@ impl Default for FakeDesktop {
                 taken: false,
                 usual: true,
             }),
+            push_to_talk: RefCell::new(None),
             no_shortcut: RefCell::default(),
             no_saving: RefCell::default(),
             no_microphone: RefCell::default(),
@@ -242,6 +262,50 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
 
+    fn microphones(&self) -> Result<Vec<Microphone>, String> {
+        Ok(self.available_microphones.borrow().clone())
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        self.selected_microphone.borrow().clone()
+    }
+
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
+        self.request(format!(
+            "setMicrophone {}",
+            microphone.as_ref().map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
+        ));
+        if microphone
+            .as_ref()
+            .is_some_and(|selected| !self.available_microphones.borrow().contains(selected))
+        {
+            return Err("That input device is no longer available.".to_owned());
+        }
+        *self.selected_microphone.borrow_mut() = microphone.clone();
+        Ok(microphone)
+    }
+
+    fn voice_language(&self) -> Option<String> {
+        self.voice_language.borrow().clone()
+    }
+
+    fn set_voice_language(&self, language: Option<&str>) -> Result<Option<String>, String> {
+        self.request(format!("setVoiceLanguage {}", language.unwrap_or("auto")));
+        let language = language.map(str::to_owned);
+        *self.voice_language.borrow_mut() = language.clone();
+        Ok(language)
+    }
+
+    fn pointer_speed(&self) -> PointerSpeed {
+        self.cursor_speed.get()
+    }
+
+    fn set_pointer_speed(&self, speed: PointerSpeed) -> Result<PointerSpeed, String> {
+        self.request(format!("setPointerSpeed {}", speed.label()));
+        self.cursor_speed.set(speed);
+        Ok(speed)
+    }
+
     fn model(&self) -> Result<String, String> {
         self.request("model");
         let name = self.model_name.borrow();
@@ -255,6 +319,16 @@ impl Desktop for FakeDesktop {
     fn settings(&self) -> Option<Saved> {
         self.request("settings");
         self.saved.borrow().clone()
+    }
+
+    fn voice_preferences(&self) -> VoicePreferences {
+        *self.voice_preferences.borrow()
+    }
+
+    fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
+        self.request("saveVoicePreferences");
+        *self.voice_preferences.borrow_mut() = settings;
+        Ok(())
     }
 
     /// Saves as the real side does: an empty key keeps the one saved for that provider, and a
@@ -353,6 +427,17 @@ impl Desktop for FakeDesktop {
         Ok(summon)
     }
 
+    fn push_to_talk(&self) -> Result<Option<PushToTalk>, String> {
+        Ok(self.push_to_talk.borrow().clone())
+    }
+
+    fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
+        self.request(format!("setPushToTalk {}", keys.unwrap_or("null")));
+        let setting = keys.map(|keys| PushToTalk { keys: keys.to_owned(), taken: false });
+        *self.push_to_talk.borrow_mut() = setting.clone();
+        Ok(setting)
+    }
+
     fn spent(&self) -> Spent {
         self.request("spent");
         self.total.get()
@@ -367,6 +452,24 @@ impl Desktop for FakeDesktop {
     fn get_update(&self) -> Result<(), String> {
         self.request("getUpdate");
         self.refused().map_or(Ok(()), Err)
+    }
+
+    fn displays(&self) -> Result<Vec<Display>, String> {
+        self.request("displays");
+        Ok(self.displays.borrow().clone())
+    }
+
+    fn selected_display(&self) -> Option<u32> {
+        self.selected_display.get()
+    }
+
+    fn select_display(&self, id: u32) -> Result<(), String> {
+        self.request(format!("selectDisplay {id}"));
+        if !self.displays.borrow().iter().any(|display| display.id == id) {
+            return Err("No display was found.".to_owned());
+        }
+        self.selected_display.set(Some(id));
+        Ok(())
     }
 
     fn look(&self) {
@@ -414,6 +517,18 @@ impl Desktop for FakeDesktop {
             Err(refusal)
         };
         self.answer(Message::Listened(listened));
+    }
+
+    fn push_to_talk_down(&self) {
+        self.request("pushToTalkDown");
+        self.tell(Progress::PushToTalkDown);
+        self.answer(Message::Listened(Ok(!self.no_voice.get())));
+    }
+
+    fn push_to_talk_up(&self) {
+        self.request("pushToTalkUp");
+        self.tell(Progress::PushToTalkUp);
+        self.tell(Progress::PushToTalkStopped);
     }
 
     /// Stays open until the test ends it with `voice_came` or `voice_failed`, also once it is
