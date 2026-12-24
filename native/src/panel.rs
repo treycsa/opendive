@@ -11,6 +11,7 @@ use crate::desktop::{
     Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
 use crate::model_settings::{Done, ModelSettings};
+use crate::microphone::MicrophoneSetting;
 use crate::shortcut::{KeyPress, PushToTalkSetting, ShortcutSetting};
 use crate::spent::spent_text;
 use crate::steps::{step_place, step_title};
@@ -135,6 +136,7 @@ impl Answer {
 
 /// The settings: one row each. One that takes more than a row, as the model does, has a page of its own.
 pub struct SettingsView {
+    pub microphone: MicrophoneSetting,
     pub shortcut: ShortcutSetting,
     pub voice_preferences: VoicePreferences,
     pub voice_preferences_problem: String,
@@ -1052,6 +1054,7 @@ impl Panel {
             return;
         }
         self.settings = (now == Some(Page::Settings)).then(|| SettingsView {
+            microphone: MicrophoneSetting::new(Rc::clone(&self.desktop)),
             shortcut: ShortcutSetting::new(Rc::clone(&self.desktop), self.mac),
             voice_preferences: self.desktop.voice_preferences(),
             voice_preferences_problem: String::new(),

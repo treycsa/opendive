@@ -16,6 +16,7 @@ With [Ollama](#models), the model and the voice both run on your computer. Nothi
 ## Features
 
 - [x] Say it or write it
+- [x] Choose which microphone voice input uses
 - [x] Clicks, types, scrolls, drags, and opens apps, folders and websites by name
 - [x] Asks for your **Yes** before it sends, buys, deletes, installs or closes something
 - [x] Change your mind while it works, or press Esc to stop it

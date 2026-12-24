@@ -12,7 +12,7 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, OllamaState, Opening, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
+    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
     VoicePreferences,
 };
 
@@ -84,6 +84,8 @@ pub struct FakeDesktop {
     /// "stop", "listen", "stopListening", "close".
     pub requests: RefCell<Vec<String>>,
     pub current: Cell<Mode>,
+    pub available_microphones: RefCell<Vec<Microphone>>,
+    pub selected_microphone: RefCell<Option<Microphone>>,
     pub shot: RefCell<Shot>,
     /// The model goals are sent to. Empty when none is set up.
     pub model_name: RefCell<String>,
@@ -123,6 +125,8 @@ impl Default for FakeDesktop {
         Self {
             requests: RefCell::default(),
             current: Cell::new(Mode::DryRun),
+            available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
+            selected_microphone: RefCell::default(),
             shot: RefCell::new(shot()),
             model_name: RefCell::new("test-model".to_owned()),
             refusal: RefCell::default(),
@@ -245,6 +249,29 @@ impl Desktop for FakeDesktop {
         ));
         self.current.set(mode);
         Ok(())
+    }
+
+    fn microphones(&self) -> Result<Vec<Microphone>, String> {
+        Ok(self.available_microphones.borrow().clone())
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        self.selected_microphone.borrow().clone()
+    }
+
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
+        self.request(format!(
+            "setMicrophone {}",
+            microphone.as_ref().map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
+        ));
+        if microphone
+            .as_ref()
+            .is_some_and(|selected| !self.available_microphones.borrow().contains(selected))
+        {
+            return Err("That input device is no longer available.".to_owned());
+        }
+        *self.selected_microphone.borrow_mut() = microphone.clone();
+        Ok(microphone)
     }
 
     fn model(&self) -> Result<String, String> {

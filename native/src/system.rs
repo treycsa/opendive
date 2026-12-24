@@ -5,6 +5,7 @@
 //! What takes a while is done on a thread of its own, and what it has to say comes back as a
 //! [`Signal`], which the windows take in turn. Nothing here draws or waits for a window.
 
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,7 @@ use opendive_model::{ChatModel, CodexModel, Config, OllamaModel, Provider, Setti
 use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
-use crate::desktop::{Change, Desktop, Message, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
+use crate::desktop::{Change, Desktop, Message, Microphone, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
 use crate::log;
@@ -138,6 +139,10 @@ impl Folders {
 
     pub fn settings(&self) -> PathBuf {
         self.config.join("settings.json")
+    }
+
+    fn microphone(&self) -> PathBuf {
+        self.config.join("microphone")
     }
 
     fn spent(&self) -> PathBuf {
@@ -282,8 +287,9 @@ impl SystemDesktop {
 
     fn start_listening(&self, push_to_talk: Option<Arc<AtomicBool>>) {
         let languages = self.languages.clone();
+        let microphone = self.microphone();
         self.on_a_thread(
-            move |desk| Message::Listened(desk.listen(&languages, push_to_talk)),
+            move |desk| Message::Listened(desk.listen(&languages, microphone.as_ref(), push_to_talk)),
             |broke| Message::Listened(Err(broke)),
         );
     }
@@ -297,6 +303,42 @@ impl Desktop for SystemDesktop {
     fn set_mode(&self, mode: Mode) -> Result<(), String> {
         locked(&self.desk.session).set_mode(mode);
         Ok(())
+    }
+
+    fn microphones(&self) -> Result<Vec<Microphone>, String> {
+        let mut devices = opendive_platform::input_devices().map_err(|error| error.to_string())?;
+        devices.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+        Ok(devices)
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        let saved = fs::read_to_string(self.desk.folders.microphone()).ok()?;
+        let (id, name) = saved.split_once('\n')?;
+        let id = id.trim().to_owned();
+        let name = name.trim_end().to_owned();
+        (!name.is_empty()).then_some(Microphone { id, name })
+    }
+
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
+        if let Some(microphone) = microphone {
+            if !self.microphones()?.contains(&microphone) {
+                return Err("That input device is no longer available. Choose another microphone.".to_owned());
+            }
+            let path = self.desk.folders.microphone();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("The setting folder could not be created: {error}"))?;
+            }
+            fs::write(path, format!("{}\n{}", microphone.id, microphone.name))
+                .map_err(|error| format!("The microphone could not be saved: {error}"))?;
+            Ok(Some(microphone))
+        } else {
+            match fs::remove_file(self.desk.folders.microphone()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("Automatic microphone selection could not be saved: {error}"))
+                }
+                _ => Ok(None),
+            }
+        }
     }
 
     fn model(&self) -> Result<String, String> {
@@ -607,7 +649,7 @@ impl Desk {
     /// Opens the microphone, which stays open until it is closed. It is refused when what it hears
     /// could not be written down, so nobody speaks for nothing. False when all that is missing is the
     /// voice file.
-    fn listen(&self, languages: &[String], push_to_talk: Option<Arc<AtomicBool>>) -> Result<bool, String> {
+    fn listen(&self, languages: &[String], microphone: Option<&Microphone>, push_to_talk: Option<Arc<AtomicBool>>) -> Result<bool, String> {
         let Some(mut write) = self.writer(languages)? else {
             return Ok(false);
         };
@@ -617,7 +659,7 @@ impl Desk {
             self.signals.tell(Progress::PushToTalkStopped);
             return Ok(true);
         }
-        let listening = Listening::start().map_err(|error| {
+        let listening = Listening::start_with_device(microphone).map_err(|error| {
             let error = error.to_string();
             log::write(&format!("the microphone failed: {}", words::reason(&error)));
             error

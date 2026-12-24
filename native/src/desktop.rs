@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, Spot, SpeechThreshold, Step};
+pub use opendive_platform::InputDevice as Microphone;
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
 pub use opendive_model::{Provider, Spent};
@@ -163,6 +164,9 @@ pub enum Message {
 pub trait Desktop {
     fn mode(&self) -> Mode;
     fn set_mode(&self, mode: Mode) -> Result<(), String>;
+    fn microphones(&self) -> Result<Vec<Microphone>, String>;
+    fn microphone(&self) -> Option<Microphone>;
+    fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String>;
     /// The name of the model that goals are sent to, or why none is set up.
     fn model(&self) -> Result<String, String>;
     /// The setup saved in the app, or nothing when none was.

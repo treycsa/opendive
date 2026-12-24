@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Mode, NoiseFilter, PhrasePause, Shot, SpeechThreshold, Spot};
+use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, Shot, SpeechThreshold, Spot};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -930,6 +930,43 @@ impl PanelView {
             None => model_row,
         };
         let mut card = group(s).child(model_row);
+        let microphone_choices = settings.microphone.choices();
+        let microphone_items: Vec<String> = microphone_choices.iter().map(|(_, name)| name.clone()).collect();
+        let microphone_values: Vec<Option<Microphone>> = microphone_choices.iter().map(|(device, _)| device.clone()).collect();
+        let selected_microphone = microphone_choices
+            .iter()
+            .position(|(device, _)| device.as_ref() == settings.microphone.selected());
+        let microphone_button = pop_up_button(
+            "microphone",
+            "Microphone",
+            settings.microphone.label(),
+            true,
+            s,
+            self.handle("microphone", cx).as_ref(),
+            &self.provider_area,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let area = this.provider_area.clone();
+            let items = microphone_items.clone();
+            let values = microphone_values.clone();
+            this.open_menu(&area, items, selected_microphone, window, cx, move |panel, index| {
+                if let Some(settings) = panel.settings_mut() {
+                    let microphone = values.get(index).and_then(|microphone| microphone.as_ref()).cloned();
+                    settings.microphone.choose(microphone);
+                }
+            });
+        }));
+        card = card.child(
+            controls::row("Microphone", Some("Choose the input device for voice".into()), s).child(microphone_button),
+        );
+        if !settings.microphone.problem().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(controls::note(settings.microphone.problem().to_owned(), c.danger, s)),
+            );
+        }
         let shortcut = &settings.shortcut;
         if shortcut.shown() {
             let mut row = controls::row("Shortcut", Some("Shows or hides Opendive".into()), s);

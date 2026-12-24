@@ -13,6 +13,7 @@ pub mod fakes;
 pub mod hotkeys;
 pub mod input;
 pub mod log;
+pub mod microphone;
 pub mod model_settings;
 pub mod models;
 pub mod panel;
