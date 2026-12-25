@@ -41,14 +41,17 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 
 ## Performance snapshot
 
-Per-step latency is dominated by one model roundtrip plus screen capture per turn. What this slice changes:
+Per-step latency is dominated by one model roundtrip plus screen capture per turn. Streaming behavior depends on the provider path:
 
-- Replies stream, and the first complete command line is dispatched as soon as it arrives instead of waiting for the whole answer.
+- Direct OpenAI-compatible providers stream reply deltas, and the first complete command line is dispatched as soon as it arrives.
+- When a turn goes through the operational local gateway, its current Qwen adapter requests a complete non-streamed model answer; the HTTP handler then emits that completed answer as one SSE content chunk. The Rust client cannot show model deltas before the gateway finishes the whole turn.
+- A live snapshot on 2026-12-24 showed 5–11 seconds for short text turns and 42–88 seconds for recent screen turns. The configured Qwen4 service was reachable and loaded; TeesPC's Ollama had no model loaded. The slow screen turns are on the selected remote model path, not a cold local Ollama load.
+- The operational gateway source is outside this repository's Git worktree. Version its source in the OpenDive PR flow before changing this route. The streaming implementation needs a request/job-scoped bounded event queue between the worker and HTTP handler, upstream SSE parsing, cancellation on disconnect, and one fully assembled validated response as the only input to command parsing and approval.
 - `look`/`peek` take one monitor enumeration per frame (`Screen::capture_display`) rather than listing displays twice for every picture.
 - Screen-change checks while streaming stay capped at twice a second and only interrupt on a broad change.
 - Words already waiting before an ask no longer discard the in-flight request; they are carried to the command loop and next turn.
 
-Next candidates: prelist UI-automation controls in parallel with the model request, capture the next picture off the UI thread, and shorten the fixed post-turn settle with desktop-change events.
+Next candidates after true gateway streaming: prelist UI-automation controls in parallel with the model request, capture the next picture off the UI thread, and shorten the fixed post-turn settle with desktop-change events.
 
 ## Release gates for the current slice
 
