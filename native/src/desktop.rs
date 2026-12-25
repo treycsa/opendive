@@ -243,7 +243,7 @@ pub trait Desktop {
     /// [`Message::Ollama`].
     fn ask_ollama(&self);
     fn shortcut(&self) -> Result<Summon, String>;
-    /// Whether the global, unmodified backslash key is registered to mute the microphone.
+    /// Whether the global, unmodified M key is registered to mute the microphone.
     fn mute_available(&self) -> bool {
         true
     }

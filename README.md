@@ -9,13 +9,14 @@ For Windows and macOS, with any provider and any model.
 
 ![Told out loud to open Settings and turn on Dark mode, opendive opens it, clicks Appearance, then the switch, and the screen goes dark](docs/goal.gif)
 
-## 100% open source, 100% local, 0 telemetry
+## Open source, with clear data routing
 
-With [Ollama](#models), the model and the voice both run on your computer. Nothing leaves it, and you need no key or account.
+OpenDive sends goals and screen images to the model provider you select. Ollama keeps those on your computer. Voice input can use local Whisper or a configured speech model. If you set `ELEVENLABS_API_KEY`, OpenDive sends the text of spoken replies to ElevenLabs; otherwise it uses your computer's speech engine. OpenDive does not send product analytics or goal logs. It checks opendive.chat for update availability when it starts.
 
 ## Features
 
 - [x] Say it or write it
+- [x] Hands-free voice with **M** as a global mute shortcut when available
 - [x] Choose a display, microphone and transcription language
 - [x] Hold a shortcut to dictate, then review the words before sending
 - [x] Adjust voice detection, background noise filtering and the pause that ends a phrase
@@ -51,17 +52,19 @@ It is not signed yet, so your computer warns you first:
 
 Press **Add a model** and pick one that can read a picture.
 
-| Connection | Set up | Your goal and screen go to | Your voice |
-| --- | --- | --- | --- |
-| ChatGPT plan | `npm i -g @openai/codex`, then `codex login` | OpenAI, through Codex | Stays on your computer |
-| OpenRouter or OpenAI | Paste your key | That provider | That provider |
-| Ollama | Pick a model, such as `qwen3-vl:4b` | Stays on your computer | Stays on your computer |
-| Server | Its address and model | That address | That address, or stays on your computer |
+| Connection | Set up | Your goal and screen go to | Speech recognition | Spoken replies |
+| --- | --- | --- | --- | --- |
+| ChatGPT plan | `npm i -g @openai/codex`, then `codex login` | OpenAI, through Codex | Local Whisper | ElevenLabs if configured; otherwise your computer |
+| OpenRouter or OpenAI | Paste your key | That provider | Configured speech model when available; otherwise local Whisper | ElevenLabs if configured; otherwise your computer |
+| Ollama | Pick a model, such as `qwen3-vl:4b` | Stays on your computer | Local Whisper | ElevenLabs if configured; otherwise your computer |
+| Server | Its address and model | That address | Configured speech model when available; otherwise local Whisper | ElevenLabs if configured; otherwise your computer |
 
 - Each turn sends your goal, the steps so far and a picture of the display you selected in Settings. The main display is the default.
 - OpenAI's **GPT Realtime 2.1** choices use the Realtime WebSocket API for streamed text and image input. They are billed through your OpenAI API account; they do not use a ChatGPT plan or send continuous video.
 - Your key and a log of each goal stay on your computer. The log leaves out keys and what was typed.
 - Voice on your computer uses Whisper (60 MB, downloaded once you allow it). Choose a transcription language in Settings, or leave it automatic.
+- A configured speech endpoint that fails reports the error; it does not silently switch providers.
+- Spoken replies use the young, playful Jessica voice by default when ElevenLabs is configured. Set `OPENDIVE_TTS_VOICE_ID` to choose another voice. OpenDive streams audio directly and does not save voice files.
 - At start, opendive asks opendive.chat for the newest version. It downloads nothing by itself. A copy from the
   Microsoft Store does not ask: the Store updates it.
 

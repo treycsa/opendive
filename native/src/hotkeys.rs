@@ -25,7 +25,7 @@ pub enum Pressed {
     Summon,
     /// Esc: stop the goal.
     Stop,
-    /// The unmodified backslash key: toggle microphone mute.
+    /// The unmodified M key: toggle microphone mute.
     Mute,
     /// The configured push-to-talk key went down.
     TalkDown,
@@ -44,7 +44,7 @@ pub fn stop_key() -> HotKey {
 }
 
 pub fn mute_key() -> HotKey {
-    HotKey::new(None, Code::Backslash)
+    HotKey::new(None, Code::KeyM)
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +71,7 @@ pub struct Keys {
     chosen: Cell<Chosen>,
     push_to_talk: Cell<Option<Chosen>>,
     push_to_talk_id: Arc<AtomicU32>,
-    /// Whether the global, unmodified backslash key could be registered.
+    /// Whether the global, unmodified M key could be registered.
     mute_taken: bool,
     /// The file the shortcut is saved in, which is the file of the settings.
     file: PathBuf,

@@ -141,7 +141,7 @@ fn the_main_page_names_each_control(cx: &mut TestAppContext) {
 
     assert_eq!(shown.read(cx, Panel::page), None);
     let buttons = shown.named(Role::Button, cx);
-    for name in ["Listening · \\ mutes", "Run"] {
+    for name in ["Listening · M mutes", "Run"] {
         assert!(buttons.iter().any(|button| button == name), "{name} in {buttons:?}");
     }
     assert_eq!(shown.named(Role::RadioGroup, cx), ["Mode"]);
@@ -183,11 +183,11 @@ fn talk_closes_the_microphone_and_opens_it_again(cx: &mut TestAppContext) {
 
     shown.click("talk", cx);
     assert_eq!(shown.read(cx, Panel::voice), Voice::Off);
-    assert!(shown.named(Role::Button, cx).contains(&"Unmute (\\)".to_owned()));
+    assert!(shown.named(Role::Button, cx).contains(&"Unmute (M)".to_owned()));
 
     shown.click("talk", cx);
     assert_eq!(shown.read(cx, Panel::voice), Voice::Listening);
-    assert!(shown.named(Role::Button, cx).contains(&"Listening · \\ mutes".to_owned()));
+    assert!(shown.named(Role::Button, cx).contains(&"Listening · M mutes".to_owned()));
     let heard: Vec<String> = shown
         .requests()
         .into_iter()

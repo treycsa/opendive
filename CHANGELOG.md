@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.1.10 - 2026-12-24
+
+- Makes spoken replies quicker with a low-latency ElevenLabs voice configuration and a short spoken acknowledgement when a task starts.
+- Uses the young, playful Jessica ElevenLabs voice by default and keeps spoken replies interruptible.
+- Adds the requested global **M** shortcut for hands-free microphone mute.
+- Clarifies where model, speech recognition, and spoken reply data go.
