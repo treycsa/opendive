@@ -33,7 +33,7 @@ pub const MAX_JSON_FRAME_BYTES: usize = MAX_REMOTE_CAPTURE_BYTES * 4 + 64 * 1024
 pub const MAX_REMOTE_CAPTURE_PIXELS: usize = MAX_REMOTE_CAPTURE_WIDTH as usize * MAX_REMOTE_CAPTURE_HEIGHT as usize;
 pub const MAX_REMOTE_DISPLAYS: usize = 32;
 
-/// Must be called on a complete frame before handing it to a JSON deserializer.
+/// Call after checking a transport length prefix and before handing the complete frame to JSON.
 pub fn validate_json_frame_size(frame: &[u8]) -> Result<(), WireValidationError> {
     if frame.len() > MAX_JSON_FRAME_BYTES {
         return Err(WireValidationError::FrameTooLarge);
@@ -853,6 +853,15 @@ fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
         offset += 1;
 
         if marker == 0xda {
+            let length_bytes: [u8; 2] = jpeg.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+            let segment_length = u16::from_be_bytes(length_bytes) as usize;
+            let segment_end = offset.checked_add(segment_length)?;
+            let segment = jpeg.get(offset..segment_end)?;
+            let components = *segment.get(2)? as usize;
+            let eoi_offset = jpeg.len().checked_sub(2)?;
+            if components == 0 || components > 4 || segment_length != 6 + 2 * components || segment_end >= eoi_offset {
+                return None;
+            }
             return dimensions;
         }
         if marker == 0xd9 || marker == 0x00 || marker == 0xd8 {
