@@ -13,6 +13,7 @@ publish = false
 opendive-core = { path = "crates/core" }
 opendive-platform = { path = "crates/platform" }
 opendive-model = { path = "crates/model" }
+opendive-mesh = { path = "crates/mesh" }
 opendive-whisper = { path = "crates/whisper" }
 opendive-window = { path = "crates/window" }
 base64 = "0.22"

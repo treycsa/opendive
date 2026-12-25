@@ -14,6 +14,7 @@ pub mod fakes;
 pub mod hotkeys;
 pub mod input;
 pub mod log;
+pub mod mesh_discovery;
 pub mod microphone;
 pub mod model_settings;
 pub mod models;
