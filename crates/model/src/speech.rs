@@ -25,7 +25,7 @@ pub struct SpeechModel<T = HttpTransport> {
 impl SpeechModel<HttpTransport> {
     /// A model reached over the real network.
     pub fn over_http(config: Config) -> Result<Self, ModelError> {
-        Self::new(config, HttpTransport::default())
+        Self::new(config, HttpTransport::for_speech())
     }
 }
 
@@ -103,16 +103,10 @@ impl<T: Transport> SpeechModel<T> {
 
 /// The form a speech endpoint takes: the name of the model, and the sound as a file.
 fn form(model: &str, wav: &[u8], language: Option<&str>) -> Vec<u8> {
-    let mut form = format!(
-        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
-    )
-    .into_bytes();
+    let mut form = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").into_bytes();
     if let Some(language) = language {
         form.extend_from_slice(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n"
-            )
-            .as_bytes(),
+            format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n").as_bytes(),
         );
     }
     form.extend_from_slice(

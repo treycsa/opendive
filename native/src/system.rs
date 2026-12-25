@@ -61,6 +61,41 @@ type Writer = Box<dyn FnMut(&Sound) -> Result<String, String> + Send>;
 
 type Computer = Session<SystemScreen, MainInput>;
 
+/// Load local speech recognition only when a custom server needs a fallback.
+fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>) -> Option<Writer> {
+    let started = Instant::now();
+    let mut whisper = match Whisper::open_with_language(&path, &languages, language.as_deref()) {
+        Ok(whisper) => whisper,
+        Err(error) => {
+            log::write(&format!("local Whisper could not be opened: {}", words::reason(&error.to_string())));
+            return None;
+        }
+    };
+    log::write(&format!("local Whisper loaded in {} ms", started.elapsed().as_millis()));
+    Some(Box::new(move |sound| {
+        let started = Instant::now();
+        match whisper.words(sound) {
+            Ok(words) => {
+                log::write(&format!(
+                    "local speech transcription took {} ms ({} characters)",
+                    started.elapsed().as_millis(),
+                    words.chars().count()
+                ));
+                Ok(words)
+            }
+            Err(error) => {
+                let error = error.to_string();
+                log::write(&format!(
+                    "local speech transcription failed after {} ms: {}",
+                    started.elapsed().as_millis(),
+                    words::reason(&error)
+                ));
+                Err(error)
+            }
+        }
+    }))
+}
+
 /// What the windows are told, from whichever thread has something to tell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
@@ -658,6 +693,7 @@ impl Desktop for SystemDesktop {
         }
         self.stop_speaking();
         self.speaking_active.store(false, Ordering::Release);
+        let started = Instant::now();
         match opendive_platform::speak(text) {
             Ok(speech) => {
                 let id = speech.id();
@@ -665,18 +701,36 @@ impl Desktop for SystemDesktop {
                 let speaking = self.speaking.clone();
                 let speaking_active = self.speaking_active.clone();
                 thread::spawn(move || {
+                    let mut fallback_logged = false;
+                    let mut playback_started = false;
                     loop {
                         thread::sleep(Duration::from_millis(40));
                         let mut current = locked(&speaking);
                         let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
                             return;
                         };
+                        if speech.used_local_fallback() && !fallback_logged {
+                            log::write(&format!(
+                                "speech switched to local voice after {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            fallback_logged = true;
+                        }
                         if speech.is_finished() {
+                            log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
                             current.take();
                             speaking_active.store(false, Ordering::Release);
                             return;
                         }
-                        speaking_active.store(speech.is_active(), Ordering::Release);
+                        let active = speech.is_active();
+                        if active && !playback_started {
+                            log::write(&format!(
+                                "spoken response playback became active in {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            playback_started = true;
+                        }
+                        speaking_active.store(active, Ordering::Release);
                     }
                 });
             }
@@ -803,8 +857,34 @@ impl Desk {
             .with_said(self.said.clone())
             .with_consent(self.consent.clone());
         let mut last = Instant::now();
+        let mut model_turn = 0;
+        let mut model_turn_started = None;
+        let mut model_first_delta = false;
         let on = |event: Event<'_>| {
-            let after = std::mem::replace(&mut last, Instant::now()).elapsed();
+            let now = Instant::now();
+            let after = std::mem::replace(&mut last, now).elapsed();
+            match &event {
+                Event::Asking { turn } => {
+                    model_turn = *turn;
+                    model_turn_started = Some(now);
+                    model_first_delta = false;
+                }
+                Event::TextDelta(text) if !model_first_delta && !text.trim().is_empty() => {
+                    if let Some(started) = model_turn_started {
+                        log::write(&format!(
+                            "turn {model_turn} first model text in {} ms",
+                            started.elapsed().as_millis()
+                        ));
+                    }
+                    model_first_delta = true;
+                }
+                Event::Replied => {
+                    if let Some(started) = model_turn_started.take() {
+                        log::write(&format!("turn {model_turn} completed in {} ms", started.elapsed().as_millis()));
+                    }
+                }
+                _ => {}
+            }
             if let Some(line) = log::event(&event, after) {
                 log::write(&line);
             }
@@ -939,6 +1019,8 @@ impl Desk {
                     if !open.load(Ordering::Acquire) {
                         break;
                     }
+                    let audio_ms = phrase.samples().len() as u64 * 1_000 / u64::from(phrase.rate().max(1));
+                    log::write(&format!("voice phrase ready: {audio_ms} ms audio"));
                     signals.tell(Progress::Writing);
                     match write(&phrase) {
                         Ok(words) => signals.tell(Progress::Heard(words)),
@@ -959,32 +1041,65 @@ impl Desk {
             return Ok(self.own_writer(languages, language));
         }
         let unheard = |error: ModelError| failed("writing down speech", &error.into());
+        let checked = Instant::now();
         let model = SpeechModel::over_http(config(saved.as_ref())?)
             .map(|model| model.with_language(language))
             .and_then(|model| model.check().map(|()| model));
+        log::write(&format!("speech provider check took {} ms", checked.elapsed().as_millis()));
         match model {
             Ok(model) => {
                 let counter = self.counter();
                 let model = model.with_spent(move |spent| counter.count(spent));
-                Ok(Some(Box::new(move |sound| model.words(sound).map_err(unheard))))
+                let mut fallback = None;
+                let fallback_path = self.folders.voice();
+                let fallback_languages = languages.to_vec();
+                let fallback_language = language.map(str::to_owned);
+                Ok(Some(Box::new(move |sound| {
+                    let started = Instant::now();
+                    match model.words(sound) {
+                        Ok(words) => {
+                            log::write(&format!(
+                                "remote speech transcription took {} ms ({} characters)",
+                                started.elapsed().as_millis(),
+                                words.chars().count()
+                            ));
+                            Ok(words)
+                        }
+                        Err(error) => {
+                            log::write(&format!(
+                                "remote speech transcription failed after {} ms; trying local Whisper",
+                                started.elapsed().as_millis()
+                            ));
+                            if fallback.is_none() {
+                                fallback = local_writer(fallback_path.clone(), fallback_languages.clone(), fallback_language.clone());
+                            }
+                            match fallback.as_mut() {
+                                Some(writer) => writer(sound),
+                                None => Err(unheard(error)),
+                            }
+                        }
+                    }
+                })))
             }
             // A server of the person's own that has no speech, or none that was named.
-            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => Ok(self.own_writer(languages, language)),
-            Err(error) => Err(unheard(error)),
+            Err(ModelError::NoVoice(_) | ModelError::NotSetUp(_)) => {
+                log::write("speech provider has no transcription model; using local Whisper");
+                Ok(self.own_writer(languages, language))
+            }
+            Err(error) => {
+                log::write("speech provider unavailable; using local Whisper");
+                match self.own_writer(languages, language) {
+                    Some(writer) => Ok(Some(writer)),
+                    None => Err(unheard(error)),
+                }
+            }
         }
     }
 
     /// The speech model on this computer. Nothing when it has not been downloaded: a file that
     /// cannot be read is as good as none, and downloading it again mends it.
     fn own_writer(&self, languages: &[String], language: Option<&str>) -> Option<Writer> {
-        let mut whisper = Whisper::open_with_language(&self.folders.voice(), languages, language).ok()?;
-        Some(Box::new(move |sound| {
-            whisper.words(sound).map_err(|error| {
-                let error = error.to_string();
-                log::write(&format!("writing down speech failed: {}", words::reason(&error)));
-                error
-            })
-        }))
+        local_writer(self.folders.voice(), languages.to_vec(), language.map(str::to_owned))
     }
 
     /// Downloads the voice file. False when it was cancelled.
