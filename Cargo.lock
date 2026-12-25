@@ -6448,6 +6448,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendive-mesh"
+version = "0.1.13"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "opendive-model"
 version = "0.1.13"
 dependencies = [

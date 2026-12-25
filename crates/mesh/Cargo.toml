@@ -1,0 +1,19 @@
+[package]
+name = "opendive-mesh"
+description = "Pairing and request types for OpenDive desktop peers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+serde.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
+thiserror.workspace = true
+zeroize = "1"
+
+[lints]
+workspace = true
