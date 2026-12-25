@@ -103,8 +103,9 @@ pub fn error(error: &Error) -> String {
         Error::Parse(ParseError::Unknown(_)) => "the line was not a command".to_owned(),
         Error::Parse(ParseError::Usage(usage)) => format!("the line was not written as: {usage}"),
         Error::Stale(_) => "the control was not as it was listed".to_owned(),
-        Error::Open(OpenError::NotFound(_)) => "nothing by that name is installed".to_owned(),
+        Error::Open(OpenError::NotFound(_)) => "nothing by that name is installed or open".to_owned(),
         Error::Open(OpenError::Several { apps, .. }) => format!("{} apps have that name", apps.len()),
+        Error::Open(OpenError::SeveralWindows { windows, .. }) => format!("{} open windows have that name", windows.len()),
         Error::Open(OpenError::Failed { why, .. }) => format!("it could not be opened: {}", reason(why)),
         Error::Model(error) => model(error),
         Error::Open(OpenError::Scheme | OpenError::NotAName)

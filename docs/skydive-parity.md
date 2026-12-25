@@ -1,0 +1,59 @@
+# Skydive parity map
+
+This map tracks the public ChatGPT Skydive experience against OpenDive. It is a work list, not a claim that the products have full parity. The reference is the [Skydive feature guide](https://learn.chatgpt.com/docs/features/skydive) and [OpenAI overview](https://openai.com/index/meet-skydive/), checked 2026-12-24.
+
+## Interaction and control
+
+| Capability | OpenDive status | Notes / next work |
+| --- | --- | --- |
+| Ask by voice or text | Partial | Text goals and always-on phrase-segmented voice exist. Speech is transcribed locally or through a configured speech model. There is no audio-token stream into the action model. |
+| Start the first action while the request is still being spoken | Missing | Current voice flow waits for a phrase boundary and transcription before starting. Add a separate realtime speech path with explicit turn and interruption semantics. |
+| Work across apps from a natural-language goal | Implemented, bounded | The model sees a fresh screen for each turn and can click, type, drag, scroll, open apps, and use UI Automation controls. It is not the continuous live-video loop Skydive describes. |
+| Focus an already-open app or note by its visible title | Partial | Windows can safely focus a unique, currently open matching window. It does not search every disk location for a closed note; macOS window activation is not implemented yet. |
+| Open an app, folder, or website by name | Implemented | `open` uses an installed-app inventory and safe address/folder matching. |
+| Drag and drop on the desktop | Implemented, limited | Agent drag commands are supported and release the mouse button after the move, including on errors. User file-drop into OpenDive is not implemented. |
+| Type into a document immediately after opening/focusing it | Partial | One goal can open or focus a window, then type after a fresh screen check. Arbitrary named-document lookup and reliable target confirmation still need work. |
+| Change direction while the agent works | Partial | Text or voice can steer a running goal; risky steps pause for approval. Voice steering still waits for phrase transcription, and direct user pointer/keyboard takeover is not consistently detected. |
+| Stop a task immediately | Partial | OpenDive has Stop and Escape controls. Global cancellation and a consistent “user input wins” pause/resume behavior need a focused implementation pass. |
+| User-selectable action speed | Implemented, limited | Pointer speed is configurable. It does not yet expose separate model speed and action speed controls. |
+
+## Feedback and voice
+
+| Capability | OpenDive status | Notes / next work |
+| --- | --- | --- |
+| Live spoken answers | Partial | Completed responses and prompts use ElevenLabs streaming PCM when `ELEVENLABS_API_KEY` is configured; local speech is the fallback. Action text deltas are not spoken because they contain machine commands. |
+| Interrupt speech and mute hands-free listening | Implemented | `\` (backslash) mutes/unmutes globally; starting new speech or steering cancels current output. The microphone echo guard is enabled only during active playback and mute now uses the same ElevenLabs voice (Jessica) as the app. |
+| On-screen pointer and action captions | Implemented, limited | The overlay marks action locations and shows a short caption. |
+| Arbitrary on-screen text, drawings, and annotations | Missing | The overlay does not yet support model-authored persistent notes, drawing primitives, or annotation clearing. |
+| Custom instructions and persistent agent memory | Partial | User preferences and settings persist. A configurable custom-instructions and task-memory surface is not present. |
+| Camera/live visual context | Missing | There is no camera capture or remote-node video path. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
+| Multi-node control and same-goal fanout | Missing | No authenticated companion protocol or remote desktop session exists. A tailnet peer list alone would not authorize control. |
+
+## Safety, setup, and platform coverage
+
+| Capability | OpenDive status | Notes / next work |
+| --- | --- | --- |
+| Permission prompts and visible capture state | Partial | Mic access, selected display, voice status, and action approvals exist. Screen/camera sharing state and per-agent data recipients need a single explicit session surface. |
+| Approval before consequential actions | Implemented, bounded | The existing safety gate asks before sending, deleting, paying, installing, or changing security settings. It is not a separately trained real-time safety stack. |
+| Windows/macOS desktop support | Partial | Local screen, pointer, keyboard, launch, and speech paths exist on both platforms, with Windows-only named-window activation in this slice. Remote Mac camera and fleet interoperability remain unbuilt. |
+| Usage and cost visibility | Partial | Model spending is tracked for supported providers. ElevenLabs TTS character usage and mesh-node activity are not surfaced yet. |
+| Agent/model choice | Implemented, bounded | OpenDive supports configured hosted and local model providers. There is no OpenAI Skydive model parity guarantee. |
+
+## Performance snapshot
+
+Per-step latency is dominated by one model roundtrip plus screen capture per turn. What this slice changes:
+
+- Replies stream, and the first complete command line is dispatched as soon as it arrives instead of waiting for the whole answer.
+- `look`/`peek` take one monitor enumeration per frame (`Screen::capture_display`) rather than listing displays twice for every picture.
+- Screen-change checks while streaming stay capped at twice a second and only interrupt on a broad change.
+- Words already waiting before an ask no longer discard the in-flight request; they are carried to the command loop and next turn.
+
+Next candidates: prelist UI-automation controls in parallel with the model request, capture the next picture off the UI thread, and shorten the fixed post-turn settle with desktop-change events.
+
+## Release gates for the current slice
+
+- Build OpenDive locally without GitHub Actions.
+- Verify the configured ElevenLabs voice streams to the selected output, falls back when unavailable, and stops on mute/steer/close.
+- Verify a unique already-open note window can be focused on Windows and an ambiguous title does not activate any window.
+- Keep the mic input, screen preview, note title matching, and provider routing visible and scoped to the active local session.
+- Do not mark full Skydive parity until realtime speech turn-taking, user takeover, annotation output, and authenticated mesh-node control have separate acceptance evidence.

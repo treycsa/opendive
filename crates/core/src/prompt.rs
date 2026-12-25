@@ -49,9 +49,11 @@ type writes text where the keyboard is: click the field first. Inside the quotes
 \\\\ for a backslash and \\n for a new line.
 key presses one key, or a shortcut with the keys before the last held down, such as: key enter, key ctrl+l, key win
 KEY is a letter, a digit, or one of: {keys}. win is the Windows key, which is Command on a Mac.
-open starts an installed app by its name, or opens a folder such as Downloads, or a web or mail address, such as: \
+open first focuses a matching already-open window by its visible title; otherwise it starts an installed app by its name, \
+or opens a folder such as Downloads, or a web or mail address, such as: \
 open Word, open Downloads, open https://example.com. Use it whenever you need an app or a site, rather than the taskbar, \
-the Start menu or the Dock. It takes no files, paths or options. Write it last: you are shown the screen after it.
+the Start menu or the Dock. To focus a note that is open, say its title, such as: open meeting notes. It takes no files, \
+paths or options. Write it last: you are shown the screen after it, then use type or key to edit that window.
 When open finds nothing by that name, or several, you are told, and nothing was opened. Then choose the next step yourself: \
 the whole name of one it listed, the web address of a service that has a site, another app that does the same, or ask the person.
 wait pauses for something to load, {longest_wait} ms at most.

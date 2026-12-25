@@ -4,7 +4,7 @@
 //! from the list made here, a folder, or an address `opendive-core` let through. No command line is
 //! put together.
 
-use opendive_core::{App, Folder, Launcher, Thing, Window};
+use opendive_core::{App, Folder, Launcher, Thing, Window as OpenWindow};
 
 #[cfg(windows)]
 use windows_apps as system;
@@ -26,19 +26,65 @@ impl Launcher for SystemLauncher {
             Thing::App(app) => open::that_detached(&app.id),
             Thing::Address(address) => open::that_detached(address),
             Thing::Folder(folder) => open::that_detached(path(*folder).ok_or("there is no such folder on this computer")?),
+            Thing::Window(window) => return self.focus(window),
         }
         .map_err(|error| error.to_string())
     }
 
-    fn front(&mut self) -> Option<Window> {
+    fn front(&mut self) -> Option<OpenWindow> {
         let front = xcap::Window::all()
             .ok()?
             .into_iter()
             .find(|window| window.is_focused().unwrap_or(false))?;
-        Some(Window {
+        Some(OpenWindow {
             id: front.id().ok()?,
             title: front.title().unwrap_or_default(),
         })
+    }
+
+    fn windows(&mut self) -> Vec<OpenWindow> {
+        let Ok(windows) = xcap::Window::all() else { return Vec::new() };
+        windows
+            .into_iter()
+            .filter(|window| window.pid().is_ok_and(|pid| pid != std::process::id()))
+            .filter(|window| !window.is_minimized().unwrap_or(true))
+            .filter_map(|window| {
+                let title = window.title().ok()?;
+                let id = window.id().ok()?;
+                (!title.trim().is_empty()).then_some(OpenWindow { id, title })
+            })
+            .collect()
+    }
+
+    fn focus(&mut self, window: &OpenWindow) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use uiautomation::core::UIAutomation;
+            use uiautomation::types::Handle;
+
+            let live = xcap::Window::all()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|candidate| candidate.id().ok() == Some(window.id))
+                .ok_or_else(|| "That window is no longer open.".to_owned())?;
+            if live.pid().ok() == Some(std::process::id())
+                || live.is_minimized().unwrap_or(true)
+                || live.title().ok().as_deref() != Some(window.title.as_str())
+            {
+                return Err("That window changed or is unavailable. Ask me to look again.".into());
+            }
+            let automation = UIAutomation::new().map_err(|error| error.to_string())?;
+            let handle = Handle::from(window.id.cast_signed() as isize);
+            automation
+                .element_from_handle(handle)
+                .and_then(|element| element.set_focus())
+                .map_err(|error| format!("The window could not be focused: {error}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            Err("Focusing a named existing window is not supported on this computer yet.".into())
+        }
     }
 }
 

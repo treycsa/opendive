@@ -104,6 +104,37 @@ fn selecting_a_display_uses_its_frame_and_clears_old_coordinates() {
 }
 
 #[test]
+fn a_side_monitor_above_and_left_is_clicked_at_its_scaled_place() {
+    let side = Display {
+        id: 7,
+        origin: Point::new(-1280, -720),
+        size: Size::new(1280, 720),
+        primary: false,
+    };
+    let main = Display {
+        id: 8,
+        origin: Point::new(0, 0),
+        size: Size::new(1920, 1080),
+        primary: true,
+    };
+    let input = FakeInput::new();
+    let mut session = session(&FakeScreen::with_displays(vec![side, main]), &input);
+    session.select_display(side.id).unwrap();
+    session.set_mode(Mode::Drive);
+
+    // Half-width picture: one frame pixel is two display units, from a monitor above and left of the main one.
+    // A pixel maps by its middle: 100 of 640 -> 201 of 1280, so -1280 + 201 = -1079.
+    let frame = session.look(640).unwrap();
+    assert_eq!(frame.size(), Size::new(640, 360));
+    session.act("click 100 50").unwrap();
+
+    assert_eq!(
+        input.sent(),
+        [Sent::Move(Point::new(-1079, -619)), Sent::Click(Button::Left)]
+    );
+}
+
+#[test]
 fn a_selected_display_that_was_unplugged_is_not_replaced_silently() {
     let side = Display {
         id: 7,

@@ -83,12 +83,7 @@ impl Input for SystemInput {
 impl SystemInput {
     /// Moves along a short, smooth path. `cancelled` is checked between steps so stopping a goal
     /// does not leave the pointer moving through the rest of the requested path.
-    pub fn move_to_at_speed(
-        &mut self,
-        at: Point,
-        duration: Duration,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<(), DesktopError> {
+    pub fn move_to_at_speed(&mut self, at: Point, duration: Duration, cancelled: impl Fn() -> bool) -> Result<(), DesktopError> {
         if cancelled() {
             return Ok(());
         }
@@ -98,13 +93,7 @@ impl SystemInput {
     }
 
     /// Drags at the selected speed, always releasing the mouse button even when the goal stops.
-    pub fn drag_at_speed(
-        &mut self,
-        from: Point,
-        to: Point,
-        duration: Duration,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<(), DesktopError> {
+    pub fn drag_at_speed(&mut self, from: Point, to: Point, duration: Duration, cancelled: impl Fn() -> bool) -> Result<(), DesktopError> {
         if cancelled() {
             return Ok(());
         }
@@ -135,13 +124,7 @@ fn glide(enigo: &mut Enigo, from: Point, to: Point) -> Result<(), DesktopError> 
     Ok(())
 }
 
-fn glide_for(
-    enigo: &mut Enigo,
-    from: Point,
-    to: Point,
-    duration: Duration,
-    cancelled: impl Fn() -> bool,
-) -> Result<(), DesktopError> {
+fn glide_for(enigo: &mut Enigo, from: Point, to: Point, duration: Duration, cancelled: impl Fn() -> bool) -> Result<(), DesktopError> {
     let pause = duration / DRAG_MOVES as u32;
     for step in 1..=DRAG_MOVES {
         if cancelled() {

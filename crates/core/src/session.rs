@@ -89,13 +89,7 @@ impl<S: Screen, I: Input> Session<S, I> {
 
     /// A fresh picture without changing the frame that the current commands point at.
     pub fn peek(&self, max_width: u32) -> Result<Frame, Error> {
-        let displays = self.screen.displays()?;
-        let display = match self.display_id {
-            Some(id) => displays.iter().find(|display| display.id == id),
-            None => displays.iter().find(|display| display.primary).or(displays.first()),
-        }
-        .ok_or(DesktopError::NoDisplay)?;
-        Ok(self.screen.capture(display)?.fit_width(max_width))
+        Ok(self.screen.capture_display(self.display_id, max_width)?)
     }
 
     /// The controls of the window in front, one a line, with their places on the last picture.

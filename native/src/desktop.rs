@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, Spot, SpeechThreshold, Step};
-pub use opendive_platform::InputDevice as Microphone;
+pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
 pub use opendive_model::{Provider, Spent};
+pub use opendive_platform::InputDevice as Microphone;
 
 /// Said when something failed and gave no reason.
 pub const NO_REASON: &str = "Something went wrong. The log in Settings may have details.";
@@ -175,9 +175,12 @@ pub enum Progress {
     /// How loud the open microphone was, from 0 to 1, for each twentieth of a second since it was
     /// last told.
     Level(Vec<f32>),
-    /// The open microphone gave no sound at all, so it was closed. The system keeps it from the
-    /// app, or it is muted.
+    /// The open microphone has received no sound for ten seconds. It stays open for hands-free use.
     NoSound,
+    /// The microphone has received sound after a no-input warning.
+    SoundDetected,
+    /// The microphone stream failed after it was opened.
+    MicrophoneFailed(String),
     /// How much of the voice file has come, from 0 to 100.
     Fetching(usize),
 }
@@ -240,6 +243,10 @@ pub trait Desktop {
     /// [`Message::Ollama`].
     fn ask_ollama(&self);
     fn shortcut(&self) -> Result<Summon, String>;
+    /// Whether the global, unmodified backslash key is registered to mute the microphone.
+    fn mute_available(&self) -> bool {
+        true
+    }
     /// Changes the shortcut at once, to keys such as "ctrl+shift+Space" or, with nothing, the usual
     /// ones. When they cannot be used, says why, and the old ones still work.
     fn set_shortcut(&self, keys: Option<&str>) -> Result<Summon, String>;
@@ -282,6 +289,10 @@ pub trait Desktop {
     fn get_voice(&self);
     fn cancel_voice(&self);
     fn stop_listening(&self);
+    /// Speaks a completed response with ElevenLabs when configured, or the computer's speech engine.
+    fn speak(&self, _text: &str) {}
+    /// Stops any current spoken response.
+    fn stop_speaking(&self) {}
     /// Opens the folder the log is in.
     fn open_logs(&self) -> Result<(), String>;
     fn minimize(&self);
