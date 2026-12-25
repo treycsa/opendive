@@ -1,0 +1,34 @@
+# Local MCP screen access
+
+OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP client** such as Codex CLI, the Codex desktop app, or an MCP-enabled IDE. It exposes exactly two read-only tools:
+
+- `desktop.list_displays` returns display ids, positions, dimensions, and primary status.
+- `desktop.capture_screen` returns one still image from an optional display id. `max_width` defaults to 1280 and must be between 1 and 1280 pixels.
+
+The server does not provide mouse or keyboard input, app launching, camera or microphone access, or a network listener. It captures only when a client calls the tool and does not save the image. MCP 2026-07-28 clients use `server/discover`; the server also supports the legacy `initialize`, `tools/list`, and `tools/call` flow.
+
+This server is not connected to OpenDive's embedded Codex provider. That provider deliberately disables configured user MCP servers on each turn in [`crates/model/src/codex.rs`](../crates/model/src/codex.rs). The configuration below makes the screen tools available to the external Codex host; it does not add them to goals run inside OpenDive.
+
+## Build and configure Codex
+
+Build the executable locally:
+
+```powershell
+cargo build --offline -p opendive-mcp
+```
+
+Add this entry to `%USERPROFILE%\.codex\config.toml`, replacing the command path with the absolute path to the built executable:
+
+```toml
+[mcp_servers.opendive_screen]
+command = 'C:\Users\you\opendive\target\debug\opendive-mcp.exe'
+args = []
+enabled_tools = ["desktop.list_displays", "desktop.capture_screen"]
+default_tools_approval_mode = "prompt"
+```
+
+Restart Codex and inspect the MCP tool list before use. The same command and argument fields can be added as a local STDIO server in another MCP client.
+
+## Where screen data goes
+
+Display metadata and JPEG bytes travel from the OpenDive process to its configured MCP client over the child process's stdin/stdout. `opendive-mcp` makes no network requests and has no listening socket. The MCP client may pass the returned image to its configured model provider or retain it according to that client's settings; review those settings before enabling screen access. On macOS, grant Screen Recording permission to the MCP executable if the operating system asks.

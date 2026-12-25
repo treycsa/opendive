@@ -6438,6 +6438,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendive-mcp"
+version = "0.1.10"
+dependencies = [
+ "base64 0.22.1",
+ "opendive-core",
+ "opendive-platform",
+ "serde_json",
+]
+
+[[package]]
 name = "opendive-model"
 version = "0.1.10"
 dependencies = [
