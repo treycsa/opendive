@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 - 2026-12-25
+
+- Explains the image and streaming requirements for OpenAI-compatible vision servers before saving a custom server.
+
 ## 0.1.11 - 2026-12-24
 
 - Adds an optional local MCP server for display listing and on-demand screen captures. It exposes no desktop input or network listener.

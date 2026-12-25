@@ -290,7 +290,11 @@ impl ModelSettings {
 
     /// Said under the model: for one that is written by hand.
     pub fn model_hint(&self) -> Option<&'static str> {
-        (self.custom || self.server()).then_some("Any model that can read images.")
+        if self.server() {
+            Some("Server must accept OpenAI-compatible JPEG image_url input and SSE replies. Remote servers need HTTPS.")
+        } else {
+            (self.custom).then_some("Any model that can read images.")
+        }
     }
 
     /// A key saved for this provider stays as it is unless another is written. A server's stays
