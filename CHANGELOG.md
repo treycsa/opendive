@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13 - 2026-12-25
+
+- Limits network speech recognition to eight seconds and falls back to local Whisper when a remote transcription service is unavailable.
+- Uses a shorter local Whisper window for quicker recognition of brief spoken phrases.
+- Logs speech capture, transcription, first model text, full turn completion, and voice playback startup timings without recording transcripts.
+
 ## 0.1.12 - 2026-12-25
 
 - Explains the image and streaming requirements for OpenAI-compatible vision servers before saving a custom server.

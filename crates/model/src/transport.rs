@@ -18,6 +18,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// have no graphics card to run it on.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Speech recognition should fail fast enough to try local fallback before another long pause.
+const SPEECH_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// The longest a question that no model has to think about may take.
 const QUICK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -115,16 +118,25 @@ pub struct HttpTransport {
 
 impl Default for HttpTransport {
     fn default() -> Self {
-        // An error from the server has a message in its body, so it is read like any answer.
-        let agent = || Agent::config_builder().http_status_as_error(false);
-        Self {
-            agent: agent().timeout_global(Some(TIMEOUT)).build().into(),
-            local: agent().timeout_global(Some(LOCAL_TIMEOUT)).proxy(None).build().into(),
-        }
+        Self::with_timeouts(TIMEOUT, LOCAL_TIMEOUT)
     }
 }
 
 impl HttpTransport {
+    /// Speech is optional on a custom server; use local Whisper when it is unavailable or slow.
+    pub(crate) fn for_speech() -> Self {
+        Self::with_timeouts(SPEECH_TIMEOUT, SPEECH_TIMEOUT)
+    }
+
+    fn with_timeouts(remote: Duration, local: Duration) -> Self {
+        // An error from the server has a message in its body, so it is read like any answer.
+        let agent = || Agent::config_builder().http_status_as_error(false);
+        Self {
+            agent: agent().timeout_global(Some(remote)).build().into(),
+            local: agent().timeout_global(Some(local)).proxy(None).build().into(),
+        }
+    }
+
     fn agent(&self, url: &str) -> &Agent {
         if address::is_local(url) { &self.local } else { &self.agent }
     }
@@ -158,7 +170,11 @@ impl Transport for HttpTransport {
         body: &[u8],
         on_chunk: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<Answer, String> {
-        let mut request = self.agent(url).post(url).header("Content-Type", content_type).header("Accept", "text/event-stream");
+        let mut request = self
+            .agent(url)
+            .post(url)
+            .header("Content-Type", content_type)
+            .header("Accept", "text/event-stream");
         if let Some(key) = key {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
@@ -182,7 +198,10 @@ impl Transport for HttpTransport {
                 break;
             }
         }
-        Ok(Answer { status, body: String::from_utf8_lossy(&captured).into_owned() })
+        Ok(Answer {
+            status,
+            body: String::from_utf8_lossy(&captured).into_owned(),
+        })
     }
 
     fn get(&self, url: &str) -> Result<Answer, String> {
