@@ -6452,6 +6452,7 @@ name = "opendive-mesh"
 version = "0.1.13"
 dependencies = [
  "getrandom 0.3.4",
+ "opendive-core",
  "ring",
  "serde",
  "sha2 0.10.9",
