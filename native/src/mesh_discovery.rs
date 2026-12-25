@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,9 +34,23 @@ struct TailscalePeer {
     operating_system: Option<String>,
     #[serde(rename = "Online")]
     online: Option<bool>,
+    #[serde(rename = "TailscaleIPs", default)]
+    tailscale_ips: Vec<String>,
+}
+
+/// Candidate metadata plus untrusted Tailscale addresses used only as connection hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPeer {
+    pub candidate: Candidate,
+    pub addresses: Vec<IpAddr>,
 }
 
 pub fn discover() -> Result<Vec<Candidate>, String> {
+    Ok(discover_with_addresses()?.into_iter().map(|peer| peer.candidate).collect())
+}
+
+/// Discovers candidates and their Tailscale IP hints. An address is never proof of identity.
+pub fn discover_with_addresses() -> Result<Vec<DiscoveredPeer>, String> {
     let status_json = status_json()?;
     let status: TailscaleStatus =
         serde_json::from_slice(&status_json).map_err(|_| "Tailscale returned an unreadable status response.".to_owned())?;
@@ -64,22 +79,102 @@ pub fn discover() -> Result<Vec<Candidate>, String> {
             continue;
         };
         if let Ok(candidate) = Candidate::new(tailnet_id, host_name, operating_system, reachability) {
-            candidates.insert(id, candidate);
+            let addresses = peer
+                .tailscale_ips
+                .into_iter()
+                .filter_map(|address| address.parse::<IpAddr>().ok())
+                .filter(|address| is_tailscale_address(*address))
+                .collect();
+            candidates.insert(id, DiscoveredPeer { candidate, addresses });
         }
     }
 
     let mut candidates: Vec<_> = candidates.into_values().collect();
     candidates.sort_by(|left, right| {
-        left.host_label
-            .cmp(&right.host_label)
-            .then_with(|| left.tailnet_id.cmp(&right.tailnet_id))
+        left.candidate
+            .host_label
+            .cmp(&right.candidate.host_label)
+            .then_with(|| left.candidate.tailnet_id.cmp(&right.candidate.tailnet_id))
     });
     Ok(candidates)
 }
 
+#[derive(Deserialize)]
+struct WhoisResponse {
+    #[serde(rename = "Node")]
+    node: Option<WhoisNode>,
+}
+
+#[derive(Deserialize)]
+struct WhoisNode {
+    #[serde(rename = "StableID")]
+    stable_id: Option<String>,
+    #[serde(rename = "Addresses", default)]
+    addresses: Vec<String>,
+}
+
+/// Resolves the actual accepted socket peer address to a stable Tailscale identity.
+///
+/// The caller must pass `TcpStream::peer_addr()` from the accepted connection. Request-body
+/// addresses and discovery candidates are never accepted here as socket evidence.
+pub fn whois_socket_peer(peer: SocketAddr) -> Result<TailnetNodeId, String> {
+    let address = match peer.ip() {
+        IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(address)),
+        address => address,
+    };
+    let address_text = address.to_string();
+    let output =
+        tailscale_json(&["whois", "--json", &address_text]).map_err(|_| "Tailscale could not verify the connected peer.".to_owned())?;
+    let whois: WhoisResponse = serde_json::from_slice(&output).map_err(|_| "Tailscale returned an unreadable peer identity.".to_owned())?;
+    let node = whois
+        .node
+        .as_ref()
+        .ok_or_else(|| "Tailscale did not return a stable peer identity.".to_owned())?;
+    let stable_id = node
+        .stable_id
+        .clone()
+        .ok_or_else(|| "Tailscale did not return a stable peer identity.".to_owned())?;
+    if !node.addresses.iter().any(|value| address_matches_host_cidr(address, value)) {
+        return Err("Tailscale's peer identity did not include the accepted socket address.".to_owned());
+    }
+    TailnetNodeId::new(stable_id).map_err(|_| "Tailscale returned an invalid peer identity.".to_owned())
+}
+
+fn address_matches_host_cidr(address: IpAddr, network: &str) -> bool {
+    let Some((network_address, prefix)) = network.split_once('/') else {
+        return network.parse::<IpAddr>().is_ok_and(|network_address| network_address == address);
+    };
+    let (Ok(network_address), Ok(prefix)) = (network_address.parse::<IpAddr>(), prefix.parse::<u8>()) else {
+        return false;
+    };
+    match (address, network_address) {
+        (IpAddr::V4(address), IpAddr::V4(network)) if prefix == 32 => address == network,
+        (IpAddr::V6(address), IpAddr::V6(network)) if prefix == 128 => address == network,
+        _ => false,
+    }
+}
+
+fn is_tailscale_address(address: IpAddr) -> bool {
+    match address {
+        // Tailscale's default IPv4 node pool is within RFC 6598 shared space.
+        IpAddr::V4(address) => {
+            let bits = u32::from_be_bytes(address.octets());
+            let network = u32::from_be_bytes([100, 64, 0, 0]);
+            let mask = u32::MAX << (32 - 10);
+            bits & mask == network & mask
+        }
+        // Tailscale assigns tailnet IPv6 node addresses from this /48.
+        IpAddr::V6(address) => address.octets()[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0],
+    }
+}
+
 fn status_json() -> Result<Vec<u8>, String> {
+    tailscale_json(&["status", "--json"])
+}
+
+fn tailscale_json(arguments: &[&str]) -> Result<Vec<u8>, String> {
     let mut child = Command::new("tailscale")
-        .args(["status", "--json"])
+        .args(arguments)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

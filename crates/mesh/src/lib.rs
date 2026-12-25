@@ -12,6 +12,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use getrandom::fill as random_bytes;
+use opendive_core::{Display, Size};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,22 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor:
 pub const DEFAULT_PAIRING_LIFETIME: Duration = Duration::from_secs(120);
 pub const DEFAULT_PAIRING_ATTEMPTS: u8 = 5;
 pub const DEFAULT_MAX_PENDING_OFFERS: usize = 16;
+pub const MAX_REMOTE_CAPTURE_WIDTH: u32 = 1280;
+pub const MAX_REMOTE_CAPTURE_HEIGHT: u32 = 8192;
+pub const MAX_REMOTE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum serialized JSON frame size. A 4 MiB `Vec<u8>` is encoded as decimal JSON numbers,
+/// which can use about four wire bytes per image byte before object metadata.
+pub const MAX_JSON_FRAME_BYTES: usize = MAX_REMOTE_CAPTURE_BYTES * 4 + 64 * 1024;
+pub const MAX_REMOTE_CAPTURE_PIXELS: usize = MAX_REMOTE_CAPTURE_WIDTH as usize * MAX_REMOTE_CAPTURE_HEIGHT as usize;
+pub const MAX_REMOTE_DISPLAYS: usize = 32;
+
+/// Must be called on a complete frame before handing it to a JSON deserializer.
+pub fn validate_json_frame_size(frame: &[u8]) -> Result<(), WireValidationError> {
+    if frame.len() > MAX_JSON_FRAME_BYTES {
+        return Err(WireValidationError::FrameTooLarge);
+    }
+    Ok(())
+}
 
 const PAIRING_CODE_CHARS: usize = 16;
 const PAIRING_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -687,6 +704,30 @@ macro_rules! id_constructors {
 
 id_constructors!(PairingId, RequestId, RunId, CaptureId);
 
+impl RequestId {
+    pub fn random() -> Result<Self, PairingError> {
+        let mut bytes = [0u8; 16];
+        random_bytes(&mut bytes).map_err(|_| PairingError::RandomUnavailable)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl RunId {
+    pub fn random() -> Result<Self, PairingError> {
+        let mut bytes = [0u8; 16];
+        random_bytes(&mut bytes).map_err(|_| PairingError::RandomUnavailable)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl CaptureId {
+    pub fn random() -> Result<Self, PairingError> {
+        let mut bytes = [0u8; 16];
+        random_bytes(&mut bytes).map_err(|_| PairingError::RandomUnavailable)?;
+        Ok(Self(bytes))
+    }
+}
+
 /// A request scoped to one paired node and one independent run.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEnvelope<T> {
@@ -707,6 +748,20 @@ impl<T> RequestEnvelope<T> {
             payload,
         }
     }
+
+    /// Validates the session binding before the payload reaches a desktop operation.
+    pub fn validate_for(&self, node_id: NodeId, run_id: RunId) -> Result<(), WireValidationError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(WireValidationError::IncompatibleProtocol);
+        }
+        if self.node_id != node_id {
+            return Err(WireValidationError::WrongNode);
+        }
+        if self.run_id != run_id {
+            return Err(WireValidationError::WrongRun);
+        }
+        Ok(())
+    }
 }
 
 impl<T> fmt::Debug for RequestEnvelope<T> {
@@ -719,6 +774,240 @@ impl<T> fmt::Debug for RequestEnvelope<T> {
             .field("payload", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Read-only desktop operations available to the first remote preview slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadOnlyDesktopRequest {
+    ListDisplays,
+    CaptureDisplay { display_id: Option<u32>, max_width: u32 },
+}
+
+impl ReadOnlyDesktopRequest {
+    pub fn validate(&self) -> Result<(), WireValidationError> {
+        if let Self::CaptureDisplay { max_width, .. } = self {
+            if !(1..=MAX_REMOTE_CAPTURE_WIDTH).contains(max_width) {
+                return Err(WireValidationError::InvalidCaptureWidth);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The JPEG for one remote display capture. It is kept in its source-node/run envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCapture {
+    pub capture_id: CaptureId,
+    pub display: Display,
+    pub frame_size: Size,
+    pub jpeg: Vec<u8>,
+}
+
+impl RemoteCapture {
+    pub fn validate(&self) -> Result<(), WireValidationError> {
+        let pixel_count = (self.frame_size.width as usize).checked_mul(self.frame_size.height as usize);
+        if self.frame_size.width == 0
+            || self.frame_size.height == 0
+            || self.frame_size.width > MAX_REMOTE_CAPTURE_WIDTH
+            || self.frame_size.height > MAX_REMOTE_CAPTURE_HEIGHT
+            || pixel_count.is_none_or(|pixels| pixels > MAX_REMOTE_CAPTURE_PIXELS)
+            || self.frame_size.width > self.display.size.width
+            || self.frame_size.height > self.display.size.height
+            || self.display.size.width == 0
+            || self.display.size.height == 0
+        {
+            return Err(WireValidationError::InvalidCapture);
+        }
+        if self.jpeg.len() < 4
+            || self.jpeg.len() > MAX_REMOTE_CAPTURE_BYTES
+            || !self.jpeg.starts_with(&[0xff, 0xd8])
+            || !self.jpeg.ends_with(&[0xff, 0xd9])
+        {
+            return Err(WireValidationError::InvalidCapture);
+        }
+        if jpeg_dimensions(&self.jpeg) != Some((self.frame_size.width, self.frame_size.height)) {
+            return Err(WireValidationError::InvalidCapture);
+        }
+        Ok(())
+    }
+}
+
+/// Reads dimensions from the JPEG header without decoding image data.
+fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if !jpeg.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+
+    let mut offset = 2usize;
+    let mut dimensions = None;
+    while offset < jpeg.len() {
+        if jpeg[offset] != 0xff {
+            return None;
+        }
+        while jpeg.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let marker = *jpeg.get(offset)?;
+        offset += 1;
+
+        if marker == 0xda {
+            return dimensions;
+        }
+        if marker == 0xd9 || marker == 0x00 || marker == 0xd8 {
+            return None;
+        }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+
+        let length_bytes: [u8; 2] = jpeg.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+        let segment_length = u16::from_be_bytes(length_bytes) as usize;
+        if segment_length < 2 {
+            return None;
+        }
+        let segment_end = offset.checked_add(segment_length)?;
+        let segment = jpeg.get(offset..segment_end)?;
+        if is_jpeg_start_of_frame(marker) {
+            if dimensions.is_some() || segment_length < 11 {
+                return None;
+            }
+            let height = u16::from_be_bytes([segment[3], segment[4]]) as u32;
+            let width = u16::from_be_bytes([segment[5], segment[6]]) as u32;
+            let components = segment[7] as usize;
+            if width == 0 || height == 0 || components == 0 || segment_length != 8 + 3 * components {
+                return None;
+            }
+            dimensions = Some((width, height));
+        }
+        offset = segment_end;
+    }
+    None
+}
+
+fn is_jpeg_start_of_frame(marker: u8) -> bool {
+    matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+}
+
+/// Result of a read-only desktop request. Display metadata and captures are validated before use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadOnlyDesktopReply {
+    Displays { displays: Vec<Display> },
+    Capture { capture: RemoteCapture },
+}
+
+impl ReadOnlyDesktopReply {
+    pub fn validate(&self) -> Result<(), WireValidationError> {
+        match self {
+            Self::Displays { displays } => {
+                if displays.len() > MAX_REMOTE_DISPLAYS {
+                    return Err(WireValidationError::InvalidDisplayList);
+                }
+                let mut ids = BTreeSet::new();
+                if displays
+                    .iter()
+                    .any(|display| display.size.width == 0 || display.size.height == 0 || !ids.insert(display.id))
+                {
+                    return Err(WireValidationError::InvalidDisplayList);
+                }
+                Ok(())
+            }
+            Self::Capture { capture } => capture.validate(),
+        }
+    }
+
+    pub fn validate_for_request(&self, request: &ReadOnlyDesktopRequest) -> Result<(), WireValidationError> {
+        request.validate()?;
+        self.validate()?;
+        match (request, self) {
+            (ReadOnlyDesktopRequest::ListDisplays, Self::Displays { .. }) => Ok(()),
+            (ReadOnlyDesktopRequest::CaptureDisplay { display_id, max_width }, Self::Capture { capture }) => {
+                if display_id.is_some_and(|id| id != capture.display.id) || capture.frame_size.width > *max_width {
+                    return Err(WireValidationError::WrongDisplay);
+                }
+                Ok(())
+            }
+            _ => Err(WireValidationError::WrongResponse),
+        }
+    }
+}
+
+/// A reply that echoes the request and node/session binding the controller sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyEnvelope<T> {
+    pub protocol_version: ProtocolVersion,
+    pub request_id: RequestId,
+    pub node_id: NodeId,
+    pub run_id: RunId,
+    pub payload: T,
+}
+
+impl<T> ReplyEnvelope<T> {
+    pub fn for_request<P>(request: &RequestEnvelope<P>, payload: T) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            node_id: request.node_id,
+            run_id: request.run_id,
+            payload,
+        }
+    }
+
+    pub fn validate_for<R>(&self, request: &RequestEnvelope<R>, node_id: NodeId, run_id: RunId) -> Result<(), WireValidationError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(WireValidationError::IncompatibleProtocol);
+        }
+        if self.node_id != node_id || self.node_id != request.node_id {
+            return Err(WireValidationError::WrongNode);
+        }
+        if self.run_id != run_id || self.run_id != request.run_id {
+            return Err(WireValidationError::WrongRun);
+        }
+        if self.request_id != request.request_id {
+            return Err(WireValidationError::WrongRequest);
+        }
+        Ok(())
+    }
+}
+
+impl ReplyEnvelope<ReadOnlyDesktopReply> {
+    pub fn validate_read_only_for(
+        &self,
+        request: &RequestEnvelope<ReadOnlyDesktopRequest>,
+        node_id: NodeId,
+        run_id: RunId,
+    ) -> Result<(), WireValidationError> {
+        request.payload.validate()?;
+        self.validate_for(request, node_id, run_id)?;
+        self.payload.validate_for_request(&request.payload)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum WireValidationError {
+    #[error("the mesh JSON frame exceeds the supported size")]
+    FrameTooLarge,
+    #[error("the mesh protocol version is incompatible")]
+    IncompatibleProtocol,
+    #[error("the message belongs to a different node")]
+    WrongNode,
+    #[error("the message belongs to a different run")]
+    WrongRun,
+    #[error("the reply does not match the request")]
+    WrongRequest,
+    #[error("the capture width is outside the supported range")]
+    InvalidCaptureWidth,
+    #[error("the display list is too large or contains invalid entries")]
+    InvalidDisplayList,
+    #[error("the captured frame is invalid or too large")]
+    InvalidCapture,
+    #[error("the reply kind does not match the request")]
+    WrongResponse,
+    #[error("the reply contains a different display than requested")]
+    WrongDisplay,
 }
 
 /// A request whose coordinates must be interpreted against exactly one captured frame.
