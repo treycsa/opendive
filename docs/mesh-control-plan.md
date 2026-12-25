@@ -2,7 +2,7 @@
 
 ## Current state
 
-OpenDive 0.1.9 controls only the computer where it is running. `native/src/system.rs` creates one local `SystemScreen` and `MainInput`; `crates/core/src/desktop.rs` exposes local screen and input traits. The `Node` type in `native/src/ui/panel_view.rs` draws timeline markers and does not represent a computer. Tailscale discovery, remote control, and fleet execution do not exist yet.
+OpenDive 0.1.10 controls only the computer where it is running. `native/src/system.rs` creates one local `SystemScreen` and `MainInput`; `crates/core/src/desktop.rs` exposes local screen and input traits. The `Node` type in `native/src/ui/panel_view.rs` draws timeline markers and does not represent a computer. Tailscale discovery, remote control, and fleet execution do not exist yet.
 
 ## Target behavior
 

@@ -70,7 +70,7 @@ fn spoken_text(text: &str) -> String {
 pub const PRESS_YES: &str = "Say yes to approve it.";
 
 /// Said in the list once the voice file is here.
-pub const VOICE_READY: &str = "Voice is ready. Press \\ to toggle the microphone.";
+pub const VOICE_READY: &str = "Voice is ready. Press M to toggle the microphone.";
 
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
@@ -258,7 +258,7 @@ impl Panel {
         let model = desktop.model().unwrap_or_default();
         let review_transcript = desktop.voice_preferences().review_transcript;
         let mute_available = desktop.mute_available();
-        // Hands-free speech is available as soon as the panel opens. The backslash key toggles the microphone.
+        // Hands-free speech is available as soon as the panel opens. M toggles the microphone.
         desktop.listen();
         desktop.ask_update();
         Self {
@@ -463,12 +463,12 @@ impl Panel {
             mode_about(self.mode).to_owned()
         };
         let mute = if self.mute_available {
-            "Press \\ to mute."
+            "Press M to mute."
         } else {
-            "The global \\ shortcut is unavailable."
+            "The global M shortcut is unavailable."
         };
         let unmute = if self.mute_available {
-            "Press \\ to listen."
+            "Press M to listen."
         } else {
             "Use the microphone button to listen."
         };
@@ -638,6 +638,9 @@ impl Panel {
                 if turn == 1 {
                     // The goal is with the model now. The box is free for what the person says next.
                     self.entries.push(Entry::Said(self.goal.clone()));
+                    if self.voice != Voice::Off {
+                        self.desktop.speak("Okay, I'm on it.");
+                    }
                     // A goal that was said left the box alone, and what is being written there stays.
                     if self.line.trim() == self.goal {
                         self.line.clear();
@@ -756,7 +759,7 @@ impl Panel {
             return;
         }
         self.desktop.stop_speaking();
-        // Hands-free approvals use a clear yes/no utterance. The backslash key is available to mute
+        // Hands-free approvals use a clear yes/no utterance. M is available to mute
         // when other people speak, and no other phrase can approve the pending step.
         if let Some(id) = self.approval {
             if is_yes(words) {
@@ -993,7 +996,7 @@ impl Panel {
         self.toggle_mute();
     }
 
-    /// Toggles hands-free listening from the global backslash shortcut, even while Settings is open.
+    /// Toggles hands-free listening from the global M shortcut, even while Settings is open.
     pub fn toggle_mute(&mut self) {
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
@@ -1027,7 +1030,7 @@ impl Panel {
                     if self.mute_available {
                         self.desktop.speak(VOICE_READY);
                     } else {
-                        self.desktop.speak("Voice is ready, but the global \\ mute shortcut is unavailable.");
+                        self.desktop.speak("Voice is ready, but the global M mute shortcut is unavailable.");
                     }
                 } else {
                     self.desktop.speak("Listening.");

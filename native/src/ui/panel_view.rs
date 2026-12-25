@@ -148,7 +148,7 @@ impl PanelView {
         view
     }
 
-    /// Toggles hands-free microphone mute and refreshes the panel for the global backslash shortcut.
+    /// Toggles hands-free microphone mute and refreshes the panel for the global M shortcut.
     pub fn toggle_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel.toggle_mute();
         self.after(window, cx);
@@ -772,16 +772,16 @@ impl PanelView {
         let panel = &self.panel;
         // The microphone: pressed once to say things instead of writing them, and again to stop.
         let (words, kind) = match panel.voice() {
-            Voice::Off if panel.mute_available() => ("Unmute (\\)", Kind::Plain),
-            Voice::Listening if panel.mute_available() => ("Listening · \\ mutes", Kind::Live),
-            Voice::Writing if panel.mute_available() => ("Writing… · \\ mutes", Kind::Live),
-            Voice::Off => ("Unmute · \\ unavailable", Kind::Plain),
-            Voice::Listening => ("Listening · \\ unavailable", Kind::Live),
-            Voice::Writing => ("Writing… · \\ unavailable", Kind::Live),
+            Voice::Off if panel.mute_available() => ("Unmute (M)", Kind::Plain),
+            Voice::Listening if panel.mute_available() => ("Listening · M mutes", Kind::Live),
+            Voice::Writing if panel.mute_available() => ("Writing… · M mutes", Kind::Live),
+            Voice::Off => ("Unmute · M unavailable", Kind::Plain),
+            Voice::Listening => ("Listening · M unavailable", Kind::Live),
+            Voice::Writing => ("Writing… · M unavailable", Kind::Live),
         };
         let talk = icon_button("talk", words, IconName::Mic, kind, true, s, self.handle("talk", cx).as_ref())
             .aria_keyshortcuts(if panel.mute_available() {
-                "\\ Control+Space"
+                "M Control+Space"
             } else {
                 "Control+Space"
             })
