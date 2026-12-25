@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11 - 2026-12-24
+
+- Adds an optional local MCP server for display listing and on-demand screen captures. It exposes no desktop input or network listener.
+
 ## 0.1.10 - 2026-12-24
 
 - Makes spoken replies quicker with a low-latency ElevenLabs voice configuration and a short spoken acknowledgement when a task starts.

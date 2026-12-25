@@ -29,6 +29,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says
 - [x] ChatGPT plan, OpenRouter, OpenAI, Ollama, or any server with the same chat API
+- [x] Optional external MCP access to display metadata and one-shot screen captures
 
 See the [repository integration map](docs/repository-integrations.md) for compatible integration candidates from related projects.
 
@@ -79,6 +80,8 @@ cargo run -p opendive-native   # the app
 cargo test --workspace         # tests, with stand-ins for the screen, mouse and models
 pnpm --dir web install && pnpm --dir web dev   # the website
 ```
+
+For an external MCP client, see [screen access over stdio](docs/mcp-screen.md). The server only lists displays and returns a requested still image; it has no desktop input tools or network listener.
 
 ## Code signing policy
 
