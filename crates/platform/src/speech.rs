@@ -26,6 +26,7 @@ pub struct Speaking {
     cancelled: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    local_fallback: Arc<AtomicBool>,
 }
 
 impl Speaking {
@@ -39,6 +40,10 @@ impl Speaking {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub fn used_local_fallback(&self) -> bool {
+        self.local_fallback.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) {
@@ -67,18 +72,22 @@ pub fn speak(text: &str) -> Result<Speaking, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
+    let local_fallback = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
     let worker_active = active.clone();
     let worker_finished = finished.clone();
+    let worker_fallback = local_fallback.clone();
     let text = text.to_owned();
     thread::Builder::new()
         .name("opendive-speech".into())
         .spawn(move || {
             let key = std::env::var("ELEVENLABS_API_KEY").ok().filter(|key| !key.trim().is_empty());
+            let attempted_elevenlabs = key.is_some();
             let voice = voice_id();
             let streamed =
                 key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, &worker_cancelled, &worker_active).unwrap_or(false));
             if !streamed && !worker_cancelled.load(Ordering::Acquire) {
+                worker_fallback.store(attempted_elevenlabs, Ordering::Release);
                 speak_locally(&text, &worker_cancelled, &worker_active);
             }
             worker_active.store(false, Ordering::Release);
@@ -91,6 +100,7 @@ pub fn speak(text: &str) -> Result<Speaking, String> {
         cancelled,
         active,
         finished,
+        local_fallback,
     })
 }
 
