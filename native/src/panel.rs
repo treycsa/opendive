@@ -171,6 +171,10 @@ pub struct SettingsView {
     pub cursor_speed: CursorSpeedSetting,
     /// Displays that can be selected for screen pictures.
     pub displays: Vec<crate::desktop::Display>,
+    /// Tailscale desktop candidates. Discovery does not imply pairing or authorization.
+    pub mesh_candidates: Option<Result<Vec<crate::desktop::MeshCandidate>, String>>,
+    /// The only Tailscale read currently pending for this settings view, if any.
+    pub mesh_request_id: Option<u64>,
     /// The display used by new screen pictures.
     pub selected_display: Option<u32>,
     /// Why the display list could not be read.
@@ -248,6 +252,8 @@ pub struct Panel {
     aim_after_look: Option<Spot>,
     /// How many times the cursor was put in the box: the window puts it there when this grows.
     focus: u64,
+    mesh_next_request_id: u64,
+    mesh_active_request_id: Option<u64>,
 }
 
 impl Panel {
@@ -299,6 +305,8 @@ impl Panel {
             cost_total: Spent::default(),
             aim_after_look: None,
             focus: 0,
+            mesh_next_request_id: 0,
+            mesh_active_request_id: None,
         }
     }
 
@@ -493,6 +501,13 @@ impl Panel {
         self.settings.as_mut().filter(|_| shown)
     }
 
+    /// Refreshes the candidate-only Tailscale peer list while Settings remains responsive.
+    pub fn refresh_mesh_candidates(&mut self) {
+        if self.settings().is_some_and(|settings| settings.mesh_request_id.is_none()) {
+            self.request_mesh_candidates();
+        }
+    }
+
     pub fn set_speech_threshold(&mut self, value: SpeechThreshold) {
         let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
             return;
@@ -580,6 +595,19 @@ impl Panel {
             Message::Ollama(state) => {
                 if let Some(page) = self.model_settings.as_mut() {
                     page.ollama_answered(state);
+                }
+            }
+            Message::MeshCandidates { request_id, result } => {
+                if self.mesh_active_request_id == Some(request_id) {
+                    self.mesh_active_request_id = None;
+                    if self.page() == Some(Page::Settings) {
+                        if let Some(settings) = self.settings.as_mut() {
+                            if settings.mesh_request_id == Some(request_id) {
+                                settings.mesh_request_id = None;
+                                settings.mesh_candidates = Some(result);
+                            }
+                        }
+                    }
                 }
             }
             Message::Listened(listened) => self.listened(listened),
@@ -1260,12 +1288,35 @@ impl Panel {
                 voice_preferences_problem: String::new(),
                 push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
                 displays,
+                mesh_candidates: None,
+                mesh_request_id: None,
                 selected_display,
                 display_problem,
                 log_problem: String::new(),
             }
         });
+        if now == Some(Page::Settings) {
+            self.request_mesh_candidates();
+        }
         self.model_settings = (now == Some(Page::Model)).then(|| ModelSettings::new(Rc::clone(&self.desktop)));
+    }
+
+    fn request_mesh_candidates(&mut self) {
+        if self.page() != Some(Page::Settings) {
+            return;
+        }
+        let request_id = if let Some(active) = self.mesh_active_request_id {
+            active
+        } else {
+            self.mesh_next_request_id = self.mesh_next_request_id.wrapping_add(1);
+            self.mesh_active_request_id = Some(self.mesh_next_request_id);
+            self.desktop.discover_mesh_candidates(self.mesh_next_request_id);
+            self.mesh_next_request_id
+        };
+        if let Some(settings) = self.settings.as_mut() {
+            settings.mesh_candidates = None;
+            settings.mesh_request_id = Some(request_id);
+        }
     }
 
     /// Back from the model settings, saving nothing.

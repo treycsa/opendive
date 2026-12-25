@@ -29,6 +29,7 @@ image.workspace = true
 # Opens the website in the browser, and the folder of the log.
 open = "5"
 opendive-core.workspace = true
+opendive-mesh.workspace = true
 opendive-model.workspace = true
 opendive-platform.workspace = true
 opendive-whisper.workspace = true

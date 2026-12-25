@@ -6489,6 +6489,7 @@ dependencies = [
  "image",
  "open",
  "opendive-core",
+ "opendive-mesh",
  "opendive-model",
  "opendive-platform",
  "opendive-whisper",

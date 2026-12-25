@@ -459,6 +459,14 @@ impl Desktop for FakeDesktop {
         Ok(self.displays.borrow().clone())
     }
 
+    fn discover_mesh_candidates(&self, request_id: u64) {
+        self.request("discoverMeshCandidates");
+        self.answer(Message::MeshCandidates {
+            request_id,
+            result: Ok(Vec::new()),
+        });
+    }
+
     fn selected_display(&self) -> Option<u32> {
         self.selected_display.get()
     }
