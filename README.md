@@ -30,6 +30,8 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Shows what a goal cost, when the provider says
 - [x] ChatGPT plan, OpenRouter, OpenAI, Ollama, or any server with the same chat API
 
+See the [repository integration map](docs/repository-integrations.md) for compatible integration candidates from related projects.
+
 The Yes check reads the English names of buttons, fields and windows, so it can miss some. Watch what it does.
 
 <p align="center">
