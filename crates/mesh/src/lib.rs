@@ -1,15 +1,18 @@
 //! Types and in-memory pairing state for OpenDive peers.
 //!
 //! This crate deliberately has no network listener and does not persist identity material. A
-//! transport must authenticate the peer's public key before constructing [`PairingPeer`], then
-//! store private keys through an OS-protected credential store. [`Candidate`] is only discovery
-//! metadata; its contents are never treated as authenticated capabilities.
+//! transport must resolve the actual socket peer with Tailscale `whois`, then call
+//! [`PairingManager::authenticate_peer_after_whois`] with that result. The method verifies the
+//! caller-supplied value against the candidate and signed transcript; it does not itself query or
+//! authenticate the socket. [`Candidate`] is only discovery metadata; its contents are never
+//! treated as authenticated capabilities.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use getrandom::fill as random_bytes;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -83,6 +86,319 @@ impl fmt::Debug for IdentityPublicKey {
         f.write_str("IdentityPublicKey(")?;
         write_hex(f, &self.0)?;
         f.write_str(")")
+    }
+}
+
+/// An Ed25519 identity key held in memory by the pairing manager. This crate does not persist
+/// the seed; callers that persist it must use an OS-protected credential store.
+pub struct IdentityKeyPair {
+    seed: [u8; 32],
+    public_key: IdentityPublicKey,
+}
+
+impl IdentityKeyPair {
+    pub fn generate() -> Result<Self, PairingError> {
+        let mut seed = [0u8; 32];
+        if random_bytes(&mut seed).is_err() {
+            seed.zeroize();
+            return Err(PairingError::RandomUnavailable);
+        }
+        let key_pair = Self::from_seed(&mut seed);
+        seed.zeroize();
+        key_pair
+    }
+
+    /// Consumes and zeroizes `seed` on both success and failure.
+    pub fn from_seed(seed: &mut [u8; 32]) -> Result<Self, PairingError> {
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| {
+            seed.zeroize();
+            PairingError::InvalidIdentityKey
+        })?;
+        let public_bytes: [u8; 32] = match key_pair.public_key().as_ref().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                seed.zeroize();
+                return Err(PairingError::InvalidIdentityKey);
+            }
+        };
+        let public_key = IdentityPublicKey::from_bytes(public_bytes);
+        let stored_seed = *seed;
+        seed.zeroize();
+        Ok(Self {
+            seed: stored_seed,
+            public_key,
+        })
+    }
+
+    pub fn public_key(&self) -> IdentityPublicKey {
+        self.public_key
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        NodeId::from_public_key(&self.public_key)
+    }
+
+    /// Signs for this identity only. A companion must call this only after its local owner has
+    /// entered the offer code and approved the capability set in the transcript.
+    pub fn sign_transcript(&self, transcript: &PairingTranscript, role: PairingRole) -> Result<PairingSignature, PairingError> {
+        let expected = transcript.identity_key(role);
+        if expected != self.public_key {
+            return Err(PairingError::InvalidTranscript);
+        }
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&self.seed).map_err(|_| PairingError::InvalidIdentityKey)?;
+        let message = transcript.signing_bytes(role)?;
+        Ok(PairingSignature {
+            role,
+            signature: key_pair.sign(&message).as_ref().to_vec(),
+        })
+    }
+}
+
+impl Drop for IdentityKeyPair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl fmt::Debug for IdentityKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentityKeyPair")
+            .field("public_key", &self.public_key)
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingRole {
+    Controller,
+    Companion,
+}
+
+/// Public, role-bound data signed by both peers during a pairing handshake.
+///
+/// Its JSON deserializer rejects unknown fields and rebuilds through `new`, so fingerprints,
+/// protocol, and nonces are checked. The transport must still cap the incoming frame size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingTranscript {
+    pairing_id: PairingId,
+    protocol_version: ProtocolVersion,
+    controller_tailnet_id: TailnetNodeId,
+    controller_key: IdentityPublicKey,
+    controller_nonce: [u8; 32],
+    companion_tailnet_id: TailnetNodeId,
+    companion_key: IdentityPublicKey,
+    companion_host_label: String,
+    companion_operating_system: OperatingSystem,
+    companion_nonce: [u8; 32],
+    capabilities: BTreeSet<Capability>,
+}
+
+impl PairingTranscript {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pairing_id: PairingId,
+        protocol_version: ProtocolVersion,
+        controller_tailnet_id: TailnetNodeId,
+        controller_key: IdentityPublicKey,
+        controller_nonce: [u8; 32],
+        companion_tailnet_id: TailnetNodeId,
+        companion_key: IdentityPublicKey,
+        companion_host_label: String,
+        companion_operating_system: OperatingSystem,
+        companion_nonce: [u8; 32],
+        capabilities: BTreeSet<Capability>,
+    ) -> Result<Self, PairingError> {
+        if protocol_version != PROTOCOL_VERSION
+            || NodeId::from_public_key(&controller_key) == NodeId::from_public_key(&companion_key)
+            || controller_tailnet_id == companion_tailnet_id
+            || !valid_label(&companion_host_label)
+            || controller_nonce == [0; 32]
+            || companion_nonce == [0; 32]
+            || controller_nonce == companion_nonce
+        {
+            return Err(PairingError::InvalidTranscript);
+        }
+        Ok(Self {
+            pairing_id,
+            protocol_version,
+            controller_tailnet_id,
+            controller_key,
+            controller_nonce,
+            companion_tailnet_id,
+            companion_key,
+            companion_host_label,
+            companion_operating_system,
+            companion_nonce,
+            capabilities,
+        })
+    }
+
+    pub fn pairing_id(&self) -> PairingId {
+        self.pairing_id
+    }
+
+    pub fn controller_tailnet_id(&self) -> &TailnetNodeId {
+        &self.controller_tailnet_id
+    }
+
+    pub fn companion_tailnet_id(&self) -> &TailnetNodeId {
+        &self.companion_tailnet_id
+    }
+
+    pub fn companion_host_label(&self) -> &str {
+        &self.companion_host_label
+    }
+
+    pub fn companion_operating_system(&self) -> OperatingSystem {
+        self.companion_operating_system
+    }
+
+    pub fn controller_node_id(&self) -> NodeId {
+        NodeId::from_public_key(&self.controller_key)
+    }
+
+    pub fn companion_node_id(&self) -> NodeId {
+        NodeId::from_public_key(&self.companion_key)
+    }
+
+    pub fn capabilities(&self) -> &BTreeSet<Capability> {
+        &self.capabilities
+    }
+
+    fn identity_key(&self, role: PairingRole) -> IdentityPublicKey {
+        match role {
+            PairingRole::Controller => self.controller_key,
+            PairingRole::Companion => self.companion_key,
+        }
+    }
+
+    fn signing_bytes(&self, role: PairingRole) -> Result<Vec<u8>, PairingError> {
+        let mut bytes = Vec::with_capacity(256 + self.controller_tailnet_id.0.len() + self.companion_tailnet_id.0.len());
+        bytes.extend_from_slice(b"OpenDive pairing transcript\0v1");
+        bytes.push(match role {
+            PairingRole::Controller => 1,
+            PairingRole::Companion => 2,
+        });
+        bytes.extend_from_slice(&self.protocol_version.major.to_be_bytes());
+        bytes.extend_from_slice(&self.protocol_version.minor.to_be_bytes());
+        bytes.extend_from_slice(self.pairing_id.as_bytes());
+        bytes.extend_from_slice(self.controller_node_id().as_bytes());
+        bytes.extend_from_slice(self.controller_key.as_bytes());
+        push_text(&mut bytes, self.controller_tailnet_id.as_str())?;
+        bytes.extend_from_slice(&self.controller_nonce);
+        bytes.extend_from_slice(self.companion_node_id().as_bytes());
+        bytes.extend_from_slice(self.companion_key.as_bytes());
+        push_text(&mut bytes, self.companion_tailnet_id.as_str())?;
+        push_text(&mut bytes, &self.companion_host_label)?;
+        bytes.push(operating_system_tag(self.companion_operating_system));
+        bytes.extend_from_slice(&self.companion_nonce);
+        let count = u16::try_from(self.capabilities.len()).map_err(|_| PairingError::InvalidTranscript)?;
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for capability in &self.capabilities {
+            bytes.push(match capability {
+                Capability::ScreenRead => 1,
+                Capability::DesktopControl => 2,
+                Capability::CameraCapture => 3,
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub fn verify(&self, signature: &PairingSignature) -> Result<(), PairingError> {
+        if signature.signature.len() != 64 {
+            return Err(PairingError::InvalidSignature);
+        }
+        UnparsedPublicKey::new(&ED25519, self.identity_key(signature.role).as_bytes())
+            .verify(&self.signing_bytes(signature.role)?, &signature.signature)
+            .map_err(|_| PairingError::InvalidSignature)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingTranscriptWire {
+    pairing_id: PairingId,
+    protocol_version: ProtocolVersion,
+    controller_tailnet_id: TailnetNodeId,
+    controller_key: IdentityPublicKey,
+    controller_nonce: [u8; 32],
+    companion_tailnet_id: TailnetNodeId,
+    companion_key: IdentityPublicKey,
+    companion_host_label: String,
+    companion_operating_system: OperatingSystem,
+    companion_nonce: [u8; 32],
+    capabilities: BTreeSet<Capability>,
+}
+
+impl<'de> Deserialize<'de> for PairingTranscript {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PairingTranscriptWire::deserialize(deserializer)?;
+        Self::new(
+            wire.pairing_id,
+            wire.protocol_version,
+            wire.controller_tailnet_id,
+            wire.controller_key,
+            wire.controller_nonce,
+            wire.companion_tailnet_id,
+            wire.companion_key,
+            wire.companion_host_label,
+            wire.companion_operating_system,
+            wire.companion_nonce,
+            wire.capabilities,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+fn operating_system_tag(operating_system: OperatingSystem) -> u8 {
+    match operating_system {
+        OperatingSystem::Windows => 1,
+        OperatingSystem::Macos => 2,
+        OperatingSystem::Linux => 3,
+        OperatingSystem::Unknown => 255,
+    }
+}
+
+fn push_text(bytes: &mut Vec<u8>, value: &str) -> Result<(), PairingError> {
+    let length = u16::try_from(value.len()).map_err(|_| PairingError::InvalidTranscript)?;
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+/// A public Ed25519 signature over a pairing transcript. The role is signed too, preventing
+/// reflection of one peer's proof as the other peer's proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingSignature {
+    role: PairingRole,
+    signature: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingSignatureWire {
+    role: PairingRole,
+    signature: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for PairingSignature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PairingSignatureWire::deserialize(deserializer)?;
+        if wire.signature.len() != 64 {
+            return Err(serde::de::Error::custom("pairing signature must be 64 bytes"));
+        }
+        Ok(Self {
+            role: wire.role,
+            signature: wire.signature,
+        })
+    }
+}
+
+impl PairingSignature {
+    pub fn role(&self) -> PairingRole {
+        self.role
     }
 }
 
@@ -235,6 +551,7 @@ pub struct PairingPeer {
     pub tailnet_id: TailnetNodeId,
     pub host_label: String,
     pub operating_system: OperatingSystem,
+    /// Capabilities the companion owner approved before the companion signed the transcript.
     pub reported_capabilities: BTreeSet<Capability>,
     pub protocol_version: ProtocolVersion,
 }
@@ -281,7 +598,8 @@ impl PairingPeer {
     }
 }
 
-/// A peer approved by this manager. `capabilities` are local grants, not peer claims.
+/// A peer approved by this controller. This local record is not proof of remote acknowledgement,
+/// persistent trust, or permission to open a transport; `capabilities` are local grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairedNode {
     pub node_id: NodeId,
@@ -500,6 +818,9 @@ impl Drop for PairingCode {
 pub struct PairingOffer {
     pub id: PairingId,
     pub candidate: Candidate,
+    controller_tailnet_id: TailnetNodeId,
+    controller_key: IdentityPublicKey,
+    controller_nonce: [u8; 32],
     expires_at: Instant,
     code: PairingCode,
 }
@@ -507,6 +828,18 @@ pub struct PairingOffer {
 impl PairingOffer {
     pub fn expires_at(&self) -> Instant {
         self.expires_at
+    }
+
+    pub fn controller_tailnet_id(&self) -> &TailnetNodeId {
+        &self.controller_tailnet_id
+    }
+
+    pub fn controller_key(&self) -> IdentityPublicKey {
+        self.controller_key
+    }
+
+    pub fn controller_nonce(&self) -> &[u8; 32] {
+        &self.controller_nonce
     }
 
     pub fn code_for_local_display(&self) -> String {
@@ -527,10 +860,34 @@ impl fmt::Debug for PairingOffer {
 
 struct PendingPairing {
     candidate: Candidate,
+    controller_nonce: [u8; 32],
     expires_at: Instant,
     code_digest: SecretDigest,
     attempts: u8,
     peer: Option<PairingPeer>,
+}
+
+/// A peer whose Ed25519 transcript proof passed verification after the transport asserted a
+/// Tailscale `whois` result for the actual socket. It cannot be constructed from serialized
+/// metadata. It does not prove that this crate obtained or verified the `whois` result.
+pub struct SignedCompanionProof {
+    offer_id: PairingId,
+    observed_tailnet_id: TailnetNodeId,
+    peer: PairingPeer,
+    transcript: PairingTranscript,
+    companion_proof: PairingSignature,
+}
+
+impl fmt::Debug for SignedCompanionProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedCompanionProof")
+            .field("offer_id", &self.offer_id)
+            .field("observed_tailnet_id", &self.observed_tailnet_id)
+            .field("node_id", &self.peer.node_id())
+            .field("transcript", &self.transcript)
+            .field("companion_proof", &"[REDACTED]")
+            .finish()
+    }
 }
 
 struct SecretDigest([u8; 32]);
@@ -543,6 +900,8 @@ impl Drop for SecretDigest {
 
 /// In-memory pairing state. It does not contain or persist private identity keys.
 pub struct PairingManager {
+    identity: IdentityKeyPair,
+    local_tailnet_id: TailnetNodeId,
     policy: PairingPolicy,
     pending: HashMap<PairingId, PendingPairing>,
     paired: HashMap<NodeId, PairedNode>,
@@ -555,6 +914,8 @@ impl fmt::Debug for PairingManager {
             .field("pending_offers", &self.pending.len())
             .field("paired_nodes", &self.paired.len())
             .field("revoked_nodes", &self.revoked.len())
+            .field("identity", &self.identity.public_key())
+            .field("local_tailnet_id", &self.local_tailnet_id)
             .finish()
     }
 }
@@ -591,8 +952,16 @@ impl Default for PairingPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingAttempt {
-    InvalidCode { attempts_remaining: u8 },
-    AwaitingApproval { node_id: NodeId },
+    InvalidCode {
+        attempts_remaining: u8,
+    },
+    /// A locally valid code. The returned controller proof can be sent to the companion, but the
+    /// local record is not fully paired until a later bilateral-acknowledgement protocol exists.
+    AwaitingApproval {
+        node_id: NodeId,
+        transcript: PairingTranscript,
+        controller_proof: PairingSignature,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -613,6 +982,12 @@ pub enum PairingError {
     InvalidPolicy,
     #[error("secure random bytes could not be generated")]
     RandomUnavailable,
+    #[error("identity key material is invalid")]
+    InvalidIdentityKey,
+    #[error("the pairing transcript is invalid or does not match this offer")]
+    InvalidTranscript,
+    #[error("the peer signature did not authenticate the pairing transcript")]
+    InvalidSignature,
     #[error("too many pairing offers are already pending")]
     TooManyPendingOffers,
     #[error("the selected candidate is not online")]
@@ -629,6 +1004,10 @@ pub enum PairingError {
     AttemptsExhausted,
     #[error("pairing offer is for a different Tailscale node")]
     WrongCandidate,
+    #[error("the socket's authenticated Tailscale identity does not match the selected candidate")]
+    SocketIdentityMismatch,
+    #[error("a computer cannot be paired with itself")]
+    SelfPairing,
     #[error("pairing code was already verified")]
     AlreadyVerified,
     #[error("pairing offer has no verified peer awaiting approval")]
@@ -643,15 +1022,13 @@ pub enum PairingError {
     PairingLifetimeOutOfRange,
 }
 
-impl Default for PairingManager {
-    fn default() -> Self {
-        Self::new(PairingPolicy::default())
-    }
-}
-
 impl PairingManager {
-    pub fn new(policy: PairingPolicy) -> Self {
+    /// `local_tailnet_id` must be the Tailscale machine ID reported by this computer's local
+    /// `tailscale status --json`, not a DNS name or discovery label.
+    pub fn new(identity: IdentityKeyPair, local_tailnet_id: TailnetNodeId, policy: PairingPolicy) -> Self {
         Self {
+            identity,
+            local_tailnet_id,
             policy,
             pending: HashMap::new(),
             paired: HashMap::new(),
@@ -661,6 +1038,9 @@ impl PairingManager {
 
     pub fn create_offer(&mut self, candidate: Candidate, now: Instant) -> Result<PairingOffer, PairingError> {
         candidate.validate().map_err(|_| PairingError::InvalidCandidate)?;
+        if candidate.tailnet_id == self.local_tailnet_id {
+            return Err(PairingError::SelfPairing);
+        }
         if candidate.reachability != Reachability::Online {
             return Err(PairingError::CandidateOffline);
         }
@@ -674,6 +1054,8 @@ impl PairingManager {
             let id = PairingId(id_bytes);
             if !self.pending.contains_key(&id) {
                 let code = PairingCode::generate()?;
+                let mut controller_nonce = [0u8; 32];
+                random_bytes(&mut controller_nonce).map_err(|_| PairingError::RandomUnavailable)?;
                 let expires_at = now
                     .checked_add(self.policy.lifetime)
                     .ok_or(PairingError::PairingLifetimeOutOfRange)?;
@@ -681,6 +1063,7 @@ impl PairingManager {
                     id,
                     PendingPairing {
                         candidate: candidate.clone(),
+                        controller_nonce,
                         expires_at,
                         code_digest: SecretDigest(code.digest()),
                         attempts: 0,
@@ -690,6 +1073,9 @@ impl PairingManager {
                 return Ok(PairingOffer {
                     id,
                     candidate,
+                    controller_tailnet_id: self.local_tailnet_id.clone(),
+                    controller_key: self.identity.public_key(),
+                    controller_nonce,
                     expires_at,
                     code,
                 });
@@ -697,33 +1083,99 @@ impl PairingManager {
         }
     }
 
-    /// Checks a code for a peer already authenticated by the transport.
-    ///
-    /// The caller must verify the peer's proof of possession for `peer.identity_key` before this
-    /// call. Invalid attempts are counted per offer and candidate.
-    pub fn attempt(
-        &mut self,
+    /// Verifies a companion proof for this pending offer. The transport must obtain
+    /// `whois_tailnet_id` by running `tailscale whois` against the actual accepted socket peer
+    /// address. This method compares that caller-provided evidence to the selected candidate; it
+    /// cannot verify socket addresses or execute `whois` itself.
+    pub fn authenticate_peer_after_whois(
+        &self,
         offer_id: PairingId,
         candidate_id: &TailnetNodeId,
-        presented_code: &str,
+        whois_tailnet_id: &TailnetNodeId,
         peer: PairingPeer,
+        companion_nonce: [u8; 32],
+        companion_proof: PairingSignature,
         now: Instant,
-    ) -> Result<PairingAttempt, PairingError> {
+    ) -> Result<SignedCompanionProof, PairingError> {
         peer.validate().map_err(|_| PairingError::InvalidPeerMetadata)?;
+        let pending = self.pending.get(&offer_id).ok_or(PairingError::UnknownOffer)?;
+        if now >= pending.expires_at {
+            return Err(PairingError::Expired);
+        }
+        if &pending.candidate.tailnet_id != candidate_id || &peer.tailnet_id != candidate_id {
+            return Err(PairingError::WrongCandidate);
+        }
+        if whois_tailnet_id != candidate_id {
+            return Err(PairingError::SocketIdentityMismatch);
+        }
         if peer.protocol_version != PROTOCOL_VERSION {
             return Err(PairingError::IncompatibleProtocol {
                 peer: peer.protocol_version,
                 local: PROTOCOL_VERSION,
             });
         }
+        if companion_proof.role() != PairingRole::Companion {
+            return Err(PairingError::InvalidSignature);
+        }
+        let transcript = PairingTranscript::new(
+            offer_id,
+            peer.protocol_version,
+            self.local_tailnet_id.clone(),
+            self.identity.public_key(),
+            pending.controller_nonce,
+            peer.tailnet_id.clone(),
+            peer.identity_key,
+            peer.host_label.clone(),
+            peer.operating_system,
+            companion_nonce,
+            peer.reported_capabilities.clone(),
+        )?;
+        transcript.verify(&companion_proof)?;
+        Ok(SignedCompanionProof {
+            offer_id,
+            observed_tailnet_id: whois_tailnet_id.clone(),
+            peer,
+            transcript,
+            companion_proof,
+        })
+    }
+
+    /// Checks a code for a peer returned by [`Self::authenticate_peer_after_whois`]. Invalid attempts are
+    /// counted per offer and candidate. A controller signature is returned only after the code
+    /// matches, so an invalid code cannot be used to obtain proof of controller-key possession.
+    pub fn attempt(
+        &mut self,
+        offer_id: PairingId,
+        candidate_id: &TailnetNodeId,
+        presented_code: &str,
+        authenticated: SignedCompanionProof,
+        now: Instant,
+    ) -> Result<PairingAttempt, PairingError> {
+        if authenticated.offer_id != offer_id || &authenticated.observed_tailnet_id != candidate_id {
+            return Err(PairingError::WrongCandidate);
+        }
+        let peer = authenticated.peer;
+        peer.validate().map_err(|_| PairingError::InvalidPeerMetadata)?;
         let pending = self.pending.get_mut(&offer_id).ok_or(PairingError::UnknownOffer)?;
         if now >= pending.expires_at {
             self.pending.remove(&offer_id);
             return Err(PairingError::Expired);
         }
-        if &pending.candidate.tailnet_id != candidate_id || &peer.tailnet_id != candidate_id {
+        if &pending.candidate.tailnet_id != candidate_id
+            || &peer.tailnet_id != candidate_id
+            || authenticated.transcript.pairing_id() != offer_id
+            || authenticated.transcript.controller_tailnet_id() != &self.local_tailnet_id
+            || authenticated.transcript.controller_node_id() != self.identity.node_id()
+            || authenticated.transcript.companion_node_id() != peer.node_id()
+            || authenticated.transcript.companion_tailnet_id() != candidate_id
+            || authenticated.transcript.companion_host_label() != peer.host_label
+            || authenticated.transcript.companion_operating_system() != peer.operating_system
+            || authenticated.transcript.capabilities() != &peer.reported_capabilities
+            || authenticated.transcript.controller_nonce != pending.controller_nonce
+        {
             return Err(PairingError::WrongCandidate);
         }
+        authenticated.transcript.verify(&authenticated.companion_proof)?;
         if pending.peer.is_some() {
             return Err(PairingError::AlreadyVerified);
         }
@@ -750,8 +1202,14 @@ impl PairingManager {
         }
 
         let node_id = peer.node_id();
+        let transcript = authenticated.transcript;
+        let controller_proof = self.identity.sign_transcript(&transcript, PairingRole::Controller)?;
         pending.peer = Some(peer);
-        Ok(PairingAttempt::AwaitingApproval { node_id })
+        Ok(PairingAttempt::AwaitingApproval {
+            node_id,
+            transcript,
+            controller_proof,
+        })
     }
 
     /// Locally approves a verified peer and grants only capabilities selected by the user.
@@ -793,7 +1251,9 @@ impl PairingManager {
             host_label: peer.host_label,
             operating_system: peer.operating_system,
             capabilities: granted_capabilities,
-            status: NodeStatus::Online,
+            // Pairing approval may outlive the socket used for the handshake. Only a later
+            // authenticated live connection may set an allowlisted peer to Online.
+            status: NodeStatus::Unknown,
             protocol_version: peer.protocol_version,
         };
         self.revoked.remove(&node_id);
