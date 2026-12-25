@@ -589,6 +589,19 @@ impl Desktop for SystemDesktop {
         open::that_detached(update::DOWNLOADS).map_err(|error| format!("The browser could not be opened: {error}"))
     }
 
+    fn discover_mesh_candidates(&self, request_id: u64) {
+        self.on_a_thread(
+            move |_| Message::MeshCandidates {
+                request_id,
+                result: crate::mesh_discovery::discover(),
+            },
+            move |_| Message::MeshCandidates {
+                request_id,
+                result: Err("Tailscale discovery could not finish.".to_owned()),
+            },
+        );
+    }
+
     fn displays(&self) -> Result<Vec<opendive_core::Display>, String> {
         self.desk.session().displays().map_err(|error| error.to_string())
     }

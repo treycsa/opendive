@@ -1319,6 +1319,58 @@ impl PanelView {
                     .child(controls::note(settings.log_problem.clone(), c.danger, s)),
             );
         }
+        let discovering_peers = settings.mesh_request_id.is_some();
+        let refresh_peers = push_button(
+            "refresh-mesh-candidates",
+            if discovering_peers { "Refreshing…" } else { "Refresh" },
+            Kind::Plain,
+            !discovering_peers,
+            s,
+            self.handle("refresh-mesh-candidates", cx).as_ref(),
+        )
+        .on_click(self.on(cx, Panel::refresh_mesh_candidates));
+        card = card
+            .child(rule(s))
+            .child(controls::row("Tailscale peers", Some("Reported OS only · companion not checked".into()), s).child(refresh_peers));
+        match settings.mesh_candidates.as_ref() {
+            None => {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                    "Reading peer status from Tailscale…",
+                    c.secondary,
+                    s,
+                )));
+            }
+            Some(Err(problem)) => {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(problem.clone(), c.danger, s)));
+            }
+            Some(Ok(candidates)) if candidates.is_empty() => {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                    "No peers reporting Windows, macOS, or Linux were found.",
+                    c.secondary,
+                    s,
+                )));
+            }
+            Some(Ok(candidates)) => {
+                for candidate in candidates {
+                    let operating_system = match candidate.operating_system {
+                        opendive_mesh::OperatingSystem::Windows => "Windows",
+                        opendive_mesh::OperatingSystem::Macos => "macOS",
+                        opendive_mesh::OperatingSystem::Linux => "Linux",
+                        opendive_mesh::OperatingSystem::Unknown => "Unknown OS",
+                    };
+                    let reachability = match candidate.reachability {
+                        opendive_mesh::Reachability::Online => "Tailscale reports online",
+                        opendive_mesh::Reachability::Offline => "Tailscale reports offline",
+                        opendive_mesh::Reachability::Unknown => "Tailscale reachability unknown",
+                    };
+                    card = card.child(controls::row(
+                        format!("{} · {operating_system}", candidate.host_label),
+                        Some(format!("{reachability} · Not paired").into()),
+                        s,
+                    ));
+                }
+            }
+        }
         self.page("settings").child(self.header("Settings", cx)).child(card)
     }
 
