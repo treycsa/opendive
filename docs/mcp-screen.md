@@ -5,7 +5,7 @@ OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP cli
 - `desktop.list_displays` returns display ids, positions, dimensions, and primary status.
 - `desktop.capture_screen` returns one still image from an optional display id. `max_width` defaults to 1280 and must be between 1 and 1280 pixels.
 
-The server does not provide mouse or keyboard input, app launching, camera or microphone access, or a network listener. It captures only when a client calls the tool and does not save the image. MCP 2026-07-28 clients use `server/discover`; the server also supports the legacy `initialize`, `tools/list`, and `tools/call` flow.
+The server does not provide mouse or keyboard input, app launching, camera or microphone access, or a network listener. It captures only when a client calls the tool and does not save the image. MCP 2026-07-28 clients may use `server/discover`; the server also supports the legacy `initialize`, `tools/list`, and `tools/call` flow.
 
 This server is not connected to OpenDive's embedded Codex provider. That provider deliberately disables configured user MCP servers on each turn in [`crates/model/src/codex.rs`](../crates/model/src/codex.rs). The configuration below makes the screen tools available to the external Codex host; it does not add them to goals run inside OpenDive.
 
