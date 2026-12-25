@@ -128,17 +128,16 @@ fn stream_elevenlabs(key: &str, voice: &str, text: &str, cancelled: &Arc<AtomicB
     }
 
     let mut playback = Playback::open(cancelled.clone())?;
-    let url = format!(
-        "https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000&optimize_streaming_latency=3"
-    );
+    let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000");
     let agent = elevenlabs_agent();
     let body = json!({
         "text": text,
         "model_id": ELEVENLABS_MODEL,
         "voice_settings": {
-            "stability": 0.42,
+            "stability": 0.5,
             "similarity_boost": 0.82,
-            "style": 0.45,
+            "style": 0.0,
+            "speed": 1.1,
             "use_speaker_boost": false
         }
     })
