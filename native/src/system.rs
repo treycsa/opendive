@@ -23,7 +23,7 @@ use opendive_core::{
 use opendive_model::{
     ChatModel, CodexModel, Config, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
 };
-use opendive_platform::{Listening, SystemControls, SystemLauncher, SystemScreen};
+use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
 use crate::desktop::{Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
@@ -195,6 +195,7 @@ struct Recording {
     open: Arc<AtomicBool>,
     ptt: bool,
     preferences: VoicePreferences,
+    speaking: Arc<AtomicBool>,
     signals: Signals,
 }
 
@@ -234,6 +235,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct SystemDesktop {
     desk: Arc<Desk>,
     keys: Keys,
+    speaking: Arc<Mutex<Option<Speaking>>>,
+    speaking_active: Arc<AtomicBool>,
     recording: Cell<u64>,
     listening: Cell<Option<Arc<AtomicBool>>>,
     holding: Cell<bool>,
@@ -275,6 +278,8 @@ impl SystemDesktop {
                 signals,
             }),
             keys,
+            speaking: Arc::default(),
+            speaking_active: Arc::new(AtomicBool::new(false)),
             recording: Cell::default(),
             listening: Cell::default(),
             holding: Cell::default(),
@@ -333,12 +338,14 @@ impl SystemDesktop {
         let microphone = self.microphone();
         let language = self.voice_language();
         let preferences = self.voice_preferences();
+        let speaking = self.speaking_active.clone();
         thread::spawn(move || {
             let recording = Recording {
                 id,
                 open,
                 ptt,
                 preferences,
+                speaking,
                 signals: desk.signals.clone(),
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -508,6 +515,10 @@ impl Desktop for SystemDesktop {
         Ok(self.keys.now())
     }
 
+    fn mute_available(&self) -> bool {
+        self.keys.mute_available()
+    }
+
     fn set_shortcut(&self, keys: Option<&str>) -> Result<Summon, String> {
         self.keys.change(keys)
     }
@@ -640,6 +651,49 @@ impl Desktop for SystemDesktop {
         }
     }
 
+    fn speak(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.stop_speaking();
+        self.speaking_active.store(false, Ordering::Release);
+        match opendive_platform::speak(text) {
+            Ok(speech) => {
+                let id = speech.id();
+                *locked(&self.speaking) = Some(speech);
+                let speaking = self.speaking.clone();
+                let speaking_active = self.speaking_active.clone();
+                thread::spawn(move || {
+                    loop {
+                        thread::sleep(Duration::from_millis(40));
+                        let mut current = locked(&speaking);
+                        let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
+                            return;
+                        };
+                        if speech.is_finished() {
+                            current.take();
+                            speaking_active.store(false, Ordering::Release);
+                            return;
+                        }
+                        speaking_active.store(speech.is_active(), Ordering::Release);
+                    }
+                });
+            }
+            Err(error) => {
+                self.speaking_active.store(false, Ordering::Release);
+                log::write(&format!("spoken response failed: {}", words::reason(&error)));
+            }
+        }
+    }
+
+    fn stop_speaking(&self) {
+        self.speaking_active.store(false, Ordering::Release);
+        if let Some(speech) = locked(&self.speaking).take() {
+            speech.stop();
+        }
+    }
+
     fn open_logs(&self) -> Result<(), String> {
         open::that_detached(self.desk.folders.logs()).map_err(|error| format!("The folder could not be opened: {error}"))
     }
@@ -649,6 +703,7 @@ impl Desktop for SystemDesktop {
     }
 
     fn close(&self) {
+        self.stop_speaking();
         self.desk.signals.send(Signal::Close);
     }
 }
@@ -814,6 +869,7 @@ impl Desk {
         let open = recording.open.clone();
         let ptt = recording.ptt;
         let voice_preferences = recording.preferences;
+        let speaking = recording.speaking.clone();
         let signals = recording;
         // The microphone is read by a thread of its own, and closed when that thread ends.
         thread::spawn(move || {
@@ -823,6 +879,10 @@ impl Desk {
                 while open.load(Ordering::Relaxed) && started.elapsed() < PUSH_TO_TALK_LIMIT {
                     thread::sleep(HEARD_EVERY);
                     let sound = listening.take();
+                    if let Some(error) = listening.error() {
+                        signals.tell(Progress::MicrophoneFailed(error));
+                        break;
+                    }
                     signals.tell(Progress::Level(levels(&sound)));
                     samples.extend_from_slice(sound.samples());
                 }
@@ -845,17 +905,34 @@ impl Desk {
             let mut phrases = Phrases::with_settings(voice_preferences.activity);
             let started = Instant::now();
             let mut sounded = false;
+            let mut warned_no_sound = false;
             while open.load(Ordering::Acquire) {
                 thread::sleep(HEARD_EVERY);
                 if !open.load(Ordering::Acquire) {
                     break;
                 }
+                // Local speech output must not become a new command or an approval. Drop the
+                // samples and reset VAD while the computer speaks; the mic resumes afterward.
+                if speaking.load(Ordering::Acquire) {
+                    let _ = listening.take();
+                    phrases = Phrases::with_settings(voice_preferences.activity);
+                    continue;
+                }
                 let sound = listening.take();
-                sounded |= sound.samples().iter().any(|&sample| sample != 0);
-                if !sounded && started.elapsed() >= NO_SOUND_FOR {
-                    log::write("the microphone gave no sound");
-                    signals.tell(Progress::NoSound);
+                if let Some(error) = listening.error() {
+                    log::write(&format!("the microphone stream failed: {}", words::reason(&error)));
+                    signals.tell(Progress::MicrophoneFailed(error));
                     break;
+                }
+                if sound.samples().iter().any(|&sample| sample != 0) {
+                    if !sounded {
+                        sounded = true;
+                        signals.tell(Progress::SoundDetected);
+                    }
+                } else if !sounded && !warned_no_sound && started.elapsed() >= NO_SOUND_FOR {
+                    warned_no_sound = true;
+                    log::write("the microphone gave no sound yet; hands-free listening stays open");
+                    signals.tell(Progress::NoSound);
                 }
                 signals.tell(Progress::Level(levels(&sound)));
                 for phrase in phrases.hear(&sound) {

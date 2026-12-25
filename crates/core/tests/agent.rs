@@ -313,11 +313,11 @@ fn what_is_said_during_a_turn_leaves_the_rest_undone_and_is_shown_on_the_next() 
 fn what_is_said_while_the_model_is_asked_is_heard_before_its_reply_is_carried_out() {
     let input = FakeInput::new();
     let said = Said::default();
-    let model = FakeModel::replying(["done \"Left it alone.\""]);
+    let model = FakeModel::replying(["done \"Left it alone.\"", "done \"Left it alone.\""]);
     let mut agent = agent(&model).with_said(said.clone());
     let mut session = session(&screen(), &input, Mode::Drive);
 
-    agent
+    let ending = agent
         .run(&mut session, "open the settings", |event| {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("no, leave it");
@@ -325,10 +325,16 @@ fn what_is_said_while_the_model_is_asked_is_heard_before_its_reply_is_carried_ou
         })
         .unwrap();
 
-    // Said before the model answers: that ask is stopped and the words are in the next one.
+    // The words waited before the request began, so that reply was not carried out; the words are
+    // carried into the next ask, which gets a fresh reply.
+    assert_eq!(ending, Ending::Done { summary: "Left it alone.".into() });
     assert_eq!(input.sent(), []);
-    assert_eq!(model.asked().len(), 1);
-    assert_eq!(model.asked()[0].past[0].said, ["no, leave it"]);
+    assert_eq!(model.asked().len(), 2);
+    assert_eq!(model.asked()[1].past[0].said, ["no, leave it"]);
+    assert_eq!(
+        model.asked()[1].past[0].results,
+        ["done \"Left it alone.\" (not carried out: the person said something new first)"]
+    );
 }
 
 #[test]
@@ -436,18 +442,19 @@ fn a_stop_ends_the_wait_for_an_answer() {
 #[test]
 fn what_was_said_before_a_question_does_not_answer_it() {
     let said = Said::default();
-    let model = FakeModel::replying([SEND_IT, "done \"Left it.\""]);
+    let model = FakeModel::replying([SEND_IT, SEND_IT, "done \"Left it.\""]);
     let answering = said.clone();
-    let mut spoke = false;
+    // The first pause is the turn's settle; the second is the open question's wait.
+    let mut pauses = 0;
     let mut agent = agent(&model).with_said(said.clone()).with_pause(move |_| {
-        if !spoke {
-            spoke = true;
+        pauses += 1;
+        if pauses == 2 {
             answering.say("send it");
         }
     });
     let mut events = Vec::new();
 
-    agent
+    let ending = agent
         .run(&mut session(&screen(), &FakeInput::new(), Mode::Drive), "write to Dana", |event| {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("yes, the blue one");
@@ -456,13 +463,14 @@ fn what_was_said_before_a_question_does_not_answer_it() {
         })
         .unwrap();
 
-    // What was said before the question stopped the first ask and is in the past of the next one.
-    // The question is put, and waits for an answer of its own: the earlier words are not one.
+    // What was said before the question was put is not the answer: the first reply is left undone,
+    // the question goes out on the next one, and waits for an answer of its own.
+    assert_eq!(ending, Ending::Done { summary: "Left it.".into() });
     assert!(events.contains(&format!("step {SEND_IT}")), "{events:?}");
-    assert_eq!(model.asked().len(), 2);
-    assert_eq!(model.asked()[0].past[0].said, ["yes, the blue one"]);
-    assert_eq!(model.asked()[1].past[1].results, [format!("{SEND_IT} (asked)")]);
-    assert_eq!(model.asked()[1].past[1].said, ["send it"]);
+    assert_eq!(model.asked().len(), 3);
+    assert_eq!(model.asked()[1].past[0].said, ["yes, the blue one"]);
+    assert_eq!(model.asked()[2].past[1].results, [format!("{SEND_IT} (asked)")]);
+    assert_eq!(model.asked()[2].past[1].said, ["send it"]);
 }
 
 #[test]

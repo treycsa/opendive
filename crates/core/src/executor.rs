@@ -174,7 +174,10 @@ impl<I: Input> Executor<I> {
     fn find(&mut self, name: &str) -> Result<Thing, Error> {
         match self.found.take() {
             Some((weighed, thing)) if weighed == name => Ok(thing),
-            _ => Ok(launch::find(name, || self.launcher.apps())?),
+            _ => {
+                let windows = self.launcher.windows();
+                Ok(launch::find_with(name, || self.launcher.apps(), || windows)?)
+            }
         }
     }
 

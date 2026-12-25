@@ -25,6 +25,8 @@ pub enum Pressed {
     Summon,
     /// Esc: stop the goal.
     Stop,
+    /// The unmodified backslash key: toggle microphone mute.
+    Mute,
     /// The configured push-to-talk key went down.
     TalkDown,
     /// The configured push-to-talk key was released.
@@ -39,6 +41,10 @@ pub fn usual() -> HotKey {
 
 pub fn stop_key() -> HotKey {
     HotKey::new(None, Code::Escape)
+}
+
+pub fn mute_key() -> HotKey {
+    HotKey::new(None, Code::Backslash)
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +71,8 @@ pub struct Keys {
     chosen: Cell<Chosen>,
     push_to_talk: Cell<Option<Chosen>>,
     push_to_talk_id: Arc<AtomicU32>,
+    /// Whether the global, unmodified backslash key could be registered.
+    mute_taken: bool,
     /// The file the shortcut is saved in, which is the file of the settings.
     file: PathBuf,
     /// Whether Esc is held now.
@@ -75,10 +83,12 @@ impl Keys {
     /// Takes the saved shortcut, or the usual one. Each press of a key held here is told to `pressed`.
     pub fn start(file: PathBuf, pressed: impl Fn(Pressed) + Send + Sync + 'static) -> Self {
         let stop = stop_key().id();
+        let mute = mute_key().id();
         let manager = GlobalHotKeyManager::new().ok();
         let saved = shortcut::read(&file);
         let shortcut = saved.and_then(|keys| read(&keys, MAC).ok()).unwrap_or_else(usual);
         let taken = manager.as_ref().is_none_or(|manager| manager.register(shortcut).is_err());
+        let mute_taken = manager.as_ref().is_none_or(|manager| manager.register(mute_key()).is_err());
         let push_to_talk_id = Arc::new(AtomicU32::new(0));
         let push_to_talk = shortcut::read_push_to_talk(&file).and_then(|keys| {
             let Ok(key) = read(&keys, MAC) else {
@@ -106,6 +116,8 @@ impl Keys {
                     HotKeyState::Pressed => Pressed::TalkDown,
                     HotKeyState::Released => Pressed::TalkUp,
                 });
+            } else if event.id() == mute && event.state() == HotKeyState::Pressed {
+                pressed(Pressed::Mute);
             } else if event.state() == HotKeyState::Pressed {
                 pressed(Pressed::Summon);
             }
@@ -115,6 +127,7 @@ impl Keys {
             chosen: Cell::new(Chosen { shortcut, taken }),
             push_to_talk: Cell::new(push_to_talk),
             push_to_talk_id,
+            mute_taken,
             file,
             esc: Cell::new(false),
         }
@@ -122,6 +135,10 @@ impl Keys {
 
     pub fn now(&self) -> Summon {
         self.chosen.get().shown()
+    }
+
+    pub fn mute_available(&self) -> bool {
+        !self.mute_taken
     }
 
     pub fn push_to_talk(&self) -> Option<PushToTalk> {

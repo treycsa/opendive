@@ -17,11 +17,25 @@ impl Screen for SystemScreen {
             .iter()
             .find(|monitor| monitor.id().is_ok_and(|id| id == display.id))
             .ok_or(DesktopError::NoDisplay)?;
-        let image = monitor.capture_image().map_err(failed)?;
-        let size = Size::new(image.width(), image.height());
-        // Measured again: the display may have changed size since it was listed.
-        Frame::new(display_of(monitor)?, size, image.into_raw())
+        picture(monitor)
     }
+
+    fn capture_display(&self, id: Option<u32>, max_width: u32) -> Result<Frame, DesktopError> {
+        let monitors = monitors()?;
+        let monitor = match id {
+            Some(id) => monitors.iter().find(|monitor| monitor.id().is_ok_and(|known| known == id)),
+            None => monitors.iter().find(|monitor| monitor.is_primary().unwrap_or(false)).or(monitors.first()),
+        }
+        .ok_or(DesktopError::NoDisplay)?;
+        Ok(picture(monitor)?.fit_width(max_width))
+    }
+}
+
+fn picture(monitor: &Monitor) -> Result<Frame, DesktopError> {
+    let image = monitor.capture_image().map_err(failed)?;
+    let size = Size::new(image.width(), image.height());
+    // Measured again: the display may have changed size since it was listed.
+    Frame::new(display_of(monitor)?, size, image.into_raw())
 }
 
 fn monitors() -> Result<Vec<Monitor>, DesktopError> {

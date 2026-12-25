@@ -59,6 +59,26 @@ fn run(args: &[&str]) -> Result<(), String> {
                 println!("{}\t{}", input.id, input.name);
             }
         }
+        ["meter", rest @ ..] => {
+            let seconds = rest
+                .first()
+                .map_or(Ok(8), |seconds| seconds.parse())
+                .map_err(|_| "The seconds must be a number.")?;
+            let listening = Listening::start().map_err(|error| error.to_string())?;
+            println!("Reading numeric input levels for {seconds} seconds; audio is not saved.");
+            for second in 1..=seconds {
+                thread::sleep(Duration::from_secs(1));
+                let sound = listening.take();
+                let samples = sound.samples();
+                let peak = samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+                let rms = if samples.is_empty() {
+                    0.0
+                } else {
+                    (samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+                };
+                println!("{second}s: {} samples, RMS {rms:.0}, peak {peak} of 32767", samples.len());
+            }
+        }
         ["shot", path, rest @ ..] => {
             let max_width = rest
                 .first()
@@ -136,7 +156,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Use: probe displays | inputs | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
+                "Use: probe displays | inputs | meter [SECONDS] | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
             );
         }
     }

@@ -37,6 +37,8 @@ pub enum Folder {
 pub enum Thing {
     App(App),
     Folder(Folder),
+    /// A window that was already open on this computer, selected by its visible title.
+    Window(Window),
     /// An `http`, `https` or `mailto` address.
     Address(String),
 }
@@ -46,6 +48,7 @@ impl fmt::Display for Thing {
         match self {
             Self::App(app) => write!(f, "the app \"{}\"", app.name),
             Self::Folder(folder) => write!(f, "the {folder:?} folder"),
+            Self::Window(window) => write!(f, "the window \"{}\"", window.title),
             Self::Address(address) => f.write_str(address),
         }
     }
@@ -69,6 +72,17 @@ pub trait Launcher {
 
     /// The window in front now.
     fn front(&mut self) -> Option<Window>;
+
+    /// Open windows that may be named by the person. A launcher may omit this where the system
+    /// cannot provide a safe inventory.
+    fn windows(&mut self) -> Vec<Window> {
+        Vec::new()
+    }
+
+    /// Brings a previously listed window forward. Implementations must reject stale window IDs.
+    fn focus(&mut self, _: &Window) -> Result<(), String> {
+        Err("focusing an existing window is unavailable on this computer".to_owned())
+    }
 }
 
 /// Opens nothing.
@@ -96,6 +110,8 @@ pub enum OpenError {
     NotFound(String),
     #[error("\"{name}\" could be any of these apps: {}. Use the whole name of the one you mean.", .apps.join(", "))]
     Several { name: String, apps: Vec<String> },
+    #[error("\"{name}\" could be any of these open windows: {}. Say more of the window title.", .windows.join(", "))]
+    SeveralWindows { name: String, windows: Vec<String> },
     #[error("open takes only web and mail addresses: http, https and mailto.")]
     Scheme,
     #[error("open takes the name of an app or a folder, or a web address, and no file, path or quotes.")]
@@ -133,6 +149,12 @@ pub fn tidy(text: &str) -> &str {
 
 /// What the text names. `apps` is asked only when that depends on what is installed.
 pub fn find(text: &str, apps: impl FnOnce() -> Vec<App>) -> Result<Thing, OpenError> {
+    find_with(text, apps, Vec::new)
+}
+
+/// Finds an existing window by its visible title before looking for an installed app. This lets
+/// short requests such as `open my notes` focus an already-open note without launching a duplicate.
+pub fn find_with(text: &str, apps: impl FnOnce() -> Vec<App>, windows: impl FnOnce() -> Vec<Window>) -> Result<Thing, OpenError> {
     let text = tidy(text);
     if text.len() > LONGEST || text.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '"')) || text.starts_with(['/', '.', '~', '-'])
     {
@@ -144,6 +166,9 @@ pub fn find(text: &str, apps: impl FnOnce() -> Vec<App>) -> Result<Thing, OpenEr
     if let Some(folder) = folder(text) {
         return Ok(Thing::Folder(folder));
     }
+    if let Some(window) = window(text, windows())? {
+        return Ok(Thing::Window(window));
+    }
     if let Some(app) = app(text, apps())? {
         return Ok(Thing::App(app));
     }
@@ -151,6 +176,41 @@ pub fn find(text: &str, apps: impl FnOnce() -> Vec<App>) -> Result<Thing, OpenEr
     without_scheme(text)?
         .map(Thing::Address)
         .ok_or_else(|| OpenError::NotFound(text.to_owned()))
+}
+
+/// A unique visible window whose title contains the requested words in order. A weak single word
+/// can still be ambiguous; it is never resolved by whichever window happened to be enumerated first.
+fn window(text: &str, windows: Vec<Window>) -> Result<Option<Window>, OpenError> {
+    let said = words(without_article(text));
+    if said.is_empty() {
+        return Ok(None);
+    }
+    let mut fitting: Vec<(usize, Window)> = windows
+        .into_iter()
+        .filter_map(|window| {
+            let title = words(&window.title);
+            if title == said {
+                Some((0, window))
+            } else if title.starts_with(&said) {
+                Some((1, window))
+            } else if title.windows(said.len()).any(|part| part == said) {
+                Some((2, window))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let Some(best) = fitting.iter().map(|(fit, _)| *fit).min() else {
+        return Ok(None);
+    };
+    fitting.retain(|(fit, _)| *fit == best);
+    if fitting.len() == 1 {
+        return Ok(fitting.pop().map(|(_, window)| window));
+    }
+    Err(OpenError::SeveralWindows {
+        name: text.to_owned(),
+        windows: fitting.into_iter().map(|(_, window)| window.title).take(MOST_NAMES).collect(),
+    })
 }
 
 /// An address that says what kind it is, such as `https://example.com`. Any kind that is not for a
