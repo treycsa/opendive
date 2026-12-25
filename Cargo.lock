@@ -6482,12 +6482,15 @@ dependencies = [
 name = "opendive-platform"
 version = "0.1.9"
 dependencies = [
+ "base64 0.22.1",
  "cpal",
  "dirs 7.0.0",
  "enigo",
  "open",
  "opendive-core",
+ "serde_json",
  "uiautomation",
+ "ureq",
  "windows 0.62.2",
  "winreg",
  "xcap",

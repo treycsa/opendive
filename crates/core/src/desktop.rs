@@ -27,6 +27,18 @@ pub trait Screen {
 
     /// A picture of one display as it is now.
     fn capture(&self, display: &Display) -> Result<Frame, DesktopError>;
+
+    /// A picture of the display with this id, or the main one when there is none, at most
+    /// `max_width` wide. A system that lists its displays slowly may take it from one listing.
+    fn capture_display(&self, id: Option<u32>, max_width: u32) -> Result<Frame, DesktopError> {
+        let displays = self.displays()?;
+        let display = match id {
+            Some(id) => displays.iter().find(|display| display.id == id),
+            None => displays.iter().find(|display| display.primary).or(displays.first()),
+        }
+        .ok_or(DesktopError::NoDisplay)?;
+        Ok(self.capture(display)?.fit_width(max_width))
+    }
 }
 
 /// The mouse and keyboard. Places are in the units of [`Display`].

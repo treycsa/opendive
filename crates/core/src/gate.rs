@@ -408,6 +408,7 @@ fn opened(thing: &Thing) -> bool {
             PROGRAMS.iter().any(|ending| path.ends_with(ending))
         }
         Thing::Folder(_) => false,
+        Thing::Window(_) => false,
     }
 }
 

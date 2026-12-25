@@ -315,6 +315,10 @@ impl<M: Model> Agent<M> {
             let mut first_command = None;
             let command_ready = Cell::new(false);
             let mut redirected = false;
+            // Only words said once this reply is under way interrupt it. Words that were already
+            // waiting before the model was asked belong to the command loop below, which leaves
+            // the command undone and carries them into the next turn.
+            let saw_delta = Cell::new(false);
             // Check immediately before the request starts, then at most twice a second while it streams.
             let mut checked_screen = Instant::now() - SCREEN_CHECK;
             let mut should_stop = || {
@@ -332,12 +336,13 @@ impl<M: Model> Agent<M> {
                         screen_changed = frame_changed(&picture, &current);
                     }
                 }
-                redirected |= self.said.has_words();
+                redirected |= saw_delta.get() && self.said.has_words();
                 mouse_moved || screen_changed || command_ready.get() || redirected
             };
             let reply = self.model.next_stream_until(
                 &ask,
                 &mut |text| {
+                    saw_delta.set(true);
                     on(Event::TextDelta(text));
                     if first_command.is_none() {
                         streamed.push_str(text);
@@ -358,8 +363,9 @@ impl<M: Model> Agent<M> {
                 &mut should_stop,
             );
             // A direction can arrive between the transport's last poll and its return, or while
-            // it is reporting a transport error. Let it supersede that response too.
-            redirected |= self.said.has_words();
+            // it is reporting a transport error. Let it supersede that response too — but only
+            // when the reply was actually under way; earlier words are the command loop's.
+            redirected |= saw_delta.get() && self.said.has_words();
             // A model that is stopped while it is asked fails, but the run was only stopped.
             if self.stop.asked() {
                 return Ok(Ending::Stopped);

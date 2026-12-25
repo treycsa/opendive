@@ -18,7 +18,7 @@ fn starts_with_nothing_looked_at_in_the_mode_the_app_is_in() {
 
     assert_eq!(window.panel.mode(), Mode::Drive);
     assert!(window.panel.screen().is_none());
-    assert_eq!(window.note(), "Drive uses your real mouse and keyboard.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Drive uses your real mouse and keyboard.");
     assert!(window.sent("look").is_empty());
 }
 
@@ -158,7 +158,7 @@ fn clears_the_refusal_once_a_command_runs() {
     window.run("click 1 1");
 
     assert!(!window.alert());
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn switches_to_drive_tells_the_app_and_says_what_drive_does() {
 
     assert_eq!(window.sent("setMode"), strings(&["setMode drive"]));
     assert_eq!(window.panel.mode(), Mode::Drive);
-    assert_eq!(window.note(), "Drive uses your real mouse and keyboard.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Drive uses your real mouse and keyboard.");
 }
 
 #[test]
@@ -295,10 +295,10 @@ fn says_esc_stops_it_while_the_goal_is_worked_on_and_what_the_mode_does_once_it_
     window.run("open the settings");
 
     window.asking(1);
-    assert_eq!(window.note(), "Press Esc to stop.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Press Esc to stop.");
 
     window.finish(Ending::Shown);
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn points_at_the_stop_button_when_another_program_holds_the_esc_key() {
 
     window.tell(Progress::Asking { turn: 1, esc: false });
 
-    assert_eq!(window.note(), "Press Stop to end.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Press Stop to end.");
 }
 
 #[test]
@@ -320,14 +320,14 @@ fn says_it_is_stopping_when_esc_was_pressed_and_the_button_cannot_be_pressed_twi
     // The computer hears the key and tells the panel.
     window.tell(Progress::Stopping);
 
-    assert_eq!(window.note(), "Stopping…");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Stopping…");
     assert_eq!(window.panel.stop_button(), Some(false));
     window.press_stop();
     assert!(window.sent("stop").is_empty());
 
     window.finish(Ending::Stopped);
     assert_eq!(window.list(), strings(&["open the settings", "Stopped"]));
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 #[test]
@@ -506,12 +506,18 @@ fn is_added_up_while_the_goal_is_worked_on_and_listed_with_the_total_once_it_end
     let mut window = open();
     window.run("open the settings");
     window.asking(1);
-    assert_eq!(window.note(), "Press Esc to stop.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Press Esc to stop.");
 
     window.pay(1.2, 101.2);
-    assert_eq!(window.note(), "Press Esc to stop. Spent $0.012 so far.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. Press \\ to mute. Press Esc to stop. Spent $0.012 so far."
+    );
     window.pay(0.8, 102.0);
-    assert_eq!(window.note(), "Press Esc to stop. Spent $0.02 so far.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. Press \\ to mute. Press Esc to stop. Spent $0.02 so far."
+    );
     window.finish(Ending::Done {
         summary: "Opened.".to_owned(),
     });
@@ -609,16 +615,19 @@ fn takes_no_or_anything_else_that_is_written_as_a_no() {
 }
 
 #[test]
-fn takes_a_yes_that_is_written_and_leaves_one_that_is_only_heard() {
+fn takes_a_yes_that_is_heard_and_one_that_is_written() {
     let mut window = ask_first();
-    window.press_talk();
     window.say("Yes.");
-    assert!(window.sent("approve").is_empty());
-    assert!(window.sent("steer").is_empty());
-    assert_eq!(window.note(), "Press Yes to allow it.");
-
-    window.run("yes");
     assert_eq!(window.sent("approve"), strings(&["approve 7"]));
+    assert!(window.sent("steer").is_empty());
+    assert_eq!(window.panel.answer(), None);
+
+    window.tell(Progress::Approval {
+        id: 8,
+        question: "Click â€œSendâ€ in Mail?".to_owned(),
+    });
+    window.run("yes");
+    assert_eq!(window.sent("approve"), strings(&["approve 7", "approve 8"]));
     assert_eq!(window.line(), "");
 }
 

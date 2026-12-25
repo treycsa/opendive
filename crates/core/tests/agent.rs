@@ -45,6 +45,8 @@ fn told(event: Event<'_>) -> String {
         Event::Step(step) => format!("step {}{}", step.line, if step.performed { "" } else { " (shown)" }),
         Event::Problem { line, error } => format!("problem {line}: {error}"),
         Event::Replied => "replied".to_owned(),
+        Event::Retrying => "retrying".to_owned(),
+        Event::Redirected => "redirected".to_owned(),
         Event::TextDelta(text) => format!("text {text}"),
         Event::Waiting => "waiting".to_owned(),
         Event::Approval { danger, .. } => format!("approval {}", danger.question),
@@ -71,7 +73,8 @@ fn in_dry_run_the_first_turn_is_shown_and_nothing_is_touched() {
         ]
     );
     assert_eq!(input.sent(), []);
-    assert_eq!(screen.captures(), 1);
+    // The look before the ask, and the screen-change check while the model is asked.
+    assert_eq!(screen.captures(), 2);
     assert_eq!(model.asked().len(), 1);
 }
 
@@ -96,7 +99,9 @@ fn in_drive_each_turn_is_carried_out_and_the_screen_is_looked_at_again() {
             Sent::Text("hello".into())
         ]
     );
-    assert_eq!(screen.captures(), 3);
+    // Each turn: the look before the ask, the screen-change check while it is asked, and the
+    // check before the command is carried out.
+    assert_eq!(screen.captures(), 9);
     assert_eq!(events.iter().filter(|event| event.starts_with("asking")).count(), 3);
     assert_eq!(events.last().unwrap(), "step done \"Typed hello.\"");
 }
@@ -199,7 +204,7 @@ fn done_written_before_the_result_could_be_seen_is_passed_over() {
             summary: "The page is open.".into()
         })
     );
-    assert_eq!(screen.captures(), 2);
+    assert_eq!(screen.captures(), 6);
     assert_eq!(model.asked()[1].past[0].results, ["click 4 4 (carried out)"]);
 }
 
@@ -308,11 +313,11 @@ fn what_is_said_during_a_turn_leaves_the_rest_undone_and_is_shown_on_the_next() 
 fn what_is_said_while_the_model_is_asked_is_heard_before_its_reply_is_carried_out() {
     let input = FakeInput::new();
     let said = Said::default();
-    let model = FakeModel::replying(["click 1 1", "done \"Left it alone.\""]);
+    let model = FakeModel::replying(["done \"Left it alone.\"", "done \"Left it alone.\""]);
     let mut agent = agent(&model).with_said(said.clone());
     let mut session = session(&screen(), &input, Mode::Drive);
 
-    agent
+    let ending = agent
         .run(&mut session, "open the settings", |event| {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("no, leave it");
@@ -320,8 +325,16 @@ fn what_is_said_while_the_model_is_asked_is_heard_before_its_reply_is_carried_ou
         })
         .unwrap();
 
+    // The words waited before the request began, so that reply was not carried out; the words are
+    // carried into the next ask, which gets a fresh reply.
+    assert_eq!(ending, Ending::Done { summary: "Left it alone.".into() });
     assert_eq!(input.sent(), []);
+    assert_eq!(model.asked().len(), 2);
     assert_eq!(model.asked()[1].past[0].said, ["no, leave it"]);
+    assert_eq!(
+        model.asked()[1].past[0].results,
+        ["done \"Left it alone.\" (not carried out: the person said something new first)"]
+    );
 }
 
 #[test]
@@ -429,11 +442,19 @@ fn a_stop_ends_the_wait_for_an_answer() {
 #[test]
 fn what_was_said_before_a_question_does_not_answer_it() {
     let said = Said::default();
-    let model = FakeModel::replying([SEND_IT, "done \"Left it.\""]);
-    let mut agent = agent(&model).with_said(said.clone());
+    let model = FakeModel::replying([SEND_IT, SEND_IT, "done \"Left it.\""]);
+    let answering = said.clone();
+    // The first pause is the turn's settle; the second is the open question's wait.
+    let mut pauses = 0;
+    let mut agent = agent(&model).with_said(said.clone()).with_pause(move |_| {
+        pauses += 1;
+        if pauses == 2 {
+            answering.say("send it");
+        }
+    });
     let mut events = Vec::new();
 
-    agent
+    let ending = agent
         .run(&mut session(&screen(), &FakeInput::new(), Mode::Drive), "write to Dana", |event| {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("yes, the blue one");
@@ -442,9 +463,14 @@ fn what_was_said_before_a_question_does_not_answer_it() {
         })
         .unwrap();
 
-    // The question is never put: the model hears what was said first, and can ask again.
-    assert!(!events.iter().any(|event| event.contains(SEND_IT)), "{events:?}");
+    // What was said before the question was put is not the answer: the first reply is left undone,
+    // the question goes out on the next one, and waits for an answer of its own.
+    assert_eq!(ending, Ending::Done { summary: "Left it.".into() });
+    assert!(events.contains(&format!("step {SEND_IT}")), "{events:?}");
+    assert_eq!(model.asked().len(), 3);
     assert_eq!(model.asked()[1].past[0].said, ["yes, the blue one"]);
+    assert_eq!(model.asked()[2].past[1].results, [format!("{SEND_IT} (asked)")]);
+    assert_eq!(model.asked()[2].past[1].said, ["send it"]);
 }
 
 #[test]
@@ -511,7 +537,7 @@ fn it_waits_while_the_person_has_the_mouse_and_then_looks_again() {
     );
     // A second of the pointer lying still, and then the usual wait for the screen.
     assert_eq!(*waits.lock().unwrap(), [vec![GLANCE; AT_REST], vec![SETTLE]].concat());
-    assert_eq!(screen.captures(), 2);
+    assert_eq!(screen.captures(), 6);
     assert_eq!(
         model.asked()[1].past[0].results,
         [

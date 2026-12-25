@@ -1,0 +1,365 @@
+//! Interruptible speech output. When `ELEVENLABS_API_KEY` is available, short replies are streamed
+//! as PCM to the system output device. Otherwise the computer's built-in speech engine is used.
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use serde_json::json;
+use ureq::Agent;
+
+const ELEVENLABS_VOICE: &str = "cgSgspJ2msm6clMCkdW9"; // Jessica - Playful, Bright, Warm (young)
+const ELEVENLABS_MODEL: &str = "eleven_flash_v2_5";
+const ELEVENLABS_RATE: u32 = 24_000;
+const PLAYBACK_BUFFER_LIMIT: usize = ELEVENLABS_RATE as usize * 2;
+static NEXT_SPEECH: AtomicU64 = AtomicU64::new(1);
+
+/// A speech request that can be interrupted while it is being generated or played.
+pub struct Speaking {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Speaking {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Speaking {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts speaking a short, completed response. The key is read from the process environment and
+/// sent only in the HTTPS header. It is never placed in a command line, log, or saved file.
+pub fn speak(text: &str) -> Result<Speaking, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("There is no response to speak.".into());
+    }
+    if text.chars().count() > 4_000 {
+        return Err("The response is too long to speak.".into());
+    }
+
+    let id = NEXT_SPEECH.fetch_add(1, Ordering::Relaxed);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let worker_active = active.clone();
+    let worker_finished = finished.clone();
+    let text = text.to_owned();
+    thread::Builder::new()
+        .name("opendive-speech".into())
+        .spawn(move || {
+            let key = std::env::var("ELEVENLABS_API_KEY").ok().filter(|key| !key.trim().is_empty());
+            let voice = voice_id();
+            let streamed =
+                key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, &worker_cancelled, &worker_active).unwrap_or(false));
+            if !streamed && !worker_cancelled.load(Ordering::Acquire) {
+                speak_locally(&text, &worker_cancelled, &worker_active);
+            }
+            worker_active.store(false, Ordering::Release);
+            worker_finished.store(true, Ordering::Release);
+        })
+        .map_err(|error| format!("Speech could not start: {error}"))?;
+
+    Ok(Speaking {
+        id,
+        cancelled,
+        active,
+        finished,
+    })
+}
+
+/// One shared agent so repeat replies reuse the TLS connection instead of paying a fresh handshake.
+fn elevenlabs_agent() -> Agent {
+    static AGENT: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(45)))
+                .timeout_per_read(Some(Duration::from_secs(2)))
+                .timeout_connect(Some(Duration::from_secs(4)))
+                .timeout_recv_response(Some(Duration::from_secs(12)))
+                .timeout_recv_body(Some(Duration::from_secs(30)))
+                .build()
+                .into()
+        })
+        .clone()
+}
+
+fn voice_id() -> String {
+    let configured = std::env::var("OPENDIVE_TTS_VOICE_ID").unwrap_or_default();
+    let safe: String = configured
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(100)
+        .collect();
+    if safe.is_empty() { ELEVENLABS_VOICE.to_owned() } else { safe }
+}
+
+/// Plays the response as it arrives. Returns `true` once any streamed audio has been accepted.
+fn stream_elevenlabs(key: &str, voice: &str, text: &str, cancelled: &Arc<AtomicBool>, active: &AtomicBool) -> Result<bool, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+
+    let mut playback = Playback::open(cancelled.clone())?;
+    let url = format!(
+        "https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000&optimize_streaming_latency=3"
+    );
+    let agent = elevenlabs_agent();
+    let body = json!({
+        "text": text,
+        "model_id": ELEVENLABS_MODEL,
+        "voice_settings": {
+            "stability": 0.42,
+            "similarity_boost": 0.82,
+            "style": 0.45,
+            "use_speaker_boost": false
+        }
+    })
+    .to_string();
+    let response = agent
+        .post(&url)
+        .header("xi-api-key", key)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/octet-stream")
+        .send(body.as_bytes())
+        .map_err(|_| "ElevenLabs could not be reached.".to_owned())?;
+    if !(200..300).contains(&response.status().as_u16()) {
+        return Err(format!("ElevenLabs returned HTTP {}.", response.status().as_u16()));
+    }
+
+    let mut reader = response.into_body().into_reader();
+    let mut bytes = [0_u8; 8192];
+    let mut carry = None;
+    let mut accepted_audio = false;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let read = match reader.read(&mut bytes) {
+            Ok(read) => read,
+            Err(_) if accepted_audio => break,
+            Err(_) => return Err("ElevenLabs audio stream ended before playback started.".into()),
+        };
+        if read == 0 {
+            break;
+        }
+
+        let mut pcm = Vec::with_capacity((read + usize::from(carry.is_some())) / 2);
+        let mut offset = 0;
+        if let Some(low) = carry.take() {
+            pcm.push(i16::from_le_bytes([low, bytes[0]]));
+            offset = 1;
+        }
+        while offset + 1 < read {
+            pcm.push(i16::from_le_bytes([bytes[offset], bytes[offset + 1]]));
+            offset += 2;
+        }
+        if offset < read {
+            carry = Some(bytes[offset]);
+        }
+        if !pcm.is_empty() {
+            playback.push(&pcm, cancelled, active);
+            accepted_audio = true;
+        }
+    }
+    playback.finish(cancelled);
+    Ok(accepted_audio)
+}
+
+struct AudioBuffer {
+    samples: VecDeque<f32>,
+    phase: f32,
+}
+
+impl AudioBuffer {
+    fn next(&mut self, step: f32) -> f32 {
+        if self.samples.is_empty() {
+            self.phase = 0.0;
+            return 0.0;
+        }
+        if self.samples.len() == 1 {
+            self.phase = 0.0;
+            return self.samples.pop_front().unwrap_or_default();
+        }
+        let first = self.samples[0];
+        let second = self.samples[1];
+        let sample = first + (second - first) * self.phase;
+        self.phase += step;
+        let consumed = self.phase.floor() as usize;
+        for _ in 0..consumed.min(self.samples.len().saturating_sub(1)) {
+            self.samples.pop_front();
+        }
+        self.phase -= consumed as f32;
+        sample
+    }
+}
+
+struct Playback {
+    _stream: Stream,
+    buffer: Arc<Mutex<AudioBuffer>>,
+}
+
+impl Playback {
+    fn open(cancelled: Arc<AtomicBool>) -> Result<Self, String> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or_else(|| "No audio output device is available.".to_owned())?;
+        let config = device
+            .default_output_config()
+            .map_err(|_| "The audio output device is unavailable.".to_owned())?;
+        let sample_rate = config.sample_rate();
+        let channels = config.channels();
+        let stream_config = config.config();
+        let buffer = Arc::new(Mutex::new(AudioBuffer {
+            samples: VecDeque::new(),
+            phase: 0.0,
+        }));
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => output_stream::<f32>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
+            SampleFormat::I16 => output_stream::<i16>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
+            SampleFormat::I32 => output_stream::<i32>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
+            SampleFormat::U16 => output_stream::<u16>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
+            _ => return Err("The audio output format is not supported.".into()),
+        }
+        .map_err(|_| "The audio output stream could not start.".to_owned())?;
+        stream.play().map_err(|_| "The audio output stream could not start.".to_owned())?;
+        Ok(Self { _stream: stream, buffer })
+    }
+
+    fn push(&mut self, samples: &[i16], cancelled: &AtomicBool, active: &AtomicBool) {
+        let mut offset = 0;
+        while offset < samples.len() && !cancelled.load(Ordering::Acquire) {
+            let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let room = PLAYBACK_BUFFER_LIMIT.saturating_sub(buffer.samples.len());
+            if room == 0 {
+                drop(buffer);
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let count = room.min(samples.len() - offset);
+            buffer.samples.extend(
+                samples[offset..offset + count]
+                    .iter()
+                    .map(|sample| f32::from(*sample) / f32::from(i16::MAX)),
+            );
+            offset += count;
+            active.store(true, Ordering::Release);
+        }
+    }
+
+    fn finish(&mut self, cancelled: &AtomicBool) {
+        while !cancelled.load(Ordering::Acquire) && !self.buffer.lock().unwrap_or_else(PoisonError::into_inner).samples.is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn output_stream<T>(
+    device: &Device,
+    config: StreamConfig,
+    buffer: Arc<Mutex<AudioBuffer>>,
+    sample_rate: u32,
+    channels: u16,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Stream, cpal::Error>
+where
+    T: Sample + SizedSample + FromSample<f32>,
+{
+    let channels = usize::from(channels).max(1);
+    let step = ELEVENLABS_RATE as f32 / sample_rate.max(1) as f32;
+    device.build_output_stream(
+        config,
+        move |output: &mut [T], _| {
+            if cancelled.load(Ordering::Acquire) {
+                output.fill(T::from_sample(0.0));
+                return;
+            }
+            let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            for frame in output.chunks_mut(channels) {
+                let sample = buffer.next(step);
+                for output in frame {
+                    *output = T::from_sample(sample);
+                }
+            }
+        },
+        |_| {},
+        None,
+    )
+}
+
+fn speak_locally(text: &str, cancelled: &AtomicBool, active: &AtomicBool) {
+    let Ok(mut child) = local_speech(text) else { return };
+    active.store(true, Ordering::Release);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn local_speech(text: &str) -> Result<Child, String> {
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        use std::os::windows::process::CommandExt;
+
+        let text = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text}')); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; try {{ $speaker.Speak($text) }} finally {{ $speaker.Dispose() }}"
+        );
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        return Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|error| format!("Windows speech could not start: {error}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Command::new("/usr/bin/say")
+            .arg(text)
+            .spawn()
+            .map_err(|error| format!("macOS speech could not start: {error}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return Command::new("spd-say")
+            .arg(text)
+            .spawn()
+            .map_err(|error| format!("System speech could not start: {error}"));
+    }
+}

@@ -148,6 +148,12 @@ impl PanelView {
         view
     }
 
+    /// Toggles hands-free microphone mute and refreshes the panel for the global backslash shortcut.
+    pub fn toggle_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel.toggle_mute();
+        self.after(window, cx);
+    }
+
     fn restyle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let style = Style::read(window);
         cx.set_reduce_motion(style.reduce_motion);
@@ -766,12 +772,19 @@ impl PanelView {
         let panel = &self.panel;
         // The microphone: pressed once to say things instead of writing them, and again to stop.
         let (words, kind) = match panel.voice() {
-            Voice::Off => ("Talk", Kind::Plain),
-            Voice::Listening => ("Listening", Kind::Live),
-            Voice::Writing => ("Writing…", Kind::Live),
+            Voice::Off if panel.mute_available() => ("Unmute (\\)", Kind::Plain),
+            Voice::Listening if panel.mute_available() => ("Listening · \\ mutes", Kind::Live),
+            Voice::Writing if panel.mute_available() => ("Writing… · \\ mutes", Kind::Live),
+            Voice::Off => ("Unmute · \\ unavailable", Kind::Plain),
+            Voice::Listening => ("Listening · \\ unavailable", Kind::Live),
+            Voice::Writing => ("Writing… · \\ unavailable", Kind::Live),
         };
         let talk = icon_button("talk", words, IconName::Mic, kind, true, s, self.handle("talk", cx).as_ref())
-            .aria_keyshortcuts("Control+Space")
+            .aria_keyshortcuts(if panel.mute_available() {
+                "\\ Control+Space"
+            } else {
+                "Control+Space"
+            })
             .on_click(self.on(cx, Panel::press_talk));
         let modes = [(Mode::DryRun, "Dry-run"), (Mode::Drive, "Drive")];
         let focus = (0..modes.len()).map(|index| self.handle(format!("mode-{index}"), cx)).collect();

@@ -141,7 +141,7 @@ fn the_main_page_names_each_control(cx: &mut TestAppContext) {
 
     assert_eq!(shown.read(cx, Panel::page), None);
     let buttons = shown.named(Role::Button, cx);
-    for name in ["Talk", "Run"] {
+    for name in ["Listening · \\ mutes", "Run"] {
         assert!(buttons.iter().any(|button| button == name), "{name} in {buttons:?}");
     }
     assert_eq!(shown.named(Role::RadioGroup, cx), ["Mode"]);
@@ -177,26 +177,32 @@ fn the_mode_is_changed_by_its_segment(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn talk_opens_the_microphone_and_closes_it_again(cx: &mut TestAppContext) {
+fn talk_closes_the_microphone_and_opens_it_again(cx: &mut TestAppContext) {
     let shown = show(FakeDesktop::default(), cx);
-
-    shown.click("talk", cx);
     assert_eq!(shown.read(cx, Panel::voice), Voice::Listening);
-    assert!(shown.named(Role::Button, cx).contains(&"Listening".to_owned()));
 
     shown.click("talk", cx);
     assert_eq!(shown.read(cx, Panel::voice), Voice::Off);
+    assert!(shown.named(Role::Button, cx).contains(&"Unmute (\\)".to_owned()));
+
+    shown.click("talk", cx);
+    assert_eq!(shown.read(cx, Panel::voice), Voice::Listening);
+    assert!(shown.named(Role::Button, cx).contains(&"Listening · \\ mutes".to_owned()));
     let heard: Vec<String> = shown
         .requests()
         .into_iter()
         .filter(|request| request == "listen" || request == "stopListening")
         .collect();
-    assert_eq!(heard, ["listen", "stopListening"]);
+    assert_eq!(heard, ["listen", "stopListening", "listen"]);
 }
 
 #[gpui_kit::test]
 fn control_space_is_the_microphone_anywhere_in_the_window(cx: &mut TestAppContext) {
     let shown = show(FakeDesktop::default(), cx);
+    assert_eq!(shown.read(cx, Panel::voice), Voice::Listening);
+
+    shown.press("ctrl-space", cx);
+    assert_eq!(shown.read(cx, Panel::voice), Voice::Off);
 
     shown.press("ctrl-space", cx);
     assert_eq!(shown.read(cx, Panel::voice), Voice::Listening);
@@ -260,7 +266,8 @@ fn the_settings_open_the_model_and_back_goes_one_page_at_a_time(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn the_shortcut_button_waits_for_keys_and_takes_them(cx: &mut TestAppContext) {
-    let shown = show(FakeDesktop::default(), cx);
+    // Tall enough for the whole settings page: the shortcut button is below the fold at the usual size.
+    let shown = show_at(FakeDesktop::default(), 400., 2000., cx);
     shown.desktop.open(Opening::Settings);
     shown.settle(cx);
 
@@ -277,7 +284,8 @@ fn the_shortcut_button_waits_for_keys_and_takes_them(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_log_is_opened_from_the_settings(cx: &mut TestAppContext) {
-    let shown = show(FakeDesktop::default(), cx);
+    // Tall enough for the whole settings page: the log button is at the bottom, below the fold.
+    let shown = show_at(FakeDesktop::default(), 400., 3000., cx);
     shown.desktop.open(Opening::Settings);
     shown.settle(cx);
 

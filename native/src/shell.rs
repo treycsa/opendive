@@ -194,8 +194,17 @@ impl Shell {
                     tray.working(working);
                 }
             }
-            Signal::Key(Pressed::Stop) | Signal::Choose(Choice::Stop) => self.desktop.ask_to_stop(),
+            Signal::Key(Pressed::Stop) | Signal::Choose(Choice::Stop) => {
+                self.desktop.ask_to_stop();
+                self.desktop.stop_speaking();
+            }
             Signal::Key(Pressed::Summon) => self.toggle(false, cx),
+            Signal::Key(Pressed::Mute) => {
+                let view = self.view.clone();
+                let _ = self
+                    .window
+                    .update(cx, |_, window, cx| view.update(cx, |view, cx| view.toggle_mute(window, cx)));
+            }
             Signal::Key(Pressed::TalkDown) if self.desktop.holding_talk() => {}
             Signal::Key(Pressed::TalkUp) if !self.desktop.holding_talk() => {}
             Signal::Key(Pressed::TalkDown) => {

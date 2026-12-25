@@ -22,20 +22,17 @@ fn without_voice() -> FakeDesktop {
 }
 
 #[test]
-fn listens_from_one_press_of_its_button_with_nothing_held() {
-    let mut window = open();
-
-    window.press_talk();
+fn listens_as_soon_as_it_opens_with_nothing_held() {
+    let window = open();
 
     assert_eq!(heard(&window), strings(&["listen"]));
     assert_eq!(window.panel.voice(), Voice::Listening);
-    assert_eq!(window.note(), format!("Listening. {DRY_RUN}"));
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 #[test]
 fn sends_what_was_said_as_a_goal_with_nothing_pressed_and_goes_on_listening() {
     let mut window = open();
-    window.press_talk();
 
     window.say("turn on dark mode");
 
@@ -46,14 +43,13 @@ fn sends_what_was_said_as_a_goal_with_nothing_pressed_and_goes_on_listening() {
 
     window.asking(1);
     assert_eq!(window.list()[0], "turn on dark mode");
-    assert_eq!(window.note(), "Listening. Press Esc to stop.");
+    assert_eq!(window.note(), "Listening for speech. Press \\ to mute. Press Esc to stop.");
 }
 
 #[test]
 fn leaves_alone_what_is_being_written_when_a_goal_is_said() {
     let mut window = open();
     window.type_line("click 1 2");
-    window.press_talk();
 
     window.say("turn on dark mode");
     window.asking(1);
@@ -65,11 +61,10 @@ fn leaves_alone_what_is_being_written_when_a_goal_is_said() {
 #[test]
 fn says_while_the_words_are_being_written_down() {
     let mut window = open();
-    window.press_talk();
 
     window.tell(Progress::Writing);
 
-    assert_eq!(window.note(), "Writing down what you said.");
+    assert_eq!(window.note(), "Writing down what you said. Press \\ to mute.");
     assert_eq!(window.panel.voice(), Voice::Writing);
 }
 
@@ -78,7 +73,6 @@ fn says_what_is_said_to_the_goal_being_worked_on_as_an_answer_too() {
     let desktop = FakeDesktop::default();
     desktop.current.set(Mode::Drive);
     let mut window = start(desktop);
-    window.press_talk();
     window.say("delete the old file");
     window.asking(1);
     window.tell(Progress::Step(step("ask \"Delete it for good?\"", true)));
@@ -97,7 +91,6 @@ fn writes_the_words_in_the_box_when_the_goal_ended_in_that_moment() {
     let mut window = open();
     window.run("open the settings");
     window.asking(1);
-    window.press_talk();
     // The goal has ended on the other side, and the panel has not been told yet.
     window.desktop.end_quietly();
 
@@ -111,7 +104,6 @@ fn writes_the_words_in_the_box_when_the_goal_ended_in_that_moment() {
 fn writes_the_words_in_the_box_while_the_model_has_not_been_asked_about_a_goal_yet() {
     let mut window = open();
     window.run("open the settings");
-    window.press_talk();
 
     window.say("and the display page");
 
@@ -123,7 +115,6 @@ fn writes_the_words_in_the_box_while_the_model_has_not_been_asked_about_a_goal_y
 #[test]
 fn writes_the_words_in_the_box_while_the_settings_are_open() {
     let mut window = open();
-    window.press_talk();
     window.panel.press_settings();
 
     window.say("turn on dark mode");
@@ -135,18 +126,16 @@ fn writes_the_words_in_the_box_while_the_settings_are_open() {
 #[test]
 fn does_nothing_with_a_sound_that_had_no_words_in_it() {
     let mut window = open();
-    window.press_talk();
 
     window.say("");
 
     assert!(window.sent("send").is_empty());
-    assert_eq!(window.note(), format!("Listening. {DRY_RUN}"));
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 #[test]
 fn stops_listening_from_the_next_press_and_does_nothing_with_what_comes_after() {
     let mut window = open();
-    window.press_talk();
 
     window.press_talk();
     // What was being written down when it was closed.
@@ -155,7 +144,7 @@ fn stops_listening_from_the_next_press_and_does_nothing_with_what_comes_after() 
     assert_eq!(heard(&window), strings(&["listen", "stopListening"]));
     assert_eq!(window.panel.voice(), Voice::Off);
     assert!(window.sent("send").is_empty());
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Microphone muted. Press \\ to listen. {DRY_RUN}"));
 }
 
 #[test]
@@ -163,8 +152,6 @@ fn says_at_once_why_the_microphone_could_not_be_opened() {
     let desktop = FakeDesktop::default();
     *desktop.no_microphone.borrow_mut() = "No microphone was found.".to_owned();
     let mut window = start(desktop);
-
-    window.press_talk();
 
     assert_eq!(window.note(), "No microphone was found.");
     assert!(window.alert());
@@ -180,13 +167,10 @@ fn says_at_once_why_the_microphone_could_not_be_opened() {
 #[test]
 fn asks_before_anything_is_downloaded_and_keeps_the_microphone_closed() {
     let mut window = start(without_voice());
-    assert_eq!(window.panel.offer(), None);
-
-    window.press_talk();
 
     assert_eq!(window.panel.offer(), Some(Offer::Asked));
     assert_eq!(window.panel.voice(), Voice::Off);
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Microphone muted. Press \\ to listen. {DRY_RUN}"));
     assert!(window.sent("getVoice").is_empty());
 
     window.panel.leave_voice();
@@ -206,14 +190,14 @@ fn shows_how_far_the_download_is_and_does_not_open_the_microphone_by_itself_afte
     assert_eq!(window.panel.offer(), Some(Offer::Fetching(42)));
     // The microphone has nothing to do until it is here.
     window.press_talk();
-    assert_eq!(heard(&window), strings(&["listen"]));
+    assert_eq!(heard(&window), strings(&["listen", "listen"]));
 
     window.desktop.voice_came();
     window.settle();
 
     assert_eq!(window.panel.offer(), None);
     assert_eq!(window.list(), strings(&[VOICE_READY]));
-    assert_eq!(heard(&window), strings(&["listen"]));
+    assert_eq!(heard(&window), strings(&["listen", "listen"]));
 
     window.press_talk();
     assert_eq!(window.panel.voice(), Voice::Listening);
@@ -231,7 +215,7 @@ fn is_gone_as_soon_as_it_is_cancelled_and_can_be_started_again() {
     assert_eq!(window.panel.offer(), None);
     window.desktop.voice_failed("The voice download did not finish: no connection");
     window.settle();
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(window.note(), format!("Microphone muted. Press \\ to listen. {DRY_RUN}"));
     assert!(window.list().is_empty());
 
     window.press_talk();
@@ -266,7 +250,6 @@ fn leaves_the_box_to_be_written_in_while_it_downloads() {
 #[test]
 fn shows_why_the_words_could_not_be_written_down_and_goes_on_listening() {
     let mut window = open();
-    window.press_talk();
     window.tell(Progress::Writing);
 
     window.tell(Progress::Unheard("The model could not be reached: timeout".to_owned()));
@@ -277,7 +260,7 @@ fn shows_why_the_words_could_not_be_written_down_and_goes_on_listening() {
 }
 
 #[test]
-fn listens_from_one_press_of_ctrl_space_anywhere_in_the_window_until_the_next() {
+fn ctrl_space_toggles_listening_from_the_first_press_until_the_next() {
     let mut window = open();
 
     window.key_down(&ctrl_space());
@@ -286,12 +269,13 @@ fn listens_from_one_press_of_ctrl_space_anywhere_in_the_window_until_the_next() 
         repeat: true,
         ..ctrl_space()
     });
-    assert_eq!(heard(&window), strings(&["listen"]));
-    assert_eq!(window.panel.voice(), Voice::Listening);
+    assert_eq!(heard(&window), strings(&["listen", "stopListening"]));
+    assert_eq!(window.panel.voice(), Voice::Off);
 
     window.key_down(&ctrl_space());
 
-    assert_eq!(heard(&window), strings(&["listen", "stopListening"]));
+    assert_eq!(heard(&window), strings(&["listen", "stopListening", "listen"]));
+    assert_eq!(window.panel.voice(), Voice::Listening);
 }
 
 #[test]
@@ -311,17 +295,18 @@ fn leaves_space_alone_when_ctrl_is_not_held_or_when_another_key_is_held_with_it(
         ..ctrl_space()
     });
 
-    assert!(heard(&window).is_empty());
+    assert_eq!(heard(&window), strings(&["listen"]));
 }
 
 #[test]
 fn does_not_listen_to_the_microphone_key_while_the_model_settings_are_open() {
     let mut window = open();
     window.press_model();
+    let before = window.sent("listen").len();
 
     window.key_down(&ctrl_space());
 
-    assert!(window.sent("listen").is_empty());
+    assert_eq!(window.sent("listen").len(), before);
 }
 
 #[test]
@@ -329,28 +314,29 @@ fn says_a_yes_heard_while_nothing_waits_on_it_to_the_goal() {
     let mut window = open();
     window.run("open the settings");
     window.asking(1);
-    window.press_talk();
 
     window.say("okay!");
 
     assert_eq!(window.sent("steer"), strings(&["steer okay!"]));
     window.finish(Ending::Shown);
-    assert_eq!(window.note(), format!("Listening. {DRY_RUN}"));
+    assert_eq!(window.note(), format!("Listening for speech. Press \\ to mute. {DRY_RUN}"));
 }
 
 // The microphone opens a moment after the press, so a second press may come first.
 
 #[test]
-fn a_microphone_closed_before_it_opened_is_closed_as_soon_as_it_opens() {
+fn a_microphone_restarted_before_it_opened_listens_as_soon_as_it_opens() {
+    // The microphone now opens with the panel, so the close-before-it-opened race of the
+    // press-to-talk flow cannot be set up in this harness; what remains is that a close and
+    // reopen before the answer settles still ends up listening exactly once.
     let mut window = open();
 
     window.panel.press_talk();
     window.panel.press_talk();
     window.settle();
 
-    assert_eq!(heard(&window), strings(&["listen", "stopListening", "stopListening"]));
-    assert_eq!(window.panel.voice(), Voice::Off);
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(heard(&window), strings(&["listen", "stopListening", "listen"]));
+    assert_eq!(window.panel.voice(), Voice::Listening);
 }
 
 #[test]
@@ -363,7 +349,7 @@ fn a_refusal_that_comes_after_the_microphone_was_closed_says_nothing() {
     window.panel.press_talk();
     window.settle();
 
-    assert_eq!(heard(&window), strings(&["listen", "stopListening"]));
-    assert_eq!(window.note(), DRY_RUN);
+    assert_eq!(heard(&window), strings(&["listen", "listen", "stopListening"]));
+    assert_eq!(window.note(), format!("Microphone muted. Press \\ to listen. {DRY_RUN}"));
     assert!(!window.alert());
 }

@@ -13,6 +13,7 @@ mod launcher;
 mod mac_controls;
 mod microphone;
 mod screen;
+mod speech;
 mod system;
 
 #[cfg(windows)]
@@ -24,4 +25,5 @@ pub use launcher::SystemLauncher;
 pub use mac_controls::SystemControls;
 pub use microphone::{InputDevice, Listening, input_devices};
 pub use screen::SystemScreen;
+pub use speech::{Speaking, speak};
 pub use system::{from_store, system};

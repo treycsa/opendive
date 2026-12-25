@@ -26,7 +26,13 @@ pub struct InputDevice {
 pub struct Listening {
     /// The open microphone. Dropping it closes the microphone.
     stream: Stream,
+    /// WASAPI can leave capture callbacks idle until a render stream starts. Keeping a silent
+    /// output stream alive on Windows wakes the shared audio engine for hands-free capture.
+    #[cfg(windows)]
+    _silent_output: Option<Stream>,
     heard: Heard,
+    /// A runtime failure reported by the microphone stream, if one has occurred.
+    error: Arc<Mutex<Option<String>>>,
     rate: u32,
     channels: u16,
 }
@@ -40,17 +46,14 @@ impl Listening {
     /// Opens the named input device, or the system's chosen one when `name` is absent.
     pub fn start_with_device(selected: Option<&InputDevice>) -> Result<Self, DesktopError> {
         let host = cpal::default_host();
+        #[cfg(windows)]
+        let silent_output = silent_output();
         let device = match selected {
             Some(selected) => {
                 let id = DeviceId::from_str(&selected.id).map_err(failed)?;
                 host.device_by_id(&id)
                     .filter(|device| device.description().is_ok_and(|description| description.name() == selected.name))
-                    .ok_or_else(|| {
-                        DesktopError::Microphone(format!(
-                            "the selected input device {:?} is unavailable",
-                            selected.name
-                        ))
-                    })?
+                    .ok_or_else(|| DesktopError::Microphone(format!("the selected input device {:?} is unavailable", selected.name)))?
             }
             None => host.default_input_device().ok_or(DesktopError::NoMicrophone)?,
         };
@@ -58,11 +61,12 @@ impl Listening {
         let (rate, channels) = (config.sample_rate(), config.channels());
         let most = rate as usize * usize::from(channels) * LONGEST_SECS;
         let heard = Heard::default();
+        let error = Arc::new(Mutex::new(None));
         let stream = match config.sample_format() {
-            SampleFormat::F32 => open::<f32>(&device, config, heard.clone(), most),
-            SampleFormat::I32 => open::<i32>(&device, config, heard.clone(), most),
-            SampleFormat::I16 => open::<i16>(&device, config, heard.clone(), most),
-            SampleFormat::I8 => open::<i8>(&device, config, heard.clone(), most),
+            SampleFormat::F32 => open::<f32>(&device, config, heard.clone(), error.clone(), most),
+            SampleFormat::I32 => open::<i32>(&device, config, heard.clone(), error.clone(), most),
+            SampleFormat::I16 => open::<i16>(&device, config, heard.clone(), error.clone(), most),
+            SampleFormat::I8 => open::<i8>(&device, config, heard.clone(), error.clone(), most),
             other => Err(DesktopError::Microphone(format!(
                 "it gives sound as {other}, which is not read yet"
             ))),
@@ -70,7 +74,10 @@ impl Listening {
         stream.play().map_err(failed)?;
         Ok(Self {
             stream,
+            #[cfg(windows)]
+            _silent_output: silent_output,
             heard,
+            error,
             rate,
             channels,
         })
@@ -83,12 +90,43 @@ impl Listening {
         Sound::from_microphone(self.rate, self.channels, &heard)
     }
 
+    /// Returns a runtime error reported by the microphone stream, if one has occurred.
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Closes the microphone and gives what it heard.
     pub fn finish(self) -> Sound {
         drop(self.stream);
         let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
         Sound::from_microphone(self.rate, self.channels, &heard)
     }
+}
+
+/// Starts the default render endpoint with silence so WASAPI continues to signal capture frames.
+#[cfg(windows)]
+fn silent_output() -> Option<Stream> {
+    let device = cpal::default_host().default_output_device()?;
+    let config = device.default_output_config().ok()?;
+    let stream_config = config.config();
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => silent::<f32>(&device, stream_config),
+        SampleFormat::I16 => silent::<i16>(&device, stream_config),
+        SampleFormat::I32 => silent::<i32>(&device, stream_config),
+        SampleFormat::U16 => silent::<u16>(&device, stream_config),
+        _ => return None,
+    }
+    .ok()?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+#[cfg(windows)]
+fn silent<T>(device: &Device, config: cpal::StreamConfig) -> Result<Stream, cpal::Error>
+where
+    T: Sample + SizedSample,
+{
+    device.build_output_stream(config, |samples: &mut [T], _| samples.fill(T::EQUILIBRIUM), |_| {}, None)
 }
 
 /// The names of the available input devices.
@@ -108,7 +146,13 @@ pub fn input_devices() -> Result<Vec<InputDevice>, DesktopError> {
 }
 
 /// Opens the microphone for samples of the kind `T`, each kept as a number from -1 to 1.
-fn open<T>(device: &Device, config: SupportedStreamConfig, heard: Heard, most: usize) -> Result<Stream, DesktopError>
+fn open<T>(
+    device: &Device,
+    config: SupportedStreamConfig,
+    heard: Heard,
+    error: Arc<Mutex<Option<String>>>,
+    most: usize,
+) -> Result<Stream, DesktopError>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -121,8 +165,14 @@ where
                 let room = most.saturating_sub(heard.len());
                 heard.extend(samples.iter().take(room).map(|&sample| f32::from_sample(sample)));
             },
-            // A microphone pulled out in the middle of a word leaves what was heard until then.
-            |_| {},
+            // A microphone pulled out in the middle of a word leaves what was heard until then,
+            // and exposes fatal failures so the caller can distinguish them from silence. WASAPI
+            // reports a buffer discontinuity as Xrun and continues delivering frames afterward.
+            move |failure| {
+                if failure.kind() != ErrorKind::Xrun {
+                    *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("The microphone stream failed: {failure}"));
+                }
+            },
             None,
         )
         .map_err(failed)

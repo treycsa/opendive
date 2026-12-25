@@ -42,11 +42,35 @@ pub fn is_yes(words: &str) -> bool {
     matches!(words, "yes" | "yeah" | "yep" | "ok" | "okay")
 }
 
+fn is_no(words: &str) -> bool {
+    let words = words.trim().to_lowercase();
+    let words = words.strip_suffix(['.', '!']).unwrap_or(&words);
+    matches!(words, "no" | "nope" | "cancel" | "stop")
+}
+
+/// Removes formatting and URLs, and keeps spoken summaries short enough to stay responsive.
+fn spoken_text(text: &str) -> String {
+    let mut spoken = String::new();
+    for word in text
+        .split_whitespace()
+        .filter(|word| !word.starts_with("http://") && !word.starts_with("https://"))
+    {
+        if !spoken.is_empty() {
+            spoken.push(' ');
+        }
+        spoken.extend(word.chars().filter(|character| !matches!(character, '*' | '_' | '`' | '#')));
+        if spoken.chars().count() >= 500 {
+            break;
+        }
+    }
+    spoken.chars().take(500).collect()
+}
+
 /// Said when a yes to a risky step was only heard.
-pub const PRESS_YES: &str = "Press Yes to allow it.";
+pub const PRESS_YES: &str = "Say yes to approve it.";
 
 /// Said in the list once the voice file is here.
-pub const VOICE_READY: &str = "Voice is ready. Press Talk to speak.";
+pub const VOICE_READY: &str = "Voice is ready. Press \\ to toggle the microphone.";
 
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
@@ -195,6 +219,8 @@ pub struct Panel {
     spent: Spent,
     error: String,
     voice: Voice,
+    mute_available: bool,
+    announced_voice_ready: bool,
     /// Whether recognized speech is staged for review instead of sent right away.
     review_transcript: bool,
     /// How loud the microphone was lately, oldest first, while it is open.
@@ -230,6 +256,10 @@ impl Panel {
         let mode = desktop.mode();
         // With no model set up, a goal says why when it is sent.
         let model = desktop.model().unwrap_or_default();
+        let review_transcript = desktop.voice_preferences().review_transcript;
+        let mute_available = desktop.mute_available();
+        // Hands-free speech is available as soon as the panel opens. The backslash key toggles the microphone.
+        desktop.listen();
         desktop.ask_update();
         Self {
             desktop,
@@ -251,8 +281,10 @@ impl Panel {
             stopping: false,
             spent: Spent::default(),
             error: String::new(),
-            voice: Voice::Off,
-            review_transcript: false,
+            voice: Voice::Listening,
+            mute_available,
+            announced_voice_ready: false,
+            review_transcript,
             levels: VecDeque::new(),
             offer: None,
             pages: Vec::new(),
@@ -399,6 +431,10 @@ impl Panel {
         self.voice
     }
 
+    pub fn mute_available(&self) -> bool {
+        self.mute_available
+    }
+
     pub fn offer(&self) -> Option<Offer> {
         self.offer
     }
@@ -426,10 +462,20 @@ impl Panel {
         } else {
             mode_about(self.mode).to_owned()
         };
+        let mute = if self.mute_available {
+            "Press \\ to mute."
+        } else {
+            "The global \\ shortcut is unavailable."
+        };
+        let unmute = if self.mute_available {
+            "Press \\ to listen."
+        } else {
+            "Use the microphone button to listen."
+        };
         let note = match self.voice {
-            Voice::Writing => "Writing down what you said.".to_owned(),
-            Voice::Listening => format!("Listening. {doing}"),
-            Voice::Off => doing,
+            Voice::Writing => format!("Writing down what you said. {mute}"),
+            Voice::Listening => format!("Listening for speech. {mute} {doing}"),
+            Voice::Off => format!("Microphone muted. {unmute} {doing}"),
         };
         (note, false)
     }
@@ -633,6 +679,10 @@ impl Panel {
             Progress::Approval { id, question } => {
                 self.asking = false;
                 self.approval = Some(id);
+                if self.voice != Voice::Off {
+                    self.desktop
+                        .speak(&format!("I need your approval. {question} Say yes to approve or no to cancel."));
+                }
                 self.entries.push(Entry::Asked(question));
             }
             Progress::Spent { spent, total } => {
@@ -660,6 +710,18 @@ impl Panel {
                 }
                 self.error = message;
             }
+            Progress::MicrophoneFailed(message) => {
+                self.voice = Voice::Off;
+                self.levels.clear();
+                self.desktop.stop_speaking();
+                self.error = message.clone();
+                self.desktop.speak(&message);
+            }
+            Progress::SoundDetected => {
+                if self.error.starts_with("No input from the microphone for 10 seconds.") {
+                    self.error.clear();
+                }
+            }
             Progress::Level(levels) => {
                 if self.voice != Voice::Off {
                     self.levels.extend(levels);
@@ -669,13 +731,14 @@ impl Panel {
             }
             Progress::NoSound => {
                 if self.voice != Voice::Off {
-                    self.voice = Voice::Off;
                     self.error = if self.mac {
-                        "No input from the microphone for 10 seconds. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
+                        "No input from the microphone for 10 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
                     } else {
-                        "No input from the microphone for 10 seconds. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
+                        "No input from the microphone for 10 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
                     }
                     .to_owned();
+                    self.desktop
+                        .speak("I have not received microphone audio. I am still listening. Check the selected input in Sound settings.");
                 }
             }
             Progress::Fetching(percent) => {
@@ -692,9 +755,18 @@ impl Panel {
         if !open || words.is_empty() {
             return;
         }
-        // It may have come from a film or from someone else, so a risky step takes a press.
-        if self.approval.is_some() && is_yes(words) {
-            PRESS_YES.clone_into(&mut self.error);
+        self.desktop.stop_speaking();
+        // Hands-free approvals use a clear yes/no utterance. The backslash key is available to mute
+        // when other people speak, and no other phrase can approve the pending step.
+        if let Some(id) = self.approval {
+            if is_yes(words) {
+                self.approve(id);
+            } else if is_no(words) {
+                self.steer("No");
+            } else {
+                self.desktop
+                    .speak("That step is waiting for approval. Say yes to allow it, or no to cancel it.");
+            }
             return;
         }
         if self.review_transcript {
@@ -741,6 +813,19 @@ impl Panel {
     fn ended(&mut self, sent: Result<Option<Ending>, String>) {
         self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
         let Some(line) = self.sent.take() else { return };
+        if self.voice != Voice::Off {
+            let response = match &sent {
+                Ok(Some(Ending::Done { summary })) => spoken_text(summary),
+                Ok(Some(Ending::Shown)) => "Dry run complete.".to_owned(),
+                Ok(Some(Ending::Stopped)) => "Stopped.".to_owned(),
+                Ok(Some(Ending::OutOfTurns)) => "I could not finish that task.".to_owned(),
+                Ok(None) => "Done.".to_owned(),
+                Err(failure) => spoken_text(failure),
+            };
+            if !response.is_empty() {
+                self.desktop.speak(&response);
+            }
+        }
         match sent {
             Ok(ending) => {
                 let note = ending.as_ref().map(ending_note).unwrap_or_default();
@@ -815,6 +900,7 @@ impl Panel {
 
     /// The box is written in.
     pub fn type_line(&mut self, line: &str) {
+        self.desktop.stop_speaking();
         line.clone_into(&mut self.line);
     }
 
@@ -857,6 +943,7 @@ impl Panel {
     pub fn press_stop(&mut self) {
         if self.stop_button() == Some(true) {
             self.desktop.stop();
+            self.desktop.stop_speaking();
         }
     }
 
@@ -903,9 +990,17 @@ impl Panel {
         if !self.pages.is_empty() || matches!(self.offer, Some(Offer::Fetching(_))) {
             return;
         }
+        self.toggle_mute();
+    }
+
+    /// Toggles hands-free listening from the global backslash shortcut, even while Settings is open.
+    pub fn toggle_mute(&mut self) {
+        self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
+            self.levels.clear();
             self.desktop.stop_listening();
+            self.desktop.speak("Microphone muted.");
             return;
         }
         self.review_transcript = self.desktop.voice_preferences().review_transcript;
@@ -926,14 +1021,28 @@ impl Panel {
             return;
         }
         match listened {
-            Ok(true) => {}
+            Ok(true) => {
+                if !self.announced_voice_ready {
+                    self.announced_voice_ready = true;
+                    if self.mute_available {
+                        self.desktop.speak(VOICE_READY);
+                    } else {
+                        self.desktop.speak("Voice is ready, but the global \\ mute shortcut is unavailable.");
+                    }
+                } else {
+                    self.desktop.speak("Listening.");
+                }
+            }
             Ok(false) => {
                 self.voice = Voice::Off;
                 self.offer = Some(Offer::Asked);
+                self.desktop
+                    .speak("Voice input is not ready. Open voice settings to download the local speech model.");
             }
             Err(failure) => {
                 self.voice = Voice::Off;
                 self.error = message_of(&failure);
+                self.desktop.speak(&self.error);
             }
         }
     }
