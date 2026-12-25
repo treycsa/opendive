@@ -2,7 +2,9 @@
 
 ## Current state
 
-OpenDive 0.1.10 controls only the computer where it is running. `native/src/system.rs` creates one local `SystemScreen` and `MainInput`; `crates/core/src/desktop.rs` exposes local screen and input traits. The `Node` type in `native/src/ui/panel_view.rs` draws timeline markers and does not represent a computer. Tailscale discovery, remote control, and fleet execution do not exist yet.
+OpenDive 0.1.13 controls only the computer where it is running. `native/src/system.rs` creates one local `SystemScreen` and `MainInput`; `crates/core/src/desktop.rs` exposes local screen and input traits. The `Node` type in `native/src/ui/panel_view.rs` draws timeline markers and does not represent a computer. Tailscale discovery, remote control, and fleet execution do not exist yet.
+
+The `feat/mesh-pairing-protocol` branch adds the `opendive-mesh` protocol foundation: validated candidate metadata, identity fingerprints, versioned request IDs, expiring one-time pairing offers, attempt limits, and explicit local capability grants. Pairing state is in memory only. This crate does not discover tailnet peers, authenticate a transport, persist identities, run a companion, or route desktop actions. Approval through these types alone must never be treated as proof that a remote connection is safe or live. No remote-control or multi-node behavior is available in this slice.
 
 ## Target behavior
 
@@ -14,7 +16,7 @@ OpenDive 0.1.10 controls only the computer where it is running. `native/src/syst
 
 ## Suggested implementation slices
 
-1. **Node identity and pairing:** define stable `NodeId`, typed node status/capabilities, an expiring one-time pairing flow, and a persistent allowlist. Authenticate the companion identity on every connection; do not trust tailnet reachability by itself. Never expose an unauthenticated control listener.
+1. **Node identity and pairing:** finish and integrate the types in `crates/mesh`, then add secure transport-authenticated pairing and a persistent allowlist in OS-protected storage. Authenticate the companion identity on every connection; do not trust tailnet reachability by itself. Never expose an unauthenticated control listener.
 2. **One-node remote session:** add a companion process that owns screen capture and input on its host. Route existing typed screen/input operations through a node-bound session. Bind every screenshot and command to the same node ID, and reject stale or cross-node coordinates.
 3. **Multi-node goal runs:** fan out one goal into independent sessions, each with its own screenshot/model turn/approval state. Aggregate status in the UI, with per-node and stop-all controls. Do not share command output or approval between nodes.
 4. **Fleet usability:** refresh peer online state, surface version/capability mismatch, support safe reconnect, and add local diagnostics. Keep bulk changes opt-in and preview the target list before execution.
