@@ -141,7 +141,7 @@ fn request_era(params: &Value, legacy_initialized: bool) -> Result<bool, (i64, S
         return if legacy_initialized {
             Ok(false)
         } else {
-            Err((-32600, "Initialize first or include modern request metadata".to_owned(), None))
+            Err((-32602, "Modern requests must include protocol metadata".to_owned(), None))
         };
     };
     let version = meta
@@ -152,7 +152,7 @@ fn request_era(params: &Value, legacy_initialized: bool) -> Result<bool, (i64, S
         return Err((
             -32022,
             "Unsupported protocol version".to_owned(),
-            Some(json!({ "supportedVersions": [MODERN_VERSION], "requestedVersion": version })),
+            Some(json!({ "supported": [MODERN_VERSION, LEGACY_VERSION], "requested": version })),
         ));
     }
     if !meta.get("io.modelcontextprotocol/clientCapabilities").is_some_and(Value::is_object) {
@@ -210,7 +210,9 @@ fn list_displays(arguments: &Value) -> Result<Value, String> {
 }
 
 fn capture_screen(arguments: &Value) -> Result<Value, String> {
-    let object = arguments.as_object().ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
     if object.keys().any(|key| key != "display_id" && key != "max_width") {
         return Err("desktop.capture_screen accepts only display_id and max_width.".to_owned());
     }
@@ -314,8 +316,7 @@ fn error_response(id: Value, code: i64, message: &str, data: Option<Value>) -> V
 }
 
 fn valid_id(id: &Value) -> bool {
-    id.as_str().is_some()
-        || id.as_number().is_some_and(|number| number.is_i64() || number.is_u64())
+    id.as_str().is_some() || id.as_number().is_some_and(|number| number.is_i64() || number.is_u64())
 }
 
 fn request_id(request: &Value) -> Value {
