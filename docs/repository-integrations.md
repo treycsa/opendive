@@ -2,6 +2,10 @@
 
 OpenDive uses these repositories as capability references and integrates only the pieces that fit its Rust desktop boundary, licensing, and safety model. It does not vendor or merge any repository wholesale.
 
+## Operational gateway boundary
+
+The local Python gateway is currently an operational companion outside this repository. Its live source tree also imports user-specific bus and financial modules, so copying the full package into this public fork would cross the OpenDive scope and expose unrelated integration code. Keep its runtime state and credentials out of source control. Before changing gateway streaming, extract the OpenDive-only provider and orchestration interface into versioned source, preserve the existing complete-response validation and approval path, and keep exactly one live gateway process during deployment. The gateway currently emits one completed SSE chunk after the job finishes; the measured latency gap is tracked in `skydive-parity.md`.
+
 ## `llm.asm`
 
 [llm.asm](https://github.com/treycsa/llm.asm) describes a low-level inference appliance with an OpenAI-style HTTP/SSE API. OpenDive's existing **Server** provider already speaks OpenAI-compatible chat completions and streams reply deltas, but every vision turn includes the current screen as an `image_url` JPEG. The appliance documentation does not establish that its chat endpoint accepts that image shape or returns the SSE form OpenDive expects.
