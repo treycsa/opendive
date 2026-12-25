@@ -39,6 +39,17 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Usage and cost visibility | Partial | Model spending is tracked for supported providers. ElevenLabs TTS character usage and mesh-node activity are not surfaced yet. |
 | Agent/model choice | Implemented, bounded | OpenDive supports configured hosted and local model providers. There is no OpenAI Skydive model parity guarantee. |
 
+## Performance snapshot
+
+Per-step latency is dominated by one model roundtrip plus screen capture per turn. What this slice changes:
+
+- Replies stream, and the first complete command line is dispatched as soon as it arrives instead of waiting for the whole answer.
+- `look`/`peek` take one monitor enumeration per frame (`Screen::capture_display`) rather than listing displays twice for every picture.
+- Screen-change checks while streaming stay capped at twice a second and only interrupt on a broad change.
+- Words already waiting before an ask no longer discard the in-flight request; they are carried to the command loop and next turn.
+
+Next candidates: prelist UI-automation controls in parallel with the model request, capture the next picture off the UI thread, and shorten the fixed post-turn settle with desktop-change events.
+
 ## Release gates for the current slice
 
 - Build OpenDive locally without GitHub Actions.
