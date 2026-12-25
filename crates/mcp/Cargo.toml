@@ -1,0 +1,17 @@
+[package]
+name = "opendive-mcp"
+description = "Local stdio MCP access to OpenDive display information and screenshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+opendive-core.workspace = true
+opendive-platform.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
