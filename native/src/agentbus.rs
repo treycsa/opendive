@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 const STATUS_URL: &str = "http://127.0.0.1:11500/status";
+const MAX_STATUS_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentBusStatus {
@@ -43,6 +44,8 @@ pub fn status() -> Result<AgentBusStatus, String> {
         .map_err(|_| "The local AgentBus gateway did not answer.".to_owned())?;
     let body = response
         .body_mut()
+        .with_config()
+        .limit(MAX_STATUS_BYTES)
         .read_to_string()
         .map_err(|_| "The local AgentBus status could not be read.".to_owned())?;
     let status: GatewayStatus =
