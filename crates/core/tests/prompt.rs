@@ -181,10 +181,12 @@ fn chrome_bookmark_moves_use_the_manager_and_verify_the_same_entry_in_its_destin
 
     for requirement in [
         "distinguish a saved bookmark from an open tab",
-        "Bookmarks and lists > Bookmark Manager",
+        "Bookmark Manager (Ctrl+Shift+O on Windows/Linux, Command+Option+B on Mac)",
         "Select Edit to inspect one entry's exact title and full URL",
         "set the requested destination folder, and Save",
         "verify the same title and URL there",
+        "ask one short question about the preferred organization before moving anything",
+        "Never claim to have organized entries that were not visible and checked",
     ] {
         assert!(text.contains(requirement), "missing {requirement:?} in:\n{text}");
     }
@@ -205,6 +207,10 @@ fn chrome_pin_and_group_workflows_keep_target_identity_and_verify_each_state() {
         "use Add tab to group",
         "verify the same target tab is inside the requested named group",
         "Group membership and a saved group button are not pinned-tab state",
+        "Chrome pins tabs, not groups",
+        "unpin a named group, match the exact group title",
+        "unpin each pinned member while keeping the group intact",
+        "Verify each member is unpinned and still belongs to that group",
         "do not guess or substitute another pinned tab",
         "Never say done until the final picture shows the exact target identity",
     ] {
