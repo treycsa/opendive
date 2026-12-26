@@ -5,6 +5,31 @@ use std::time::SystemTime;
 
 use opendive_core::{Ending, Mode};
 
+/// The short prompt staged when a local text note is dropped onto the composer.
+/// The note's path and contents are deliberately not added to this prompt.
+pub const DROPPED_NOTE_TASK: &str = "Switch to the note I just opened and type into it.";
+
+/// Checks a user-dropped path without reading its contents.
+///
+/// Only one regular `.txt`, `.md`, or `.markdown` file is accepted. Keeping this check separate
+/// from opening the path makes it clear that a file drop is never an implicit upload or import.
+pub fn validate_drop(paths: &[PathBuf]) -> Result<&Path, &'static str> {
+    let [path] = paths else {
+        return Err("Drop one local text note onto the command box.");
+    };
+
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if !extension.is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "txt" | "md" | "markdown")) {
+        return Err("Drop a .txt or .md note onto the command box.");
+    }
+
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(path),
+        Ok(_) => Err("That path is not a text note file."),
+        Err(_) => Err("OpenDive could not access that note."),
+    }
+}
+
 pub fn body(line: &str) -> Option<&str> {
     let line = line.trim();
     for prefix in ["take a note", "make a note", "write a note"] {
@@ -62,6 +87,13 @@ pub fn create(folder: &Path, text: &str, mode: Mode, launch: impl FnOnce(&Path) 
 mod tests {
     use super::*;
 
+    fn temp_folder() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "opendive-note-drop-{}",
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ))
+    }
+
     #[test]
     fn only_explicit_note_requests_match() {
         assert_eq!(body("Take a note: Call Zoë at 3."), Some("Call Zoë at 3."));
@@ -94,6 +126,43 @@ mod tests {
         for file in files {
             std::fs::remove_file(file.path()).unwrap();
         }
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn drop_accepts_one_existing_text_note_without_importing_it() {
+        let folder = temp_folder();
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = folder.join("Meeting.MD");
+        std::fs::write(&note, "Keep this content local.").unwrap();
+
+        assert_eq!(validate_drop(std::slice::from_ref(&note)), Ok(note.as_path()));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "Keep this content local.");
+
+        std::fs::remove_file(note).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn drop_rejects_multiple_missing_nontext_and_directory_paths() {
+        let folder = temp_folder();
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = folder.join("note.txt");
+        std::fs::write(&note, "local").unwrap();
+        let other = folder.join("other.md");
+        std::fs::write(&other, "local").unwrap();
+        let binary = folder.join("note.pdf");
+        std::fs::write(&binary, "local").unwrap();
+        let missing = folder.join("missing.txt");
+
+        assert!(validate_drop(&[note.clone(), other.clone()]).is_err());
+        assert!(validate_drop(std::slice::from_ref(&binary)).is_err());
+        assert!(validate_drop(std::slice::from_ref(&folder)).is_err());
+        assert!(validate_drop(std::slice::from_ref(&missing)).is_err());
+
+        std::fs::remove_file(note).unwrap();
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(binary).unwrap();
         std::fs::remove_dir(folder).unwrap();
     }
 }

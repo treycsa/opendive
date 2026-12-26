@@ -12,9 +12,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, Image,
-    ImageFormat, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role, ScrollHandle, SharedString,
-    Subscription, Window, canvas, div, img, px,
+    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    Image, ImageFormat, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role, ScrollHandle,
+    SharedString, Subscription, Window, canvas, div, img, px,
 };
 use opendive_window::menu::{self, Place};
 
@@ -165,6 +165,19 @@ impl PanelView {
     /// Something came back from the computer.
     pub fn receive(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         self.panel.receive(message);
+        self.after(window, cx);
+    }
+
+    /// Opens one supported local note in its default app, then stages a short task in the composer.
+    /// The note's contents and path are not read or added to the model prompt.
+    fn drop_note(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let result = crate::notes::validate_drop(paths.paths())
+            .map_err(str::to_owned)
+            .and_then(|path| open::that(path).map_err(|_| "OpenDive could not open that note.".to_owned()));
+        match result {
+            Ok(()) => self.panel.suggest(crate::notes::DROPPED_NOTE_TASK),
+            Err(problem) => self.panel.note_drop_problem(&problem),
+        }
         self.after(window, cx);
     }
 
@@ -864,6 +877,7 @@ impl PanelView {
         };
         let focused = self.command.read(cx).focus_handle(cx).is_focused(window);
         let card = group(s)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_note(paths, window, cx)))
             .rounded(px(16.))
             .p(px(8.))
             .gap(px(6.))
