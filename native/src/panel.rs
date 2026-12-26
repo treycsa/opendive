@@ -254,6 +254,7 @@ pub struct Panel {
     announced_voice_ready: bool,
     /// Whether recognized speech is staged for review instead of sent right away.
     review_transcript: bool,
+    awaiting_note: bool,
     /// How loud the microphone was lately, oldest first, while it is open.
     levels: VecDeque<f32>,
     offer: Option<Offer>,
@@ -321,6 +322,7 @@ impl Panel {
             mute_available,
             announced_voice_ready: false,
             review_transcript,
+            awaiting_note: false,
             levels: VecDeque::new(),
             offer: None,
             pages: Vec::new(),
@@ -789,6 +791,7 @@ impl Panel {
                 }
                 self.hear(open, &words);
             }
+            Progress::LocalNote(text) => self.entries.push(Entry::Note { text, about: None }),
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {
                     self.desktop.stop_speaking();
@@ -842,6 +845,7 @@ impl Panel {
     }
 
     fn stop_by_voice(&mut self) {
+        self.awaiting_note = false;
         if self.busy && !self.stopping {
             self.stopping = true;
             self.desktop.stop();
@@ -885,6 +889,13 @@ impl Panel {
             }
         } else if self.busy || !self.pages.is_empty() {
             self.write(words);
+        } else if self.awaiting_note {
+            self.run(&format!("Take a note: {words}"));
+        } else if crate::notes::body(words) == Some("") {
+            self.awaiting_note = true;
+            let prompt = "What should the note say?";
+            self.entries.push(Entry::Note { text: prompt.into(), about: None });
+            self.desktop.speak(prompt);
         } else if microphone_check(words) {
             let reply = "I heard you. Your microphone is working.";
             self.entries.push(Entry::Said(words.to_owned()));
@@ -1110,6 +1121,7 @@ impl Panel {
 
     /// Toggles hands-free listening from the panel-scoped M shortcut.
     pub fn toggle_mute(&mut self) {
+        self.awaiting_note = false;
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
@@ -1293,6 +1305,7 @@ impl Panel {
     // How.
 
     fn run(&mut self, sent: &str) {
+        self.awaiting_note = false;
         if sent.is_empty() {
             return;
         }
@@ -1348,6 +1361,7 @@ impl Panel {
 
     /// Shows these pages. A page that comes in front starts again from what is saved, as a new one would.
     fn show_pages(&mut self, pages: Vec<Page>) {
+        self.awaiting_note = false;
         let before = self.page();
         self.pages = pages;
         let now = self.page();

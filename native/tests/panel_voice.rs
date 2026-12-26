@@ -22,6 +22,24 @@ fn without_voice() -> FakeDesktop {
 }
 
 #[test]
+fn next_phrase_is_note_text_even_when_it_sounds_like_a_command() {
+    let mut window = open();
+    window.say("Take a note.");
+    assert!(window.sent("send").is_empty());
+    window.say("Open Calculator.");
+    assert_eq!(window.sent("send"), strings(&["send Take a note: Open Calculator."]));
+}
+
+#[test]
+fn cancelling_a_note_returns_to_normal_hands_free_commands() {
+    let mut window = open();
+    window.say("Make a note!");
+    window.say("Cancel.");
+    window.say("Open Calculator.");
+    assert_eq!(window.sent("send"), strings(&["send Open Calculator."]));
+}
+
+#[test]
 fn stop_cancels_once_even_before_the_first_model_turn() {
     let mut window = open();
     window.run("open settings");

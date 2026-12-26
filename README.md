@@ -18,6 +18,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Say it or write it
 - [x] Hands-free voice with **M** to mute when the OpenDive panel is focused; the **Backslash** key remains the global fallback
 - [x] Choose a display, microphone and transcription language
+- [x] Say **“Take a note”**, wait for the prompt, then dictate one phrase. Or say or type **“Take a note: call Sam tomorrow”**. Drive saves a new plain-text file in the local OpenDive Notes folder and opens it in the default editor. Dry-run previews the text. Say **“Cancel”** to leave dictation before saving.
 - [x] Say **“Stop”** or **“Cancel”** on its own to interrupt the task. During playback, OpenDive uses local Whisper for stop commands only. Other overlapping speech is ignored.
 - [x] Hold a shortcut to dictate, then review the words before sending
 - [x] Adjust voice detection, background noise filtering and the pause that ends a phrase
