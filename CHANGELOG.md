@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.39 - 2026-12-26
+
+- Cap Windows UI Automation control listing at 300 ms and bound pending work, keeping slow accessibility providers from adding 1.5 seconds to every turn.
+
 ## 0.1.38 - 2026-12-26
 
 - Let Chrome companion inspections page through bookmark and folder inventories, and report when the offset cap prevents completeness.
