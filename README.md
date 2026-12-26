@@ -59,7 +59,7 @@ It is not signed yet, so your computer warns you first:
 
 ## Chrome companion
 
-The release package includes the `chrome-extension` folder. In the Chrome profile you use with OpenDive, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked** for that folder. Open OpenDive Settings and enter its pairing code in the companion's Options page. The companion only sends browser records that OpenDive explicitly inspects; it does not read page contents, close tabs, or delete bookmarks. Bookmark moves, tab pin changes, and live group changes require approval and are verified by Chrome readback. Unpinning a saved tab-group chip from the bookmarks bar uses a visual Chrome menu action and preserves the saved group.
+The release package includes the `chrome-extension` folder. In the Chrome profile you use with OpenDive, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked** for that folder. Open the companion's Options page and enter the one-time pairing code shown in OpenDive Settings. Settings shows whether the companion is connected and can reset a stale pairing to issue a fresh code. The companion only sends browser records that OpenDive explicitly inspects; it does not read page contents, close tabs, or delete bookmarks. Bookmark moves, tab pin changes, and live group changes require approval and are verified by Chrome readback. Unpinning a saved tab-group chip from the bookmarks bar uses a visual Chrome menu action and preserves the saved group.
 
 ## Models
 

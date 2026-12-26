@@ -257,6 +257,10 @@ pub trait Desktop {
     fn chrome_companion_status(&self) -> Option<ChromeCompanionStatus> {
         None
     }
+    /// Revokes the current Chrome session and creates a fresh one-time pairing code.
+    fn reset_chrome_companion_pairing(&self) -> Result<(), String> {
+        Err("Chrome companion pairing reset is unavailable on this desktop.".to_owned())
+    }
     /// Voice input preferences, with defaults when none were saved.
     fn voice_preferences(&self) -> VoicePreferences {
         VoicePreferences::default()

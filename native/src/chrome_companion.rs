@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +33,8 @@ pub struct ChromeCompanionStatus {
     pub paired: bool,
     /// Shown only in OpenDive Settings until the user pairs the extension.
     pub pairing_code: Option<String>,
+    /// Whether the local pairing listener is available for recovery or pairing.
+    pub available: bool,
     pub problem: Option<String>,
 }
 
@@ -47,6 +49,9 @@ struct State {
     paired: AtomicBool,
     pairing_code: Mutex<Option<String>>,
     session_token: Mutex<Option<String>>,
+    session_gate: Mutex<()>,
+    session_generation: AtomicU64,
+    listener_ready: AtomicBool,
     failed_pair_attempts: AtomicU8,
     problem: Mutex<Option<String>>,
 }
@@ -54,6 +59,7 @@ struct State {
 struct Dispatch {
     request: BrowserRequest,
     reply: SyncSender<Result<BrowserReply, String>>,
+    generation: u64,
 }
 
 impl ChromeCompanion {
@@ -67,6 +73,9 @@ impl ChromeCompanion {
                     paired: AtomicBool::new(false),
                     pairing_code: Mutex::new(None),
                     session_token: Mutex::new(None),
+                    session_gate: Mutex::new(()),
+                    session_generation: AtomicU64::new(0),
+                    listener_ready: AtomicBool::new(false),
                     failed_pair_attempts: AtomicU8::new(PAIR_ATTEMPT_LIMIT),
                     problem: Mutex::new(Some(problem)),
                 });
@@ -78,6 +87,9 @@ impl ChromeCompanion {
             paired: AtomicBool::new(session_token.is_some()),
             pairing_code: Mutex::new(pairing_code),
             session_token: Mutex::new(session_token),
+            session_gate: Mutex::new(()),
+            session_generation: AtomicU64::new(0),
+            listener_ready: AtomicBool::new(false),
             failed_pair_attempts: AtomicU8::new(0),
             problem: Mutex::new(None),
         });
@@ -89,14 +101,15 @@ impl ChromeCompanion {
                     return Self { commands, state };
                 }
                 let server_state = Arc::clone(&state);
-                thread::Builder::new()
+                match thread::Builder::new()
                     .name("opendive-chrome-companion".to_owned())
                     .spawn(move || serve(listener, receiver, server_state))
-                    .unwrap_or_else(|error| {
+                {
+                    Ok(_thread) => state.listener_ready.store(true, Ordering::Release),
+                    Err(error) => {
                         *lock(&state.problem) = Some(format!("Chrome companion listener could not start: {error}"));
-                        // A detached no-op thread keeps the setup path simple after a spawn error.
-                        thread::spawn(|| {})
-                    });
+                    }
+                }
             }
             Err(error) => {
                 *lock(&state.problem) = Some(format!("Chrome companion port is unavailable: {error}"));
@@ -111,28 +124,55 @@ impl ChromeCompanion {
             connected: self.state.connected.load(Ordering::Acquire),
             paired,
             pairing_code: lock(&self.state.pairing_code).clone(),
+            available: self.state.listener_ready.load(Ordering::Acquire),
             problem: lock(&self.state.problem).clone(),
         }
+    }
+
+    /// Revokes the current browser session and makes a fresh one-time pairing code available.
+    pub fn reset_pairing(&self) -> Result<(), String> {
+        if !self.state.listener_ready.load(Ordering::Acquire) {
+            return Err("The Chrome companion listener is unavailable, so pairing cannot be reset.".to_owned());
+        }
+        let code = pairing_code().map_err(|error| format!("A fresh Chrome pairing code could not be created: {error}"))?;
+        let _session = lock(&self.state.session_gate);
+        delete_persisted_token()?;
+        *lock(&self.state.session_token) = None;
+        *lock(&self.state.pairing_code) = Some(code);
+        self.state.failed_pair_attempts.store(0, Ordering::Release);
+        self.state.session_generation.fetch_add(1, Ordering::AcqRel);
+        self.state.paired.store(false, Ordering::Release);
+        self.state.connected.store(false, Ordering::Release);
+        set_problem(&self.state, None);
+        Ok(())
     }
 }
 
 impl BrowserTransport for ChromeCompanion {
     fn send(&mut self, request: BrowserRequest) -> Result<BrowserReply, String> {
-        if !self.state.paired.load(Ordering::Acquire) {
-            return Err(
-                "Chrome is not paired. Open OpenDive Settings and enter its pairing code in the OpenDive Chrome companion options."
-                    .to_owned(),
-            );
-        }
-        if !self.state.connected.load(Ordering::Acquire) {
-            return Err(
-                "The OpenDive Chrome companion is not connected. Open Chrome and reload the OpenDive companion extension.".to_owned(),
-            );
-        }
         let (reply, result) = mpsc::sync_channel(1);
-        self.commands
-            .send(Dispatch { request, reply })
-            .map_err(|_| "The OpenDive Chrome companion stopped.".to_owned())?;
+        {
+            let _session = lock(&self.state.session_gate);
+            if !self.state.paired.load(Ordering::Acquire) {
+                return Err(
+                    "Chrome is not paired. Open OpenDive Settings and enter its pairing code in the OpenDive Chrome companion options."
+                        .to_owned(),
+                );
+            }
+            if !self.state.connected.load(Ordering::Acquire) {
+                return Err(
+                    "The OpenDive Chrome companion is not connected. Open Chrome and reload the OpenDive companion extension.".to_owned(),
+                );
+            }
+            let generation = self.state.session_generation.load(Ordering::Acquire);
+            self.commands
+                .send(Dispatch {
+                    request,
+                    reply,
+                    generation,
+                })
+                .map_err(|_| "The OpenDive Chrome companion stopped.".to_owned())?;
+        }
         result
             .recv_timeout(REQUEST_TIMEOUT + Duration::from_millis(250))
             .map_err(|_| "Chrome did not verify the requested change in time. Inspect the browser before retrying.".to_owned())?
@@ -158,7 +198,8 @@ fn serve(listener: TcpListener, requests: Receiver<Dispatch>, state: Arc<State>)
                             set_problem(&state, Some(format!("Chrome companion connection failed: {error}")));
                             continue;
                         }
-                        let authenticated = match authenticate(&mut socket, &state) {
+                        let generation = state.session_generation.load(Ordering::Acquire);
+                        let authenticated = match authenticate(&mut socket, &state, generation) {
                             Ok(authenticated) => authenticated,
                             Err(problem) => {
                                 set_problem(&state, Some(problem));
@@ -166,9 +207,13 @@ fn serve(listener: TcpListener, requests: Receiver<Dispatch>, state: Arc<State>)
                             }
                         };
                         if authenticated {
-                            state.connected.store(true, Ordering::Release);
-                            serve_authenticated(&mut socket, &requests, &state);
-                            state.connected.store(false, Ordering::Release);
+                            let _session = lock(&state.session_gate);
+                            if generation == state.session_generation.load(Ordering::Acquire) && state.paired.load(Ordering::Acquire) {
+                                state.connected.store(true, Ordering::Release);
+                                drop(_session);
+                                serve_authenticated(&mut socket, &requests, &state, generation);
+                                state.connected.store(false, Ordering::Release);
+                            }
                         }
                     }
                     Err(_error) => {}
@@ -204,12 +249,15 @@ fn accept_extension(stream: TcpStream) -> Result<WebSocket<TcpStream>, String> {
     .map_err(|error| error.to_string())
 }
 
-fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State) -> Result<bool, String> {
+fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State, generation: u64) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("Chrome companion pairing timed out. Restart OpenDive to show a fresh code.".to_owned());
+            return Err("Chrome companion pairing timed out. Reset pairing in OpenDive Settings to create a fresh code.".to_owned());
+        }
+        if generation != state.session_generation.load(Ordering::Acquire) {
+            return Err("Chrome pairing was reset. Reconnect the extension and use the new code in OpenDive Settings.".to_owned());
         }
         let Some(message) = read_message(socket, remaining)? else {
             return Err("Chrome companion disconnected during pairing.".to_owned());
@@ -238,6 +286,10 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State) -> Result<bool
         }
         match message_type {
             Some("hello") => {
+                let _session = lock(&state.session_gate);
+                if generation != state.session_generation.load(Ordering::Acquire) {
+                    return Err("Chrome pairing was reset. Reconnect the extension and use the new code in OpenDive Settings.".to_owned());
+                }
                 let offered = value.get("token").and_then(Value::as_str);
                 let expected = lock(&state.session_token).clone();
                 if expected.as_deref().is_some_and(|expected| offered == Some(expected)) {
@@ -254,29 +306,36 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State) -> Result<bool
                 return Err("Chrome companion authentication failed.".to_owned());
             }
             Some("pair") => {
-                if state.failed_pair_attempts.load(Ordering::Acquire) >= PAIR_ATTEMPT_LIMIT {
-                    send_json(socket, &json!({ "version": 1, "type": "pair_locked" }))?;
-                    return Err(
-                        "Chrome companion pairing is locked after repeated invalid codes. Restart OpenDive to try again.".to_owned(),
-                    );
-                }
-                let offered = value.get("code").and_then(Value::as_str).unwrap_or_default();
-                let expected = lock(&state.pairing_code).clone().unwrap_or_default();
-                if offered != expected {
-                    state.failed_pair_attempts.fetch_add(1, Ordering::AcqRel);
-                    send_json(socket, &json!({ "version": 1, "type": "pair_rejected" }))?;
-                    continue;
-                }
-                let token = match lock(&state.session_token).clone() {
-                    Some(token) => token,
-                    None => {
-                        let token = random_token().map_err(|error| format!("Chrome companion pairing failed: {error}"))?;
-                        persist_token(&token)?;
-                        *lock(&state.session_token) = Some(token.clone());
-                        token
+                let token = {
+                    let _session = lock(&state.session_gate);
+                    if generation != state.session_generation.load(Ordering::Acquire) {
+                        return Err(
+                            "Chrome pairing was reset. Reconnect the extension and use the new code in OpenDive Settings.".to_owned(),
+                        );
+                    }
+                    if state.failed_pair_attempts.load(Ordering::Acquire) >= PAIR_ATTEMPT_LIMIT {
+                        send_json(socket, &json!({ "version": 1, "type": "pair_locked" }))?;
+                        return Err(
+                            "Chrome companion pairing is locked after repeated invalid codes. Reset pairing in OpenDive Settings to try again.".to_owned(),
+                        );
+                    }
+                    let offered = value.get("code").and_then(Value::as_str).unwrap_or_default();
+                    let expected = lock(&state.pairing_code).clone().unwrap_or_default();
+                    if offered != expected {
+                        state.failed_pair_attempts.fetch_add(1, Ordering::AcqRel);
+                        send_json(socket, &json!({ "version": 1, "type": "pair_rejected" }))?;
+                        continue;
+                    }
+                    match lock(&state.session_token).clone() {
+                        Some(token) => token,
+                        None => {
+                            let token = random_token().map_err(|error| format!("Chrome companion pairing failed: {error}"))?;
+                            persist_token(&token)?;
+                            *lock(&state.session_token) = Some(token.clone());
+                            token
+                        }
                     }
                 };
-                state.paired.store(true, Ordering::Release);
                 send_json(socket, &json!({ "version": 1, "type": "paired_pending", "token": token }))?;
                 let Some(confirmation) = read_message(socket, Duration::from_secs(8))? else {
                     return Err("Chrome companion pairing confirmation timed out. Retry with the code in OpenDive Settings.".to_owned());
@@ -296,6 +355,15 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State) -> Result<bool
                     send_json(socket, &json!({ "version": 1, "type": "pair_rejected" }))?;
                     continue;
                 }
+                let _session = lock(&state.session_gate);
+                if generation != state.session_generation.load(Ordering::Acquire)
+                    || lock(&state.session_token).as_deref() != Some(token.as_str())
+                {
+                    send_json(socket, &json!({ "version": 1, "type": "pair_rejected" }))?;
+                    return Err("Chrome pairing was reset before the new session was confirmed.".to_owned());
+                }
+                state.paired.store(true, Ordering::Release);
+                *lock(&state.pairing_code) = None;
                 send_json(socket, &json!({ "version": 1, "type": "pair_ready" }))?;
                 return Ok(false);
             }
@@ -304,11 +372,24 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State) -> Result<bool
     }
 }
 
-fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Dispatch>, state: &State) {
+fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Dispatch>, state: &State, generation: u64) {
     let mut pending: Option<(String, SyncSender<Result<BrowserReply, String>>, Instant)> = None;
     loop {
+        if generation != state.session_generation.load(Ordering::Acquire) || !state.paired.load(Ordering::Acquire) {
+            break;
+        }
         if pending.is_none() {
             if let Ok(dispatch) = requests.try_recv() {
+                let _session = lock(&state.session_gate);
+                if dispatch.generation != generation
+                    || generation != state.session_generation.load(Ordering::Acquire)
+                    || !state.paired.load(Ordering::Acquire)
+                {
+                    let _ = dispatch.reply.send(Err(
+                        "Chrome pairing changed before the browser request was sent. Inspect again after reconnecting.".to_owned(),
+                    ));
+                    break;
+                }
                 let request_id = dispatch.request.request_id.clone();
                 match serde_json::to_string(&dispatch.request) {
                     Ok(text) if text.len() <= MAX_MESSAGE_BYTES => {
@@ -440,6 +521,27 @@ fn persist_token(token: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         persist_file_token(token)
+    }
+}
+
+fn delete_persisted_token() -> Result<(), String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let entry = keyring::Entry::new("com.opendive.app", "chrome-companion")
+            .map_err(|error| format!("Chrome companion credential store is unavailable: {error}"))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(format!("The old Chrome companion session could not be revoked: {error}")),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let path = fallback_token_path()?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("The old Chrome companion session could not be revoked: {error}")),
+        }
     }
 }
 

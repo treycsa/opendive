@@ -563,6 +563,23 @@ impl Panel {
         }
     }
 
+    /// Revokes an outdated Chrome extension session and issues a fresh one-time pairing code.
+    pub fn reset_chrome_companion_pairing(&mut self) {
+        if self.settings().is_none() {
+            return;
+        }
+        let result = self.desktop.reset_chrome_companion_pairing();
+        let mut status = self.desktop.chrome_companion_status();
+        if let Err(problem) = result {
+            if let Some(status) = status.as_mut() {
+                status.problem = Some(problem);
+            }
+        }
+        if let Some(settings) = self.settings_mut() {
+            settings.chrome_companion = status;
+        }
+    }
+
     pub fn set_speech_threshold(&mut self, value: SpeechThreshold) {
         let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
             return;
