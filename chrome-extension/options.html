@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OpenDive Browser Companion</title>
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <main>
+      <h1>Pair OpenDive</h1>
+      <p>Pairing allows this extension to answer browser-state requests from the OpenDive app. It does not share browser state until the app sends a request.</p>
+      <p id="status" role="status" aria-live="polite">Checking the OpenDive connection…</p>
+      <form id="pair-form">
+        <label for="pair-code">One-time code from OpenDive</label>
+        <input id="pair-code" name="pair-code" type="password" autocomplete="off" spellcheck="false" maxlength="256" required>
+        <button id="pair-button" type="submit" disabled>Pair extension</button>
+      </form>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>
