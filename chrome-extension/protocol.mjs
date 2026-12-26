@@ -82,6 +82,14 @@ function validateFolderExpectation(folder, label = "folder") {
   requireString(folder.path, `${label}.path`);
 }
 
+function validateBookmarkExpectation(bookmark, label = "bookmark") {
+  exactKeys(bookmark, ["id", "title", "url", "parent_id"], label);
+  requireString(bookmark.id, `${label}.id`);
+  requireString(bookmark.title, `${label}.title`, { allowEmpty: true });
+  requireString(bookmark.url, `${label}.url`);
+  requireString(bookmark.parent_id, `${label}.parent_id`);
+}
+
 function validateCommand(command) {
   if (!isRecord(command) || typeof command.op !== "string") {
     fail("invalid_request", "command must be an object with a string op.");
@@ -111,11 +119,23 @@ function validateCommand(command) {
 
   if (command.op === "move_bookmark") {
     exactKeys(command, ["op", "bookmark", "destination"], "command");
-    exactKeys(command.bookmark, ["id", "title", "url", "parent_id"], "bookmark");
-    requireString(command.bookmark.id, "bookmark.id");
-    requireString(command.bookmark.title, "bookmark.title", { allowEmpty: true });
-    requireString(command.bookmark.url, "bookmark.url");
-    requireString(command.bookmark.parent_id, "bookmark.parent_id");
+    validateBookmarkExpectation(command.bookmark);
+    validateFolderExpectation(command.destination, "destination");
+    return;
+  }
+
+  if (command.op === "move_bookmarks") {
+    exactKeys(command, ["op", "bookmarks", "destination"], "command");
+    if (!Array.isArray(command.bookmarks) || command.bookmarks.length === 0 || command.bookmarks.length > MAX_QUERY_ITEMS) {
+      fail("invalid_request", `bookmarks must contain 1 through ${MAX_QUERY_ITEMS} expectations.`);
+    }
+    const seen = new Set();
+    for (let index = 0; index < command.bookmarks.length; index += 1) {
+      const bookmark = command.bookmarks[index];
+      validateBookmarkExpectation(bookmark, `bookmarks[${index}]`);
+      if (seen.has(bookmark.id)) fail("duplicate_item", `bookmark id '${bookmark.id}' appears more than once.`);
+      seen.add(bookmark.id);
+    }
     validateFolderExpectation(command.destination, "destination");
     return;
   }
@@ -138,6 +158,28 @@ function validateCommand(command) {
     exactKeys(command, ["op", "tab", "pinned"], "command");
     validateTabExpectation(command.tab);
     if (typeof command.pinned !== "boolean") fail("invalid_request", "pinned must be a boolean.");
+    if (command.pinned && command.tab.group_id !== -1) {
+      fail("conflict", "A grouped tab must be ungrouped before it can be pinned.");
+    }
+    return;
+  }
+
+  if (command.op === "set_pinned_batch") {
+    exactKeys(command, ["op", "tabs", "pinned"], "command");
+    if (!Array.isArray(command.tabs) || command.tabs.length === 0 || command.tabs.length > MAX_QUERY_ITEMS) {
+      fail("invalid_request", `tabs must contain 1 through ${MAX_QUERY_ITEMS} expectations.`);
+    }
+    const seen = new Set();
+    for (let index = 0; index < command.tabs.length; index += 1) {
+      const tab = command.tabs[index];
+      validateTabExpectation(tab, `tabs[${index}]`);
+      if (seen.has(tab.id)) fail("duplicate_item", `tab id '${tab.id}' appears more than once.`);
+      seen.add(tab.id);
+    }
+    if (typeof command.pinned !== "boolean") fail("invalid_request", "pinned must be a boolean.");
+    if (command.pinned && command.tabs.some((tab) => tab.group_id !== -1)) {
+      fail("conflict", "Grouped tabs must be ungrouped before they can be pinned.");
+    }
     return;
   }
 
@@ -153,11 +195,16 @@ function validateCommand(command) {
       if (seen.has(tab.id)) fail("duplicate_item", `tab id ${tab.id} appears more than once.`);
       seen.add(tab.id);
     }
+    const expectedWindows = new Set(command.tabs.map((tab) => tab.window_id));
+    if (expectedWindows.size !== 1) fail("invalid_request", "All tabs in a group operation must belong to one window.");
     exactKeys(command.target, ["kind", "id", "title", "window_id", "color"], "target");
     if (command.target.kind === "existing") {
       requireInteger(command.target.id, "target.id", { min: 0 });
       requireString(command.target.title, "target.title", { allowEmpty: true, max: MAX_GROUP_TITLE_LENGTH });
       requireInteger(command.target.window_id, "target.window_id", { min: 0 });
+      if (command.target.window_id !== command.tabs[0].window_id) {
+        fail("invalid_request", "Target group and tabs must belong to the same window.");
+      }
       if (!GROUP_COLORS.has(command.target.color)) fail("invalid_request", "target.color is not a supported Chrome tab group color.");
     } else if (command.target.kind === "create") {
       if (own(command.target, "id") || own(command.target, "window_id")) {
@@ -216,7 +263,7 @@ function errorResponse(requestId, error) {
     version: 1,
     request_id: requestId,
     ok: false,
-    error: { code, message: message.slice(0, 512) },
+    error: { code, message: message.slice(0, 8_192) },
   };
 }
 
@@ -487,6 +534,68 @@ async function moveBookmark(chromeApi, command) {
   return { kind: "bookmark", bookmark: { id: after.id, title: after.title, url: after.url, parent_id: after.parentId } };
 }
 
+function bookmarkExpectationMatches(actual, expected) {
+  return actual.url !== undefined
+    && actual.id === expected.id
+    && actual.title === expected.title
+    && actual.url === expected.url
+    && actual.parentId === expected.parent_id;
+}
+
+function bookmarkMutationState(node) {
+  return { id: node.id, title: node.title, url: node.url, parent_id: node.parentId };
+}
+
+async function moveBookmarks(chromeApi, command) {
+  const { bookmarks, destination } = command;
+  const { node: destinationNode } = await requireCurrentFolder(chromeApi, destination, "Destination folder");
+
+  // Preflight the entire requested set before the first write.
+  for (const expected of bookmarks) {
+    const current = await getSingleBookmark(chromeApi, expected.id, "Bookmark");
+    if (!bookmarkExpectationMatches(current, expected)) {
+      fail("conflict", `Bookmark id '${expected.id}' changed since it was inspected.`);
+    }
+  }
+
+  let writeAttempted = false;
+  let failedId = "";
+  const verified = [];
+  const verifiedMovedIds = [];
+  try {
+    for (const expected of bookmarks) {
+      failedId = expected.id;
+      const currentDestination = await getFolderState(chromeApi, destinationNode.id);
+      if (!sameFolderState(currentDestination, destination)) {
+        fail("conflict", `Destination folder id '${destination.id}' changed during the batch.`);
+      }
+      const current = await getSingleBookmark(chromeApi, expected.id, "Bookmark");
+      if (!bookmarkExpectationMatches(current, expected)) {
+        fail("conflict", `Bookmark id '${expected.id}' changed during the batch.`);
+      }
+      const didMove = current.parentId !== destinationNode.id;
+      if (didMove) {
+        writeAttempted = true;
+        await chromeApi.bookmarks.move(current.id, { parentId: destinationNode.id });
+      }
+      const after = await getSingleBookmark(chromeApi, expected.id, "Moved bookmark");
+      const afterDestination = await getFolderState(chromeApi, destinationNode.id);
+      if (!bookmarkExpectationMatches(after, { ...expected, parent_id: destinationNode.id })
+        || !sameFolderState(afterDestination, destination)) {
+        fail("verification_failed", `Bookmark id '${expected.id}' did not read back in the requested folder.`);
+      }
+      verified.push(bookmarkMutationState(after));
+      if (didMove) verifiedMovedIds.push(expected.id);
+    }
+  } catch (error) {
+    if (!writeAttempted) throw error;
+    const message = `verified_moved_ids=${JSON.stringify(verifiedMovedIds)}; failed_id='${failedId}'. The failed ID may have changed. Re-inspect every requested bookmark before retrying.`;
+    throw new ProtocolError("partial_move", message);
+  }
+
+  return { kind: "bookmarks", bookmarks: verified };
+}
+
 async function createFolder(chromeApi, command) {
   const { node: parent, state: parentState } = await requireCurrentFolder(chromeApi, command.parent, "Parent folder");
   if (await hasFolderSiblingWithTitle(chromeApi, parent.id, command.title)) {
@@ -553,6 +662,54 @@ async function setPinned(chromeApi, command) {
     fail("verification_failed", `Tab id ${command.tab.id} did not read back in the requested pinned state.`);
   }
   return { kind: "tab", tab: afterState };
+}
+
+async function setPinnedBatch(chromeApi, command) {
+  const { tabs: expectations, pinned } = command;
+  // A stale later tab must prevent every update in this batch.
+  for (const expected of expectations) {
+    const current = await getSingleTab(chromeApi, chromeTabId(expected.id, "tab.id"));
+    requireCurrent(current, expected, `Tab id ${expected.id}`);
+    if (pinned && expected.group_id !== -1) {
+      fail("conflict", `Grouped tab id ${expected.id} must be ungrouped before it can be pinned.`);
+    }
+  }
+
+  let writeAttempted = false;
+  let failedId = "";
+  const verifiedChangedIds = [];
+  const verifiedStates = [];
+  try {
+    for (let index = 0; index < expectations.length; index += 1) {
+      const expected = expectations[index];
+      failedId = expected.id;
+      const current = await getSingleTab(chromeApi, chromeTabId(expected.id, "tab.id"));
+      requireCurrent(current, expected, `Tab id ${expected.id}`);
+      if (current.pinned !== pinned) {
+        writeAttempted = true;
+        await chromeApi.tabs.update(current.id, { pinned });
+      }
+      const after = await getSingleTab(chromeApi, chromeTabId(expected.id, "tab.id"));
+      const afterState = tabState(after);
+      if (afterState.id !== expected.id
+        || afterState.title !== expected.title
+        || afterState.url !== expected.url
+        || afterState.window_id !== expected.window_id
+        || afterState.group_id !== expected.group_id
+        || afterState.pinned !== pinned) {
+        fail("verification_failed", `Tab id ${expected.id} did not read back in the requested pinned state.`);
+      }
+      if (expected.pinned !== pinned) verifiedChangedIds.push(expected.id);
+      verifiedStates.push(afterState);
+    }
+  } catch (error) {
+    if (!writeAttempted) throw error;
+    const code = pinned ? "partial_pin" : "partial_unpin";
+    const message = `verified_changed_ids=${JSON.stringify(verifiedChangedIds)}; failed_tab_id='${failedId}'; requested_pinned=${pinned}. The failed tab may have changed. Re-inspect every requested tab before retrying.`;
+    throw new ProtocolError(code, message);
+  }
+
+  return { kind: "tabs", tabs: verifiedStates };
 }
 
 async function setGroup(chromeApi, command) {
@@ -675,6 +832,9 @@ export async function handleRequestFrame(frame, chromeApi) {
       case "move_bookmark":
         data = { kind: "mutation", entity: await moveBookmark(chromeApi, request.command) };
         break;
+      case "move_bookmarks":
+        data = { kind: "mutation", entity: await moveBookmarks(chromeApi, request.command) };
+        break;
       case "create_folder":
         data = { kind: "mutation", entity: await createFolder(chromeApi, request.command) };
         break;
@@ -683,6 +843,9 @@ export async function handleRequestFrame(frame, chromeApi) {
         break;
       case "set_pinned":
         data = { kind: "mutation", entity: await setPinned(chromeApi, request.command) };
+        break;
+      case "set_pinned_batch":
+        data = { kind: "mutation", entity: await setPinnedBatch(chromeApi, request.command) };
         break;
       case "set_group":
         data = { kind: "mutation", entity: await setGroup(chromeApi, request.command) };

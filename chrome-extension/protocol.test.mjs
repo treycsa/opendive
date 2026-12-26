@@ -12,6 +12,7 @@ function makeChrome({ bookmarks = [], tabs = [], groups = [], behavior = {} } = 
     tabs: structuredClone(tabs),
     groups: structuredClone(groups),
   };
+  const calls = { bookmarkMoves: [], tabUpdates: [] };
   let nextBookmarkId = state.bookmarks.flatMap((root) => flatten(root))
     .map((node) => Number(node.id))
     .filter(Number.isSafeInteger)
@@ -27,6 +28,8 @@ function makeChrome({ bookmarks = [], tabs = [], groups = [], behavior = {} } = 
         return behavior.duplicateBookmarkGet && found.length === 1 ? [...found, structuredClone(found[0])] : found;
       },
       async move(id, changes) {
+        calls.bookmarkMoves.push({ id, ...changes });
+        if (behavior.bookmarkMoveFailId === id) throw new Error("injected bookmark move failure");
         if (behavior.bookmarkMoveNoop) return;
         const node = state.bookmarks.flatMap((root) => flatten(root)).find((item) => item.id === id);
         if (node) node.parentId = changes.parentId;
@@ -57,6 +60,8 @@ function makeChrome({ bookmarks = [], tabs = [], groups = [], behavior = {} } = 
       async update(id, changes) {
         const tab = state.tabs.find((item) => item.id === id);
         if (!tab) throw new Error("missing tab");
+        calls.tabUpdates.push({ id, ...changes });
+        if (behavior.pinFailId === id) throw new Error("injected pin update failure");
         if (!behavior.pinNoop) Object.assign(tab, changes);
         return structuredClone(tab);
       },
@@ -101,7 +106,7 @@ function makeChrome({ bookmarks = [], tabs = [], groups = [], behavior = {} } = 
       },
     },
   };
-  return { chrome, state };
+  return { chrome, state, calls };
 }
 
 function flatten(node) {
@@ -183,6 +188,17 @@ test("set_group rejects duplicate tab IDs instead of applying an ambiguous batch
   assert.equal(response.error.code, "duplicate_item");
 });
 
+test("set_group rejects cross-window tab expectations during request validation", async () => {
+  const { chrome } = makeChrome({ tabs: [tab(), tab({ id: 9, window_id: 2 })] });
+  const response = await handleRequestFrame(request({
+    op: "set_group",
+    tabs: [tabExpectation, { ...tabExpectation, id: "9", window_id: 2 }],
+    target: { kind: "create", title: "Research", color: "blue" },
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "invalid_request");
+});
+
 test("move_bookmark rejects a destination whose current folder title differs", async () => {
   const { chrome } = makeChrome({ bookmarks: [
     { id: "0", title: "", children: [
@@ -240,6 +256,83 @@ test("move_bookmark allows an empty current title while matching stable bookmark
   }), chrome);
   assert.equal(response.ok, true);
   assert.equal(response.data.entity.bookmark.title, "");
+});
+
+function bookmarkTree() {
+  return [{ id: "0", title: "", children: [
+    { id: "1", title: "Bookmarks bar", parentId: "0", children: [
+      { id: "11", title: "Guide A", url: "https://example.test/a", parentId: "1" },
+      { id: "12", title: "Guide B", url: "https://example.test/b", parentId: "1" },
+    ] },
+    { id: "2", title: "Research", parentId: "0", children: [] },
+  ] }];
+}
+
+const bulkBookmarks = [
+  { id: "11", title: "Guide A", url: "https://example.test/a", parent_id: "1" },
+  { id: "12", title: "Guide B", url: "https://example.test/b", parent_id: "1" },
+];
+const researchFolder = { id: "2", title: "Research", parent_id: null, path: "Research" };
+
+test("move_bookmarks preflights every exact record before the first write", async () => {
+  const { chrome, calls } = makeChrome({ bookmarks: bookmarkTree() });
+  const response = await handleRequestFrame(request({
+    op: "move_bookmarks",
+    bookmarks: [bulkBookmarks[0], { ...bulkBookmarks[1], title: "Stale title" }],
+    destination: researchFolder,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "conflict");
+  assert.deepEqual(calls.bookmarkMoves, []);
+});
+
+test("move_bookmarks verifies all moves and returns the destination parent IDs", async () => {
+  const { chrome, calls } = makeChrome({ bookmarks: bookmarkTree() });
+  const response = await handleRequestFrame(request({
+    op: "move_bookmarks",
+    bookmarks: bulkBookmarks,
+    destination: researchFolder,
+  }), chrome);
+  assert.equal(response.ok, true);
+  assert.deepEqual(response.data.entity, {
+    kind: "bookmarks",
+    bookmarks: [
+      { id: "11", title: "Guide A", url: "https://example.test/a", parent_id: "2" },
+      { id: "12", title: "Guide B", url: "https://example.test/b", parent_id: "2" },
+    ],
+  });
+  assert.equal(calls.bookmarkMoves.length, 2);
+});
+
+test("move_bookmarks reports partial writes and requires reinspection", async () => {
+  const { chrome, calls } = makeChrome({
+    bookmarks: bookmarkTree(),
+    behavior: { bookmarkMoveFailId: "12" },
+  });
+  const response = await handleRequestFrame(request({
+    op: "move_bookmarks",
+    bookmarks: bulkBookmarks,
+    destination: researchFolder,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "partial_move");
+  assert.match(response.error.message, /verified_moved_ids=\["11"\]/);
+  assert.match(response.error.message, /failed_id='12'/);
+  assert.match(response.error.message, /may have changed/);
+  assert.match(response.error.message, /Re-inspect every requested bookmark/);
+  assert.equal(calls.bookmarkMoves.length, 2);
+});
+
+test("move_bookmarks rejects duplicate IDs before calling Chrome", async () => {
+  const { chrome, calls } = makeChrome({ bookmarks: bookmarkTree() });
+  const response = await handleRequestFrame(request({
+    op: "move_bookmarks",
+    bookmarks: [bulkBookmarks[0], bulkBookmarks[0]],
+    destination: researchFolder,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "duplicate_item");
+  assert.deepEqual(calls.bookmarkMoves, []);
 });
 
 test("move_bookmark rejects a folder with a changed parent or full path", async () => {
@@ -356,6 +449,76 @@ test("set_pinned verifies Chrome readback and reports an unsuccessful toggle", a
   const response = await handleRequestFrame(request({ op: "set_pinned", tab: tabExpectation, pinned: true }), chrome);
   assert.equal(response.ok, false);
   assert.equal(response.error.code, "verification_failed");
+});
+
+test("set_pinned_batch preflights every tab before updating any tab", async () => {
+  const second = { ...tabExpectation, id: "9", title: "Mail", url: "https://mail.example.test/" };
+  const { chrome, calls } = makeChrome({ tabs: [tab(), tab({ ...second, url: "https://changed.example.test/" })] });
+  const response = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [tabExpectation, second],
+    pinned: true,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+});
+
+test("set_pinned_batch verifies readback and returns every requested tab", async () => {
+  const secondExpectation = { ...tabExpectation, id: "9", title: "Mail", url: "https://mail.example.test/", pinned: true };
+  const { chrome, calls } = makeChrome({ tabs: [tab(), tab(secondExpectation)] });
+  const response = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [tabExpectation, secondExpectation],
+    pinned: true,
+  }), chrome);
+  assert.equal(response.ok, true);
+  assert.equal(response.data.entity.kind, "tabs");
+  assert.deepEqual(response.data.entity.tabs.map((item) => item.pinned), [true, true]);
+  assert.equal(calls.tabUpdates.length, 1);
+});
+
+test("set_pinned_batch refuses grouped tabs before any pin update", async () => {
+  const grouped = { ...tabExpectation, group_id: 9 };
+  const { chrome, calls } = makeChrome({ tabs: [tab(grouped)] });
+  const response = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [grouped],
+    pinned: true,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+});
+
+test("set_pinned refuses a grouped live tab before any pin update", async () => {
+  const grouped = { ...tabExpectation, group_id: 9 };
+  const { chrome, calls } = makeChrome({ tabs: [tab(grouped)] });
+  const response = await handleRequestFrame(request({ op: "set_pinned", tab: grouped, pinned: true }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+});
+
+test("set_pinned_batch reports a partial unpin with verified and failed IDs", async () => {
+  const first = { ...tabExpectation, pinned: true };
+  const second = { ...tabExpectation, id: "9", title: "Mail", url: "https://mail.example.test/", pinned: true };
+  const { chrome } = makeChrome({
+    tabs: [tab(first), tab(second)],
+    behavior: { pinFailId: 9 },
+  });
+  const response = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [first, second],
+    pinned: false,
+  }), chrome);
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "partial_unpin");
+  assert.match(response.error.message, /verified_changed_ids=\["8"\]/);
+  assert.match(response.error.message, /failed_tab_id='9'/);
+  assert.match(response.error.message, /requested_pinned=false/);
+  assert.match(response.error.message, /may have changed/);
+  assert.match(response.error.message, /Re-inspect every requested tab/);
 });
 
 test("set_group verifies tab and group readback before reporting success", async () => {
