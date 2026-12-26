@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.28 - 2026-12-26
 
 - Apply the selected Fast 768px screen mode to local Ollama turns, including the user's saved Qwen setup.
 
