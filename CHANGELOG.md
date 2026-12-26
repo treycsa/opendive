@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.26 - 2026-12-26
 
 - Diagnose quiet microphone streams with the selected device, input format, and aggregate callback/sample counts. Audio samples are not written to the log.
 
