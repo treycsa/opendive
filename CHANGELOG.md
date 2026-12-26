@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- Shows read-only health for the local AgentBus gateway in Settings; it does not claim or submit tasks.
-- Keeps **M** available for typing while making it a panel-scoped mute shortcut; retains **Backslash** as the global fallback.
+## 0.1.14 - 2026-12-26
+
+- Shows read-only health for the local AgentBus gateway in Settings, without claiming or submitting tasks.
+- Makes **M** mute only while the OpenDive panel is focused and no text field is active; retains **Backslash** as the global fallback.
 
 ## 0.1.13 - 2026-12-25
 
