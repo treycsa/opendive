@@ -826,16 +826,21 @@ impl Panel {
                     self.levels.drain(..over);
                 }
             }
-            Progress::NoSound => {
+            Progress::NoSound { callbacks, nonzero_values } => {
                 if self.voice != Voice::Off {
-                    self.error = if self.mac {
-                        "No input from the microphone for 5 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
+                    let sound_path = if self.mac {
+                        "System Settings › Sound › Input"
                     } else {
-                        "No input from the microphone for 5 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
-                    }
-                    .to_owned();
-                    self.desktop
-                        .speak("I have not received microphone audio. I am still listening. Check the selected input in Sound settings.");
+                        "Settings › System › Sound › Input"
+                    };
+                    self.error = if callbacks == 0 {
+                        format!("No microphone audio has arrived for 5 seconds. OpenDive is still listening; check that the selected microphone is awake and connected in {sound_path}.")
+                    } else if nonzero_values == 0 {
+                        format!("The selected microphone is delivering silence. OpenDive is still listening; check the headset mute and {sound_path}.")
+                    } else {
+                        format!("The selected microphone has not picked up speech for 5 seconds. OpenDive is still listening; check the input level in {sound_path}.")
+                    };
+                    self.desktop.speak("I have not received microphone audio. I am still listening. Check the headset and selected input.");
                 }
             }
             Progress::Fetching(percent) => {
