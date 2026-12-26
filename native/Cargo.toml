@@ -43,6 +43,7 @@ ureq.workspace = true
 sys-locale = "0.3"
 time = { version = "0.3", features = ["formatting"] }
 tungstenite = "0.30"
+zeroize = "1"
 # The icon in the tray, or in the menu bar on macOS, and its menu.
 tray-icon = "0.25"
 # GPUI and its components, as one kit. The default features add X11 and the web, which this app
