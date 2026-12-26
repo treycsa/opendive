@@ -583,6 +583,14 @@ impl Panel {
         self.save_voice_preferences(settings);
     }
 
+    pub fn set_allow_remote_audio(&mut self, value: bool) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.allow_remote_audio = value;
+        self.save_voice_preferences(settings);
+    }
+
     fn save_voice_preferences(&mut self, settings: VoicePreferences) {
         let result = self.desktop.save_voice_preferences(settings);
         if let Some(view) = self.settings_mut() {
@@ -793,6 +801,13 @@ impl Panel {
                 }
                 self.hear(open, &words);
             }
+            Progress::HeardAudio { words, audio } => {
+                let open = self.voice != Voice::Off;
+                if open {
+                    self.voice = Voice::Listening;
+                }
+                self.hear_audio(open, &words, Some(audio));
+            }
             Progress::LocalNote(text) => self.entries.push(Entry::Note { text, about: None }),
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {
@@ -863,6 +878,10 @@ impl Panel {
     /// What was said goes where the same words would go from the box, with nothing pressed: to the
     /// goal being worked on, or else as a new goal. Where neither can take them, they are written down.
     fn hear(&mut self, open: bool, words: &str) {
+        self.hear_audio(open, words, None);
+    }
+
+    fn hear_audio(&mut self, open: bool, words: &str, audio: Option<crate::desktop::Sound>) {
         if !open || words.is_empty() {
             return;
         }
@@ -927,7 +946,7 @@ impl Panel {
             });
             self.desktop.speak(reply);
         } else {
-            self.run(words);
+            self.run_audio(words, audio);
         }
     }
 
@@ -1334,6 +1353,10 @@ impl Panel {
     // How.
 
     fn run(&mut self, sent: &str) {
+        self.run_audio(sent, None);
+    }
+
+    fn run_audio(&mut self, sent: &str, audio: Option<crate::desktop::Sound>) {
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         if sent.is_empty() {
@@ -1345,7 +1368,11 @@ impl Panel {
         self.last_spot = None;
         self.cost_goal = Spent::default();
         self.spent = Spent::default();
-        self.desktop.send(sent);
+        if let Some(audio) = audio {
+            self.desktop.send_with_audio(sent, audio);
+        } else {
+            self.desktop.send(sent);
+        }
     }
 
     /// Says more to the goal being worked on: what is written in the box, or an answer to what it asked.

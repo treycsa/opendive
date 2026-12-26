@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::agentbus::AgentBusStatus;
 pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
+pub use opendive_core::Sound;
 pub use opendive_mesh::Candidate as MeshCandidate;
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
@@ -43,6 +44,9 @@ pub struct VoicePreferences {
     pub activity: PhraseSettings,
     /// When true, recognized words go into the composer for review and editing before submission.
     pub review_transcript: bool,
+    /// Explicit permission to send microphone audio or transcripts to a remote speech service.
+    /// False keeps transcription on this computer and never sends the raw phrase to Realtime.
+    pub allow_remote_audio: bool,
 }
 
 /// The setup saved in the app. The key itself never comes back: only how it ends, or nothing for
@@ -172,6 +176,12 @@ pub enum Progress {
     Writing,
     /// What was said, written down. Empty when no words were in it.
     Heard(String),
+    /// A locally transcribed phrase and its audio, only emitted after explicit remote-audio consent
+    /// when the selected model is OpenAI Realtime.
+    HeardAudio {
+        words: String,
+        audio: Sound,
+    },
     /// A local-only cancellation recognized while speech output was playing.
     VoiceStop,
     LocalNote(String),
@@ -292,6 +302,11 @@ pub trait Desktop {
     /// Sends what was written: a command, or a goal in plain words for the model. What happens on
     /// the way comes as [`Message::Progress`], and the end as [`Message::Sent`].
     fn send(&self, line: &str);
+    /// Sends a finalized microphone phrase with its text. The default preserves text-only desktop
+    /// implementations and test doubles.
+    fn send_with_audio(&self, line: &str, _audio: Sound) {
+        self.send(line);
+    }
     /// Says more to the goal being worked on. False when no goal is: the words went nowhere.
     fn steer(&self, line: &str) -> bool;
     /// Says yes to the one risky step that was asked about with this number.
