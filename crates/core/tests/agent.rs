@@ -107,6 +107,31 @@ fn in_drive_each_turn_is_carried_out_and_the_screen_is_looked_at_again() {
 }
 
 #[test]
+fn a_chrome_pin_is_not_reported_done_from_the_same_reply_that_clicked_pin() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let model = FakeModel::replying([
+        "click 100 200\ndone \"Pinned the requested tab.\"",
+        "done \"Pinned the requested tab.\"",
+    ]);
+    let goal = "pin the open Chrome tab at https://example.test";
+    let mut agent = agent(&model);
+    let mut session = session(&screen, &input, Mode::Drive);
+    let mut events = Vec::new();
+
+    let ending = agent.run(&mut session, goal, |event| keep(&mut events, event));
+
+    assert_eq!(
+        ending,
+        Ok(Ending::Done {
+            summary: "Pinned the requested tab.".into()
+        })
+    );
+    assert_eq!(model.asked().len(), 2, "the result must be seen on a later turn");
+    assert_eq!(model.asked()[0].goal, goal);
+    assert_eq!(model.asked()[1].past[0].results, ["click 100 200 (carried out)"]);
+}
+
+#[test]
 fn the_model_is_given_the_goal_the_picture_and_what_came_of_earlier_turns() {
     let model = FakeModel::replying(["click 100 200\nwait 50", "done \"Finished.\""]);
 
