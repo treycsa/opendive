@@ -924,7 +924,9 @@ impl Desk {
             Some(settings) if settings.provider == Provider::ChatGpt => {
                 Box::new(CodexModel::installed(settings.model).with_stop(self.stop.clone()))
             }
-            Some(settings) if settings.provider == Provider::Ollama => Box::new(OllamaModel::installed(settings.model.unwrap_or_default())),
+            Some(settings) if settings.provider == Provider::Ollama => Box::new(
+                OllamaModel::installed(settings.model.unwrap_or_default()).with_vision_mode(settings.vision_mode),
+            ),
             saved => {
                 let config = config(saved.as_ref()).map_err(|missing| {
                     log::write(&format!("no goal was started: {}", words::reason(&missing)));

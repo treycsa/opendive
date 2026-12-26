@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.28 - 2026-12-26
+
+- Apply the selected Fast 768px screen mode to local Ollama turns, including the user's saved Qwen setup.
+
 ## 0.1.27 - 2026-12-26
 
 - Stream local Ollama answers into the panel as they arrive and stop on the first complete action. Limit each local turn to 64 output tokens so small local models do not spend minutes writing a single answer.

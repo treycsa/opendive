@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{picture, sightless};
 use crate::codex::Offered;
+use crate::settings::VisionMode;
 use crate::transport::{Answer, HttpTransport, JSON, Transport};
 
 /// Where Ollama listens unless it is told otherwise.
@@ -101,6 +102,7 @@ fn reads_pictures(transport: &impl Transport, name: &str) -> bool {
 pub struct OllamaModel<T = HttpTransport> {
     model: String,
     transport: T,
+    vision_mode: VisionMode,
 }
 
 impl OllamaModel<HttpTransport> {
@@ -112,11 +114,24 @@ impl OllamaModel<HttpTransport> {
 
 impl<T: Transport> OllamaModel<T> {
     pub fn new(model: String, transport: T) -> Self {
-        Self { model, transport }
+        Self {
+            model,
+            transport,
+            vision_mode: VisionMode::Detailed,
+        }
+    }
+
+    pub fn with_vision_mode(mut self, vision_mode: VisionMode) -> Self {
+        self.vision_mode = vision_mode;
+        self
     }
 }
 
 impl<T: Transport> Model for OllamaModel<T> {
+    fn frame_width(&self) -> u32 {
+        self.vision_mode.frame_width()
+    }
+
     fn next(&mut self, ask: &Ask<'_>) -> Result<String, ModelError> {
         let body = json!({
             "model": self.model,

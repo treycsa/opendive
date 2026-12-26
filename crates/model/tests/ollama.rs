@@ -2,7 +2,7 @@ use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Size};
 use opendive_model::codex::Offered;
 use opendive_model::fakes::FakeTransport;
 use opendive_model::ollama::{OllamaModel, State, state_of};
-use opendive_model::{Answer, Transport};
+use opendive_model::{Answer, Transport, VisionMode};
 use serde_json::json;
 
 fn ok(body: &str) -> Result<Answer, String> {
@@ -153,6 +153,13 @@ fn a_goal_is_asked_with_the_picture_and_without_thinking_first() {
     assert!(text.contains("#3 button"));
     // "/9j/" is how every JPEG starts once it is written in base64.
     assert!(question["images"][0].as_str().unwrap().starts_with("/9j/"));
+}
+
+#[test]
+fn the_fast_vision_setting_uses_a_768_pixel_frame_for_local_ollama() {
+    let model = OllamaModel::new("sees:4b".into(), FakeTransport::answering(200, "")).with_vision_mode(VisionMode::Fast);
+
+    assert_eq!(model.frame_width(), 768);
 }
 
 #[test]
