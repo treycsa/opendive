@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -46,9 +46,6 @@ const COMES_BACK: usize = 8;
 /// How far the pointer may be from where the run left it, in the display's units, and still be
 /// taken as not moved. A mouse lying still can shiver by a unit or two.
 const SHIVER: i32 = 3;
-
-/// How often a streamed answer checks whether the desktop has changed since its picture was taken.
-const SCREEN_CHECK: Duration = Duration::from_millis(500);
 
 /// A way to stop a run from somewhere else, such as a button. A clone stops the same run.
 #[derive(Debug, Clone, Default)]
@@ -318,11 +315,11 @@ impl<M: Model> Agent<M> {
                 controls: &controls,
                 past: &past,
             };
-            // If the person takes the mouse or the desktop changes while the model answers, stop
-            // that reply and ask again from a fresh picture. Its old picture is no longer current.
+            // Taking the mouse cancels the reply so the person regains control. A changed screen
+            // is checked after generation. Cancelling for animated pixels repeatedly reloads the
+            // model and can leave a voice request waiting for tens of seconds.
             let cursor_at = session.pointer().ok();
             let mut mouse_moved = false;
-            let mut screen_changed = false;
             let stop = self.stop.clone();
             let mut streamed = String::new();
             let wait_for_completion = self.model.needs_completed_reply();
@@ -334,7 +331,6 @@ impl<M: Model> Agent<M> {
             // the command undone and carries them into the next turn.
             let saw_delta = Cell::new(false);
             // Check immediately before the request starts, then at most twice a second while it streams.
-            let mut checked_screen = Instant::now() - SCREEN_CHECK;
             let mut should_stop = || {
                 if stop.asked() {
                     return true;
@@ -344,14 +340,8 @@ impl<M: Model> Agent<M> {
                 {
                     mouse_moved |= now.x.abs_diff(before.x) > SHIVER as u32 || now.y.abs_diff(before.y) > SHIVER as u32;
                 }
-                if !screen_changed && checked_screen.elapsed() >= SCREEN_CHECK {
-                    checked_screen = Instant::now();
-                    if let Ok(current) = session.peek(FRAME_WIDTH) {
-                        screen_changed = frame_changed(&picture, &current);
-                    }
-                }
                 redirected |= saw_delta.get() && self.said.has_words();
-                mouse_moved || screen_changed || command_ready.get() || redirected
+                mouse_moved || command_ready.get() || redirected
             };
             let reply = self.model.next_stream_until(
                 &ask,
@@ -384,7 +374,7 @@ impl<M: Model> Agent<M> {
             if self.stop.asked() {
                 return Ok(Ending::Stopped);
             }
-            if mouse_moved || screen_changed {
+            if mouse_moved {
                 on(Event::Retrying);
                 if mouse_moved {
                     if left.is_none() {
@@ -405,7 +395,7 @@ impl<M: Model> Agent<M> {
                     continue;
                 }
             }
-            if mouse_moved || screen_changed {
+            if mouse_moved {
                 continue;
             }
             // The first full command line is enough to start the existing gated action path.

@@ -73,8 +73,8 @@ fn in_dry_run_the_first_turn_is_shown_and_nothing_is_touched() {
         ]
     );
     assert_eq!(input.sent(), []);
-    // The look before the ask, and the screen-change check while the model is asked.
-    assert_eq!(screen.captures(), 2);
+    // The look before the ask. Screen checks happen after the reply arrives.
+    assert_eq!(screen.captures(), 1);
     assert_eq!(model.asked().len(), 1);
 }
 
@@ -99,9 +99,8 @@ fn in_drive_each_turn_is_carried_out_and_the_screen_is_looked_at_again() {
             Sent::Text("hello".into())
         ]
     );
-    // Each turn: the look before the ask, the screen-change check while it is asked, and the
-    // check before the command is carried out.
-    assert_eq!(screen.captures(), 9);
+    // Each turn: look before asking and check before carrying out a command.
+    assert_eq!(screen.captures(), 6);
     assert_eq!(events.iter().filter(|event| event.starts_with("asking")).count(), 3);
     assert_eq!(events.last().unwrap(), "step done \"Typed hello.\"");
 }
@@ -204,7 +203,7 @@ fn done_written_before_the_result_could_be_seen_is_passed_over() {
             summary: "The page is open.".into()
         })
     );
-    assert_eq!(screen.captures(), 6);
+    assert_eq!(screen.captures(), 4);
     assert_eq!(model.asked()[1].past[0].results, ["click 4 4 (carried out)"]);
 }
 
@@ -549,7 +548,7 @@ fn it_waits_while_the_person_has_the_mouse_and_then_looks_again() {
     );
     // A second of the pointer lying still, and then the usual wait for the screen.
     assert_eq!(*waits.lock().unwrap(), [vec![GLANCE; AT_REST], vec![SETTLE]].concat());
-    assert_eq!(screen.captures(), 6);
+    assert_eq!(screen.captures(), 4);
     assert_eq!(
         model.asked()[1].past[0].results,
         [
