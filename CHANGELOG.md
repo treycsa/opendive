@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.32 - 2026-12-26
+
+- Clarify broad Chrome bookmark organization and the meaning of unpinning a tab group: keep the group and unpin its pinned member tabs.
+- Use Chrome's bookmark manager shortcut on each desktop platform, ask before guessing an organization scheme, and require visible checks for every changed entry.
+- Chrome browser state is still inferred from screenshots and UI Automation; direct extension-based state and readback are not included.
+
 ## 0.1.31 - 2026-12-26
 
 - Improve Chrome bookmark moves and tab pin/group tasks with exact identity checks and fresh-screen verification; final state is still model-judged through screenshots.
