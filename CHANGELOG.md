@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Reject ordinary tab unpin requests unless the exact tab is currently pinned and ungrouped; keep saved-group chip unpinning on its separate visual flow.
+
 ## 0.1.35 - 2026-12-26
 
 - Match Qwen vision's normalized 0–1000 coordinates so clicks land on the intended screen locations, including Fast 768px frames.

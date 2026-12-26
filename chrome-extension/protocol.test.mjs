@@ -500,6 +500,66 @@ test("set_pinned refuses a grouped live tab before any pin update", async () => 
   assert.deepEqual(calls.tabUpdates, []);
 });
 
+test("set_pinned rejects unpinning an already unpinned or grouped tab", async () => {
+  const { chrome, calls } = makeChrome({ tabs: [tab()] });
+  const alreadyUnpinned = await handleRequestFrame(request({ op: "set_pinned", tab: tabExpectation, pinned: false }), chrome);
+  assert.equal(alreadyUnpinned.ok, false);
+  assert.equal(alreadyUnpinned.error.code, "unpin_target_conflict");
+
+  const grouped = { ...tabExpectation, group_id: 9 };
+  const groupedResult = await handleRequestFrame(request({ op: "set_pinned", tab: grouped, pinned: false }), chrome);
+  assert.equal(groupedResult.ok, false);
+  assert.equal(groupedResult.error.code, "unpin_target_conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+});
+
+test("set_pinned unpins an exact currently pinned ungrouped tab", async () => {
+  const pinned = { ...tabExpectation, pinned: true };
+  const { chrome, calls } = makeChrome({ tabs: [tab(pinned)] });
+  const response = await handleRequestFrame(request({ op: "set_pinned", tab: pinned, pinned: false }), chrome);
+  assert.equal(response.ok, true);
+  assert.equal(response.data.entity.tab.pinned, false);
+  assert.equal(calls.tabUpdates.length, 1);
+});
+
+test("set_pinned_batch rejects an already unpinned or grouped member before any update", async () => {
+  const first = { ...tabExpectation, pinned: true };
+  const alreadyUnpinned = { ...tabExpectation, id: "9", title: "Mail", url: "https://mail.example.test/" };
+  const { chrome, calls } = makeChrome({ tabs: [tab(first), tab(alreadyUnpinned)] });
+  const stale = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [first, alreadyUnpinned],
+    pinned: false,
+  }), chrome);
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, "unpin_target_conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+
+  const grouped = { ...alreadyUnpinned, pinned: false, group_id: 9 };
+  const groupedResult = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [first, grouped],
+    pinned: false,
+  }), chrome);
+  assert.equal(groupedResult.ok, false);
+  assert.equal(groupedResult.error.code, "unpin_target_conflict");
+  assert.deepEqual(calls.tabUpdates, []);
+});
+
+test("set_pinned_batch unpins only exact pinned ungrouped tabs", async () => {
+  const first = { ...tabExpectation, pinned: true };
+  const second = { ...first, id: "9", title: "Mail", url: "https://mail.example.test/" };
+  const { chrome, calls } = makeChrome({ tabs: [tab(first), tab(second)] });
+  const response = await handleRequestFrame(request({
+    op: "set_pinned_batch",
+    tabs: [first, second],
+    pinned: false,
+  }), chrome);
+  assert.equal(response.ok, true);
+  assert.deepEqual(response.data.entity.tabs.map((item) => item.pinned), [false, false]);
+  assert.equal(calls.tabUpdates.length, 2);
+});
+
 test("set_pinned_batch reports a partial unpin with verified and failed IDs", async () => {
   const first = { ...tabExpectation, pinned: true };
   const second = { ...tabExpectation, id: "9", title: "Mail", url: "https://mail.example.test/", pinned: true };
