@@ -6530,6 +6530,7 @@ dependencies = [
  "tray-icon",
  "tungstenite",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

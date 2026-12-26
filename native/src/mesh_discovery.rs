@@ -45,6 +45,42 @@ pub struct DiscoveredPeer {
     pub addresses: Vec<IpAddr>,
 }
 
+/// Validated local Tailscale identity and its filtered connection address hints.
+///
+/// These values identify a tailnet node only. They do not authorize a mesh pairing or capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTailnetIdentity {
+    pub id: TailnetNodeId,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// Reads the local node identity from a Tailscale status response.
+pub fn local_identity() -> Result<Option<LocalTailnetIdentity>, String> {
+    let status_json = status_json()?;
+    local_identity_from_status(&status_json)
+}
+
+fn local_identity_from_status(status_json: &[u8]) -> Result<Option<LocalTailnetIdentity>, String> {
+    let status: TailscaleStatus =
+        serde_json::from_slice(status_json).map_err(|_| "Tailscale returned an unreadable status response.".to_owned())?;
+    let Some(peer) = status.local else {
+        return Ok(None);
+    };
+    let Some(id) = peer.id else {
+        return Ok(None);
+    };
+    let id = TailnetNodeId::new(id).map_err(|_| "Tailscale returned an invalid local identity.".to_owned())?;
+    let mut addresses: Vec<_> = peer
+        .tailscale_ips
+        .into_iter()
+        .filter_map(|address| address.parse::<IpAddr>().ok())
+        .filter(|address| is_tailscale_address(*address))
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(Some(LocalTailnetIdentity { id, addresses }))
+}
+
 pub fn discover() -> Result<Vec<Candidate>, String> {
     Ok(discover_with_addresses()?.into_iter().map(|peer| peer.candidate).collect())
 }
@@ -233,4 +269,43 @@ fn tailscale_json(arguments: &[&str]) -> Result<Vec<u8>, String> {
         return Err("Tailscale status is unavailable. Check that Tailscale is running and try again.".to_owned());
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::local_identity_from_status;
+
+    #[test]
+    fn local_identity_keeps_only_unique_tailscale_addresses() {
+        let status = br#"{
+            "Self": {
+                "ID": "node-local",
+                "TailscaleIPs": ["100.89.114.31", "100.89.114.31", "fd7a:115c:a1e0::1", "192.168.1.5", "bad"]
+            },
+            "Peer": {}
+        }"#;
+
+        let identity = local_identity_from_status(status).expect("valid status").expect("local node");
+        assert_eq!(identity.id.as_str(), "node-local");
+        assert_eq!(
+            identity.addresses,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(100, 89, 114, 31)),
+                IpAddr::V6("fd7a:115c:a1e0::1".parse::<Ipv6Addr>().expect("valid Tailscale IPv6")),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_identity_is_absent_when_tailscale_has_no_self_entry() {
+        assert!(local_identity_from_status(br#"{"Peer":{}}"#).expect("valid status").is_none());
+    }
+
+    #[test]
+    fn malformed_local_identity_is_rejected() {
+        let status = br#"{"Self":{"ID":"bad\nidentity","TailscaleIPs":["100.64.0.1"]}}"#;
+        assert!(local_identity_from_status(status).is_err());
+    }
 }
