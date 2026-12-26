@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use opendive_core::executor::{MAX_WAIT, OPEN_GLANCE, OPEN_LIMIT};
 use opendive_core::fakes::{FakeInput, FakeLauncher, Sent};
+#[cfg(feature = "chrome-companion")]
+use opendive_core::{BrowserCommand, BrowserData, BrowserError, BrowserReply, BrowserRequest, BrowserSnapshot, BrowserTransport};
 use opendive_core::{Button, Command, DesktopError, Display, Error, Executor, FrameMap, Key, Mode, Point, Size, Thing};
 
 /// A 960×540 frame of a 1920×1080 display.
@@ -24,6 +26,167 @@ fn driving(input: &FakeInput) -> Executor<FakeInput> {
     let mut executor = Executor::new(input.clone());
     executor.set_mode(Mode::Drive);
     executor
+}
+
+#[cfg(feature = "chrome-companion")]
+#[derive(Clone)]
+struct StaticBrowserTransport(BrowserReply);
+
+#[cfg(feature = "chrome-companion")]
+impl BrowserTransport for StaticBrowserTransport {
+    fn send(&mut self, request: BrowserRequest) -> Result<BrowserReply, String> {
+        let mut reply = self.0.clone();
+        reply.request_id = request.request_id;
+        Ok(reply)
+    }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn chrome_executor_returns_structured_inspection_and_errors() {
+    let success = BrowserReply {
+        version: 1,
+        request_id: String::new(),
+        ok: true,
+        data: Some(BrowserData::Inspection {
+            snapshot: BrowserSnapshot {
+                window_id: Some(4),
+                tabs: vec![],
+                groups: vec![],
+                bookmarks: vec![],
+                folders: vec![],
+                truncated: false,
+            },
+        }),
+        error: None,
+    };
+    let mut executor = driving(&FakeInput::new()).with_browser_transport(StaticBrowserTransport(success));
+    let command: Command = r#"chrome {"op":"inspect","query":{"tabs":"docs"}}"#.parse().unwrap();
+    let step = executor.run(&command, None).unwrap();
+    assert!(step.performed);
+    let result: BrowserReply = serde_json::from_str(step.result.as_deref().unwrap()).unwrap();
+    assert!(result.ok);
+    assert!(result.request_id.starts_with("opendive-"));
+    assert!(!serde_json::to_string(&step).unwrap().contains("\"result\""));
+
+    let failure = BrowserReply {
+        version: 1,
+        request_id: String::new(),
+        ok: false,
+        data: None,
+        error: Some(BrowserError::new("stale_tab", "The tab changed.")),
+    };
+    let mut executor = driving(&FakeInput::new()).with_browser_transport(StaticBrowserTransport(failure));
+    let step = executor.run(&command, None).unwrap();
+    assert!(!step.performed);
+    let result: BrowserReply = serde_json::from_str(step.result.as_deref().unwrap()).unwrap();
+    assert!(!result.ok);
+    assert_eq!(result.error.unwrap().code, "stale_tab");
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn chrome_mutations_are_approved_and_oversized_replies_become_clear_errors() {
+    use opendive_core::{BookmarkExpectation, FolderExpectation};
+
+    let command = Command::Chrome {
+        command: BrowserCommand::MoveBookmark {
+            bookmark: BookmarkExpectation {
+                id: "2".into(),
+                title: "Guide".into(),
+                url: "https://example.test".into(),
+                parent_id: "1".into(),
+            },
+            destination: FolderExpectation {
+                id: "4".into(),
+                title: "Work".into(),
+                parent_id: Some("1".into()),
+                path: "Root/Work".into(),
+            },
+        },
+    };
+    let mut executor = driving(&FakeInput::new());
+    assert!(executor.weigh(&command, None).unwrap().is_some());
+    let folder = opendive_core::FolderExpectation {
+        id: "1".into(),
+        title: "Bookmarks bar".into(),
+        parent_id: None,
+        path: "Bookmarks bar".into(),
+    };
+    for command in [
+        Command::Chrome {
+            command: BrowserCommand::CreateFolder {
+                parent: folder.clone(),
+                title: "Work".into(),
+            },
+        },
+        Command::Chrome {
+            command: BrowserCommand::RenameFolder {
+                folder: folder.clone(),
+                title: "Projects".into(),
+            },
+        },
+    ] {
+        assert!(executor.weigh(&command, None).unwrap().is_some());
+    }
+    let batch_pin = Command::Chrome {
+        command: BrowserCommand::SetPinnedBatch {
+            tabs: vec![
+                opendive_core::TabExpectation {
+                    id: "3".into(),
+                    title: "Docs".into(),
+                    url: "https://example.test/docs".into(),
+                    window_id: 1,
+                    pinned: true,
+                    group_id: 2,
+                },
+                opendive_core::TabExpectation {
+                    id: "4".into(),
+                    title: "Guide".into(),
+                    url: "https://example.test/guide".into(),
+                    window_id: 1,
+                    pinned: true,
+                    group_id: 2,
+                },
+            ],
+            pinned: false,
+        },
+    };
+    let approval = executor.weigh(&batch_pin, None).unwrap().unwrap();
+    assert!(approval.question.contains("2 Chrome tabs"));
+
+    let long_title = "x".repeat(8_000);
+    let large = BrowserReply {
+        version: 1,
+        request_id: String::new(),
+        ok: true,
+        data: Some(BrowserData::Inspection {
+            snapshot: BrowserSnapshot {
+                window_id: Some(4),
+                tabs: vec![],
+                groups: vec![],
+                bookmarks: (0..20)
+                    .map(|id| opendive_core::BookmarkRecord {
+                        id: id.to_string(),
+                        title: long_title.clone(),
+                        url: "https://example.test".into(),
+                        parent_id: "1".into(),
+                        path: "Bookmarks bar/Work".into(),
+                    })
+                    .collect(),
+                folders: vec![],
+                truncated: false,
+            },
+        }),
+        error: None,
+    };
+    let mut executor = driving(&FakeInput::new()).with_browser_transport(StaticBrowserTransport(large));
+    let inspect: Command = r#"chrome {"op":"inspect","query":{"tabs":"docs"}}"#.parse().unwrap();
+    let step = executor.run(&inspect, None).unwrap();
+    assert!(step.performed);
+    let result: BrowserReply = serde_json::from_str(step.result.as_deref().unwrap()).unwrap();
+    assert_eq!(result.error.unwrap().code, "frame_too_large");
+    assert!(step.result.unwrap().len() <= opendive_core::browser::MAX_BROWSER_RESULT_BYTES);
 }
 
 #[test]

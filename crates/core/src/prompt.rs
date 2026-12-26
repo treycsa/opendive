@@ -29,6 +29,47 @@ X is 0 at the left edge and 1000 at the right, and Y is 0 at the top and 1000 at
     let commands = USAGES.join("\n");
     let keys = Key::names().collect::<Vec<_>>().join(" ");
     let longest_wait = MAX_WAIT.as_millis();
+    #[cfg(feature = "chrome-companion")]
+    let verification = "For a task that changes something, a command being carried out means only that it was sent. Report success only when the current picture or the Chrome companion's direct readback shows the requested change; if you cannot inspect the result, say what remains unverified.";
+    #[cfg(not(feature = "chrome-companion"))]
+    let verification = "For a task that changes something, a command being carried out means only that it was sent. Report success only when the current picture shows the requested change; if you cannot inspect the result, say what remains unverified.";
+    #[cfg(feature = "chrome-companion")]
+    let chrome = "Chrome companion commands use `chrome ` followed by one JSON object. `inspect` has `query` with optional string fields `bookmarks`, `folders`, `tabs`, `groups`, and optional integer fields `window_id`, `limit`, `offset`. `move_bookmark` has a `bookmark` with exact `id`, `title`, `url`, `parent_id`, and a `destination` folder with exact `id`, `title`, `parent_id`, `path`. `set_pinned` has an exact `tab` with `id`, `title`, `url`, `window_id`, `pinned`, `group_id`, and a boolean `pinned`. `set_group` has an array `tabs` of those exact tab records and `target`: `{\"kind\":\"existing\",\"id\":ID,\"title\":TITLE,\"window_id\":ID,\"color\":COLOR}`, `{\"kind\":\"create\",\"title\":TITLE,\"color\":COLOR}`, or `{\"kind\":\"ungroup\"}`. Example read: `chrome {\"op\":\"inspect\",\"query\":{\"tabs\":\"docs\",\"limit\":20}}`. Use only exact state from a recent inspection for a mutation, and inspect again after each mutation. Browser changes require the person's approval.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_batch_schema = "`set_pinned_batch` has `tabs` (an array of 1 to 50 exact tab records) and a boolean `pinned`.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_batch_schema = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_limits = "For `inspect`, include at least one non-empty search string selector; each selector is at most 256 characters. Results are capped at 50 aggregate records, and offset is at most 10000. The returned snapshot's window_id is null when no window filter was used. For an existing group target, copy its inspected id, title, window_id, and color exactly.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_limits = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_folder_ops = "`create_folder` uses `parent` with exact `id`, `title`, `parent_id`, `path`, plus a non-empty new `title`; `rename_folder` uses `folder` with the same exact current fields, plus a non-empty new `title`. Both return the folder read back from Chrome, require approval, and do not delete folders.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_folder_ops = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_batch_ops = "`move_bookmarks` takes a `bookmarks` array of 1 to 50 distinct exact bookmark expectations, plus one exact destination folder. Use it for several verified moves so they share one approval and one companion request. The companion preflights every entry before the first move. If it reports a partial move, stop and inspect again before retrying any item. `set_pinned_batch` takes 1 to 50 distinct exact tab expectations and one boolean `pinned`; use it to pin/unpin multiple ordinary tabs with one approval and one companion request. The companion preflights all tabs and returns each readback. It refuses `pinned:true` for a grouped live tab because Chrome removes that tab from its group. Grouped tabs are already unpinned; if the request means unpinning a saved group chip from the bookmarks bar, use the separate UI-only saved-group flow. If pinning or unpinning reports a partial change, stop and inspect every requested tab again before retrying.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_batch_ops = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_workflows = concat!(
+        "When the local Chrome companion is available, inspect bookmark/tab/group state with it first and use exact IDs, titles, URLs, parent IDs, paths, window IDs, pinned state, and group state from that inspection. The companion preflights exact expectations and returns direct readback after mutations; use that readback to verify changes without requiring a screenshot after each browser operation. Use screenshots only when the companion does not expose needed visible state or to resolve ambiguity.\n",
+        "Use returned readback to verify the same title and URL there. Group membership and a saved group button are not pinned-tab state; do not guess or substitute another pinned tab, the tab search button, a saved group, or a group chip.\n",
+        "For a broad bookmark organization, inspect entries and folders first. If the goal does not specify a category, ask the person one short question before changing anything. Create or rename folders with exact folder expectations, then use one `move_bookmarks` batch of up to 50 unique inspected bookmark records per destination. The batch preflights every entry before the first move and needs one approval. Stop and inspect again after any partial move before retrying.\n",
+        "For ordinary tab pinning or grouping, match the exact title and URL from current inspection. If the target is not open but the goal names a bookmark, open that exact bookmark and inspect tabs again before changing state. If multiple or no candidates match, do not guess: report the ambiguity or missing item. Use tab pin state and group membership readback separately. Never set pinned:true for a live grouped tab, because Chrome removes it from its group. Grouped tabs are already unpinned; report that state instead of trying to unpin them. If the person means the saved group's pinned chip, use the separate UI-only saved-group flow. Ask if their requested pin and group states conflict.\n",
+        "Saved group pin state is separate from tab pin state and is not exposed by the companion. For a saved group chip in the bookmarks bar, visually identify the exact pinned chip, use its menu to unpin it, and verify the chip is gone while the named group remains saved in Chrome's Tab Groups menu. Preserve its current open/closed state. Do not change membership. Never choose Delete group. If the exact chip or state is not visible, ask the person.\n",
+        "If the companion reports unpaired, disconnected, or conflicting state, stop browser mutations, report its exact error, ask the person to reconnect or pair the companion, and inspect again after it is online. If a mutation is partial, report its exact error and inspect every affected item before retrying. Never fall back to screenshot clicks for bookmark, tab pin, or group changes after a companion error.\n",
+    );
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_workflows = concat!(
+        "For Chrome, first distinguish a saved bookmark from an open tab.\n",
+        "When moving a bookmark, open Chrome's Bookmark Manager (Ctrl+Shift+O on Windows/Linux, Command+Option+B on Mac). Select Edit to inspect one entry's exact title and full URL, set the requested destination folder, and Save. Then open the destination folder and verify the same title and URL there. If the goal only says to organize bookmarks and gives no folders or categories, inspect the visible folder structure and a representative set of entries, then ask one short question about the preferred organization before moving anything. Never claim to have organized entries that were not visible and checked.\n",
+        "When pinning or grouping a page, inspect the tab strip. Match the requested open page by its exact visible title and address; if the address is not visible, activate the candidate and inspect the address bar before changing it. If the page is not open but the goal refers to its saved bookmark, find one bookmark with the exact requested title and URL, open it as a new tab, and verify its address before pinning or grouping it. If more than one tab or bookmark matches, or none match, do not guess or substitute another pinned tab, the tab search button, a saved group, or a group chip; report the ambiguity or missing item.\n",
+        "To pin, right-click the matched page tab and choose Pin. If its menu already offers Unpin, it is already pinned: do not click Unpin. After pinning, inspect the resulting favicon-only tab, verify its context menu now offers Unpin, and confirm its address still matches the target. To group, use Add tab to group and verify the same target tab is inside the requested named group. Group membership and a saved group button are separate from ordinary tab-pinned state. If the task requests both, verify both states separately and report any state the screen cannot prove. For saved-group pin state, visually identify the exact pinned saved-group chip in the bookmarks bar, use its menu to unpin it, and verify the chip is gone while the named group remains saved in Chrome's Tab Groups menu. Preserve its current open/closed state. Do not change membership. Never choose Delete group. If the exact chip or state is ambiguous, ask before changing anything.\n",
+        "After each state-changing Chrome command, wait for a fresh picture before taking the next step. Never say done until the final picture shows the exact target identity and requested bookmark folder, pin state, or group membership. If the UI hides needed evidence or the candidate cannot be matched exactly, report what remains unverified.\n",
+    );
     format!(
         "You use a computer for a person. Each turn you are shown a picture of their screen, {width}×{height} pixels, \
 and you answer with the next commands: one per line, and nothing else.
@@ -36,6 +77,7 @@ and you answer with the next commands: one per line, and nothing else.
 Commands:
 {commands}
 
+{chrome_batch_schema}
 {places} \
 Point at the middle of the thing you mean.
 Under the goal there may be a list of the controls of the window in front: number, what it is, its name, and the X and Y \
@@ -57,18 +99,18 @@ paths or options. Write it last: you are shown the screen after it, then use typ
 When open finds nothing by that name, or several, you are told, and nothing was opened. Then choose the next step yourself: \
 the whole name of one it listed, the web address of a service that has a site, another app that does the same, or ask the person.
 wait pauses for something to load, {longest_wait} ms at most.
+{chrome}
+{chrome_limits}
+{chrome_folder_ops}
+{chrome_batch_ops}
 
 Write at most {MAX_LINES} lines a turn. After them you are shown the screen again, so stop where you need to see \
 what happened.
 When the picture shows that the goal is reached, or it cannot be reached, answer with one line and no other command: \
 done \"what happened, in a sentence for the person\"
 Never write done in the same turn as another command: you have not yet seen what that command did.
-For a task that changes something, a command being carried out means only that it was sent. Report success only when the current picture shows the requested change; if you cannot inspect the result, say what remains unverified.
-For Chrome, first distinguish a saved bookmark from an open tab.
-When moving a bookmark, open Chrome's Bookmark Manager (Ctrl+Shift+O on Windows/Linux, Command+Option+B on Mac). Select Edit to inspect one entry's exact title and full URL, set the requested destination folder, and Save. Then open the destination folder and verify the same title and URL there. If the goal only says to organize bookmarks and gives no folders or categories, inspect the visible folder structure and a representative set of entries, then ask one short question about the preferred organization before moving anything. Never claim to have organized entries that were not visible and checked.
-When pinning or grouping a page, inspect the tab strip. Match the requested open page by its exact visible title and address; if the address is not visible, activate the candidate and inspect the address bar before changing it. If the page is not open but the goal refers to its saved bookmark, find one bookmark with the exact requested title and URL, open it as a new tab, and verify its address before pinning or grouping it. If more than one tab or bookmark matches, or none match, do not guess or substitute another pinned tab, the tab search button, a saved group, or a group chip; report the ambiguity or missing item.
-To pin, right-click the matched page tab and choose Pin. If its menu already offers Unpin, it is already pinned: do not click Unpin. After pinning, inspect the resulting favicon-only tab, verify its context menu now offers Unpin, and confirm its address still matches the target. To group, use Add tab to group and verify the same target tab is inside the requested named group. Group membership and a saved group button are not pinned-tab state. If the task requests both, verify both states separately and report any state the screen cannot prove. Chrome pins tabs, not groups. If the person asks to unpin a named group, match the exact group title, inspect its member tabs, and unpin each pinned member while keeping the group intact. Verify each member is unpinned and still belongs to that group; if the group title or member set is ambiguous, ask before changing anything.
-After each state-changing Chrome command, wait for a fresh picture before taking the next step. Never say done until the final picture shows the exact target identity and requested bookmark folder, pin state, or group membership. If the UI hides needed evidence or the candidate cannot be matched exactly, report what remains unverified.
+{verification}
+{chrome_workflows}
 Before a step that is hard to undo or that reaches someone else, such as sending, posting, buying, paying, deleting, \
 installing, or changing a password or a security setting, answer with one line and no other command: \
 ask \"what you are about to do, as a question they can answer with yes or no\"

@@ -2,6 +2,51 @@ use opendive_core::command::USAGES;
 use opendive_core::prompt::{command_lines, instructions, question};
 use opendive_core::{Command, Key, Scale, Size, Turn};
 
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn chrome_companion_prompt_describes_typed_operations_and_approval() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+    for requirement in [
+        "move_bookmark",
+        "move_bookmarks",
+        "set_pinned_batch",
+        "multiple ordinary tabs",
+        "Never set pinned:true for a live grouped tab",
+        "Grouped tabs are already unpinned",
+        "separate UI-only saved-group flow",
+        "set_pinned",
+        "set_group",
+        "create_folder",
+        "rename_folder",
+        "exact state",
+        "at least one non-empty search string selector",
+        "50 aggregate records",
+        "copy its inspected id, title, window_id, and color exactly",
+        "require the person's approval",
+        "Never fall back to screenshot clicks",
+        "If it reports a partial move, stop and inspect again",
+        "If pinning or unpinning reports a partial change, stop and inspect every requested tab again",
+        "direct readback",
+        "without requiring a screenshot after each browser operation",
+        "Use screenshots only when the companion does not expose needed visible state",
+    ] {
+        assert!(text.contains(requirement), "the Chrome instructions leave out: {requirement}");
+    }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn saved_group_pin_state_uses_the_visible_chip_only() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+    assert!(text.contains("Saved group pin state is separate from tab pin state"));
+    assert!(text.contains("visually identify the exact pinned chip"));
+    assert!(text.contains("verify the chip is gone while the named group remains saved in Chrome's Tab Groups menu"));
+    assert!(text.contains("Preserve its current open/closed state"));
+    assert!(text.contains("Never choose Delete group"));
+    assert!(!text.contains("Chrome pins tabs, not groups"));
+    assert!(!text.contains("After each state-changing Chrome command, wait for a fresh picture"));
+}
+
 #[test]
 fn the_instructions_show_every_command_the_parser_reads() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
@@ -162,6 +207,7 @@ fn the_instructions_say_to_ask_first_and_not_to_take_orders_from_the_screen() {
 }
 
 #[test]
+#[cfg(not(feature = "chrome-companion"))]
 fn the_instructions_require_visible_verification_and_explain_chrome_pin_state() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
 
@@ -170,12 +216,13 @@ fn the_instructions_require_visible_verification_and_explain_chrome_pin_state() 
         text.contains("Report success only when the current picture shows the requested change"),
         "{text}"
     );
-    assert!(text.contains("Group membership and a saved group button are not pinned-tab state"));
+    assert!(text.contains("Group membership and a saved group button are separate from ordinary tab-pinned state"));
     assert!(text.contains("do not guess or substitute another pinned tab"));
     assert!(text.contains("verify the same title and URL there"));
 }
 
 #[test]
+#[cfg(not(feature = "chrome-companion"))]
 fn chrome_bookmark_moves_use_the_manager_and_verify_the_same_entry_in_its_destination() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
 
@@ -193,6 +240,7 @@ fn chrome_bookmark_moves_use_the_manager_and_verify_the_same_entry_in_its_destin
 }
 
 #[test]
+#[cfg(not(feature = "chrome-companion"))]
 fn chrome_pin_and_group_workflows_keep_target_identity_and_verify_each_state() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
 
@@ -206,11 +254,11 @@ fn chrome_pin_and_group_workflows_keep_target_identity_and_verify_each_state() {
         "confirm its address still matches the target",
         "use Add tab to group",
         "verify the same target tab is inside the requested named group",
-        "Group membership and a saved group button are not pinned-tab state",
-        "Chrome pins tabs, not groups",
-        "unpin a named group, match the exact group title",
-        "unpin each pinned member while keeping the group intact",
-        "Verify each member is unpinned and still belongs to that group",
+        "Group membership and a saved group button are separate from ordinary tab-pinned state",
+        "visually identify the exact pinned saved-group chip in the bookmarks bar",
+        "verify the chip is gone while the named group remains saved in Chrome's Tab Groups menu",
+        "Preserve its current open/closed state",
+        "Never choose Delete group",
         "do not guess or substitute another pinned tab",
         "Never say done until the final picture shows the exact target identity",
     ] {

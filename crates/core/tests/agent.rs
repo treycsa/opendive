@@ -7,6 +7,8 @@ use opendive_core::{
     Agent, Ask, Button, Command, DesktopError, Ending, Error, Event, Executor, Mode, Model, ModelError, Point, Said, Scale, Session, Size,
     Sound, Stop, Thing,
 };
+#[cfg(feature = "chrome-companion")]
+use opendive_core::{BrowserData, BrowserError, BrowserReply, BrowserRequest, BrowserSnapshot, BrowserTransport, TabExpectation};
 
 /// A screen the size of the picture a model is shown, so a pixel of one is a pixel of the other.
 fn screen() -> FakeScreen {
@@ -17,6 +19,107 @@ fn session(screen: &FakeScreen, input: &FakeInput, mode: Mode) -> Session<FakeSc
     let mut session = Session::new(screen.clone(), Executor::new(input.clone()).with_pause(|_| {}));
     session.set_mode(mode);
     session
+}
+
+#[cfg(feature = "chrome-companion")]
+#[derive(Clone)]
+struct InspectionTransport;
+
+#[cfg(feature = "chrome-companion")]
+impl BrowserTransport for InspectionTransport {
+    fn send(&mut self, request: BrowserRequest) -> Result<BrowserReply, String> {
+        Ok(BrowserReply {
+            version: 1,
+            request_id: request.request_id,
+            ok: true,
+            data: Some(BrowserData::Inspection {
+                snapshot: BrowserSnapshot {
+                    window_id: Some(8),
+                    tabs: vec![TabExpectation {
+                        id: "10".into(),
+                        title: "Docs".into(),
+                        url: "https://example.test/docs".into(),
+                        window_id: 8,
+                        pinned: false,
+                        group_id: -1,
+                    }],
+                    groups: vec![],
+                    bookmarks: vec![],
+                    folders: vec![],
+                    truncated: false,
+                },
+            }),
+            error: None,
+        })
+    }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn browser_inspection_result_is_in_the_next_model_turn_history() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let executor = Executor::new(input).with_pause(|_| {}).with_browser_transport(InspectionTransport);
+    let mut session = Session::new(screen, executor);
+    session.set_mode(Mode::Drive);
+    let model = FakeModel::replying([r#"chrome {"op":"inspect","query":{"tabs":"docs"}}"#, "done \"Found the docs tab.\""]);
+    let mut agent = Agent::new(model.clone()).with_pause(|_| {});
+
+    let ending = agent.run(&mut session, "find the docs tab", |_| {});
+
+    assert_eq!(
+        ending,
+        Ok(Ending::Done {
+            summary: "Found the docs tab.".into()
+        })
+    );
+    let asked = model.asked();
+    assert_eq!(asked.len(), 2);
+    let result = &asked[1].past[0].results[0];
+    assert!(result.contains("browser result"));
+    assert!(result.contains("\"title\":\"Docs\""));
+}
+
+#[cfg(feature = "chrome-companion")]
+#[derive(Clone)]
+struct FailedInspectionTransport;
+
+#[cfg(feature = "chrome-companion")]
+impl BrowserTransport for FailedInspectionTransport {
+    fn send(&mut self, request: BrowserRequest) -> Result<BrowserReply, String> {
+        Ok(BrowserReply {
+            version: 1,
+            request_id: request.request_id,
+            ok: false,
+            data: None,
+            error: Some(BrowserError::new("companion_offline", "Chrome is not available.")),
+        })
+    }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn browser_failure_is_a_model_visible_result_not_an_agent_error() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let executor = Executor::new(input)
+        .with_pause(|_| {})
+        .with_browser_transport(FailedInspectionTransport);
+    let mut session = Session::new(screen, executor);
+    session.set_mode(Mode::Drive);
+    let model = FakeModel::replying([
+        r#"chrome {"op":"inspect","query":{"tabs":"docs"}}"#,
+        "done \"Chrome was unavailable.\"",
+    ]);
+    let mut agent = Agent::new(model.clone()).with_pause(|_| {});
+
+    let ending = agent.run(&mut session, "find the docs tab", |_| {});
+
+    assert_eq!(
+        ending,
+        Ok(Ending::Done {
+            summary: "Chrome was unavailable.".into()
+        })
+    );
+    assert!(model.asked()[1].past[0].results[0].contains("companion_offline"));
 }
 
 /// An agent that does not really wait between turns.
@@ -83,14 +186,14 @@ fn a_finalized_voice_phrase_reaches_the_first_model_turn_as_audio() {
     let model = AudioModel(received.clone());
     let mut agent = Agent::new(model).with_pause(|_| {});
 
-    let ending = agent.run_dispatched_with_audio(
-        &mut session(&screen, &input, Mode::Drive),
-        "check this",
-        Some(&audio),
-        |_| {},
-    );
+    let ending = agent.run_dispatched_with_audio(&mut session(&screen, &input, Mode::Drive), "check this", Some(&audio), |_| {});
 
-    assert_eq!(ending, Ok(Ending::Done { summary: "Audio received.".into() }));
+    assert_eq!(
+        ending,
+        Ok(Ending::Done {
+            summary: "Audio received.".into()
+        })
+    );
     assert_eq!(*received.lock().unwrap(), Some(vec![17, -21, 30]));
 }
 
@@ -403,7 +506,12 @@ fn what_is_said_while_the_model_is_asked_is_heard_before_its_reply_is_carried_ou
 
     // The words waited before the request began, so that reply was not carried out; the words are
     // carried into the next ask, which gets a fresh reply.
-    assert_eq!(ending, Ending::Done { summary: "Left it alone.".into() });
+    assert_eq!(
+        ending,
+        Ending::Done {
+            summary: "Left it alone.".into()
+        }
+    );
     assert_eq!(input.sent(), []);
     assert_eq!(model.asked().len(), 2);
     assert_eq!(model.asked()[1].past[0].said, ["no, leave it"]);
@@ -535,13 +643,20 @@ fn what_was_said_before_a_question_does_not_answer_it() {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("yes, the blue one");
             }
-            if !matches!(event, Event::Timing { .. }) { events.push(told(event)); }
+            if !matches!(event, Event::Timing { .. }) {
+                events.push(told(event));
+            }
         })
         .unwrap();
 
     // What was said before the question was put is not the answer: the first reply is left undone,
     // the question goes out on the next one, and waits for an answer of its own.
-    assert_eq!(ending, Ending::Done { summary: "Left it.".into() });
+    assert_eq!(
+        ending,
+        Ending::Done {
+            summary: "Left it.".into()
+        }
+    );
     assert!(events.contains(&format!("step {SEND_IT}")), "{events:?}");
     assert_eq!(model.asked().len(), 3);
     assert_eq!(model.asked()[1].past[0].said, ["yes, the blue one"]);
@@ -913,7 +1028,9 @@ fn each_answer_of_the_model_is_told_of_before_it_is_carried_out() {
 
     agent(&model)
         .run(&mut session(&screen(), &FakeInput::new(), Mode::Drive), "wait", |event| {
-            if !matches!(event, Event::Timing { .. }) { events.push(told(event)); }
+            if !matches!(event, Event::Timing { .. }) {
+                events.push(told(event));
+            }
         })
         .unwrap();
 
