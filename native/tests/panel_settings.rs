@@ -34,6 +34,29 @@ fn the_fast_screen_mode_is_saved_with_the_model_setup() {
     );
 }
 
+#[test]
+fn the_fast_screen_mode_is_saved_with_a_local_ollama_setup() {
+    let existing = saved(Provider::Ollama, "qwen3.5:9b", "", "");
+    let desktop = with_saved(existing, "");
+    *desktop.ollama.borrow_mut() = OllamaState::Ready {
+        models: vec![Offered {
+            value: "qwen3.5:9b".to_owned(),
+            label: "qwen3.5:9b".to_owned(),
+        }],
+    };
+    let mut window = start(desktop);
+
+    window.press_model();
+    window.on_model_page(|page| assert!(page.ready()));
+    window.on_model_page(|page| page.choose_vision_mode(VisionMode::Fast));
+    window.save_model();
+
+    assert_eq!(
+        window.desktop.saved.borrow().as_ref().map(|saved| saved.vision_mode),
+        Some(VisionMode::Fast)
+    );
+}
+
 fn with_saved(saved: Saved, key: &str) -> FakeDesktop {
     let desktop = FakeDesktop::default();
     *desktop.saved.borrow_mut() = Some(saved);

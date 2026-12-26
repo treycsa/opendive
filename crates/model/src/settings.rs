@@ -25,7 +25,7 @@ pub enum VisionMode {
     /// Preserve the current readable 1280-pixel picture.
     #[default]
     Detailed,
-    /// Reduce image work on slower vision servers, at the cost of small text detail.
+    /// Reduce image work on slower vision models, at the cost of small text detail.
     Fast,
 }
 
