@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.23 - 2026-12-26
+
+- Drop one `.txt`, `.md`, or `.markdown` note onto the command box to open it in its default app and stage a follow-up task. Note contents are not imported or uploaded, and the task is not submitted automatically.
+
 ## 0.1.18 - 2026-12-26
 
 - Capture a new note by voice or text without a screenshot or a desktop model call. Drive opens the saved text file directly. Dry-run previews it without writing to disk.
