@@ -12,7 +12,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
+    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla,
     Image, ImageFormat, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role, ScrollHandle,
     SharedString, Subscription, Window, canvas, div, img, px,
 };
@@ -1369,6 +1370,57 @@ impl PanelView {
                     .pb(px(10.))
                     .child(controls::note(settings.log_problem.clone(), c.danger, s)),
             );
+        }
+        if let Some(companion) = settings.chrome_companion.as_ref() {
+            let copy_code = companion.pairing_code.as_ref().map(|code| {
+                let code = code.clone();
+                push_button(
+                    "copy-chrome-pairing-code",
+                    "Copy code",
+                    Kind::Plain,
+                    true,
+                    s,
+                    self.handle("copy-chrome-pairing-code", cx).as_ref(),
+                )
+                .aria_label("Copy Chrome companion pairing code")
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                }))
+            });
+            let refresh = push_button(
+                "refresh-chrome-companion",
+                "Refresh",
+                Kind::Plain,
+                true,
+                s,
+                self.handle("refresh-chrome-companion", cx).as_ref(),
+            )
+            .on_click(self.on(cx, Panel::refresh_chrome_companion_status));
+            let connection = if companion.connected {
+                "Connected to Chrome"
+            } else if companion.paired {
+                "Paired · waiting for Chrome"
+            } else {
+                "Not paired"
+            };
+            let mut chrome_row = controls::row("Chrome companion", Some(connection.into()), s);
+            if let Some(copy_code) = copy_code {
+                chrome_row = chrome_row.child(copy_code);
+            }
+            card = card.child(rule(s)).child(chrome_row.child(refresh));
+            let details = if let Some(code) = companion.pairing_code.as_deref() {
+                format!(
+                    "Pairing code: {code}. In Chrome, open chrome://extensions, enable Developer mode, choose Load unpacked for the OpenDive chrome-extension folder, then open its Options and enter this code."
+                )
+            } else if companion.paired {
+                "The companion is paired. Open Chrome and enable the OpenDive companion extension.".to_owned()
+            } else {
+                "In Chrome, open chrome://extensions, enable Developer mode, load the OpenDive chrome-extension folder, then refresh this status.".to_owned()
+            };
+            card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(details, c.secondary, s)));
+            if let Some(problem) = companion.problem.as_deref() {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(problem.to_owned(), c.danger, s)));
+            }
         }
         let discovering_peers = settings.mesh_request_id.is_some();
         let refresh_peers = push_button(

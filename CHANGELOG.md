@@ -1,8 +1,16 @@
 # Changelog
 
+## 0.1.33 - 2026-12-26
+
+- Add the OpenDive Chrome companion for filtered bookmark, folder, tab, and live tab-group inspection with exact state checks and verified readback.
+- Move up to 50 bookmarks in one approved operation, with full preflight and explicit recovery guidance for partial changes.
+- Pin or unpin up to 50 ordinary tabs in one approved operation; keep saved tab-group chips separate and unpin them through a verified Chrome UI action without deleting or changing group membership.
+- Store the companion session in the Windows/macOS credential store (or a private local file on Linux), authenticate over loopback, and expose pairing and connection status in Settings.
+- Keep browser inspection limited to requested results; do not read page content, close tabs, or delete bookmarks.
+
 ## 0.1.32 - 2026-12-26
 
-- Clarify broad Chrome bookmark organization and the meaning of unpinning a tab group: keep the group and unpin its pinned member tabs.
+- Clarify broad Chrome bookmark organization and group-pin behavior; v0.1.33 corrects saved-group chip unpinning without changing group membership.
 - Use Chrome's bookmark manager shortcut on each desktop platform, ask before guessing an organization scheme, and require visible checks for every changed entry.
 - Chrome browser state is still inferred from screenshots and UI Automation; direct extension-based state and readback are not included.
 

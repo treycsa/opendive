@@ -192,6 +192,8 @@ pub struct SettingsView {
     pub voice_preferences_problem: String,
     pub push_to_talk: PushToTalkSetting,
     pub cursor_speed: CursorSpeedSetting,
+    /// Local Chrome companion pairing state, when available on this desktop.
+    pub chrome_companion: Option<crate::desktop::ChromeCompanionStatus>,
     /// Displays that can be selected for screen pictures.
     pub displays: Vec<crate::desktop::Display>,
     /// Tailscale desktop candidates. Discovery does not imply pairing or authorization.
@@ -548,6 +550,16 @@ impl Panel {
     pub fn refresh_agent_bus_status(&mut self) {
         if self.settings().is_some_and(|settings| settings.agent_bus_request_id.is_none()) {
             self.request_agent_bus_status();
+        }
+    }
+
+    /// Refreshes the local Chrome companion state while Settings is visible.
+    pub fn refresh_chrome_companion_status(&mut self) {
+        if self.settings().is_some() {
+            let status = self.desktop.chrome_companion_status();
+            if let Some(settings) = self.settings_mut() {
+                settings.chrome_companion = status;
+            }
         }
     }
 
@@ -1444,6 +1456,7 @@ impl Panel {
                 voice_preferences: self.desktop.voice_preferences(),
                 voice_preferences_problem: String::new(),
                 push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
+                chrome_companion: self.desktop.chrome_companion_status(),
                 displays,
                 mesh_candidates: None,
                 mesh_request_id: None,

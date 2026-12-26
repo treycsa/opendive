@@ -26,6 +26,7 @@ use opendive_model::{
 use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
+use crate::chrome_companion::ChromeCompanion;
 use crate::desktop::{Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
@@ -382,6 +383,7 @@ struct Desk {
     counting: Arc<Mutex<()>>,
     folders: Folders,
     signals: Signals,
+    chrome: ChromeCompanion,
 }
 
 /// A lock that a thread which panicked left behind is still good: it left nothing half-done.
@@ -417,9 +419,11 @@ impl SystemDesktop {
                 .map_or(PointerSpeed::default().code(), |code| PointerSpeed::from_code(code).code()),
         ));
         let stop = Stop::default();
+        let chrome = ChromeCompanion::start();
         let executor = Executor::new(MainInput::new(pointer_speed.clone(), stop.clone()))
             .with_controls(SystemControls::default())
-            .with_launcher(SystemLauncher);
+            .with_launcher(SystemLauncher)
+            .with_browser_transport(chrome.clone());
         let mut session = Session::new(SystemScreen, executor);
         session.set_mode(Mode::Drive);
         let keys = Keys::start(folders.settings(), {
@@ -437,6 +441,7 @@ impl SystemDesktop {
                 counting: Arc::default(),
                 folders,
                 signals,
+                chrome,
             }),
             keys,
             speaking: Arc::default(),
@@ -640,6 +645,10 @@ impl Desktop for SystemDesktop {
             address: settings.address.clone().unwrap_or_default(),
             vision_mode: settings.vision_mode,
         })
+    }
+
+    fn chrome_companion_status(&self) -> Option<crate::desktop::ChromeCompanionStatus> {
+        Some(self.desk.chrome.status())
     }
 
     fn voice_preferences(&self) -> VoicePreferences {
