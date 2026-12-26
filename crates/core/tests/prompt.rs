@@ -12,6 +12,8 @@ fn chrome_companion_prompt_describes_typed_operations_and_approval() {
         "set_pinned_batch",
         "multiple ordinary tabs",
         "Never set pinned:true for a live grouped tab",
+        "Grouped tabs are already unpinned",
+        "separate UI-only saved-group flow",
         "set_pinned",
         "set_group",
         "create_folder",
