@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "OpenDive Browser Companion",
+  "version": "0.1.0",
+  "description": "Provides request-scoped Chrome bookmark and tab operations to OpenDive.",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyWX0lKgaLWiHGqemwPxVXrejtcXmvQmfUwKLDITcXoxKyPN/t3TyuvUqixVYWKPnhZA1BdLsA9UpTTq819YVK7WLeZojh4+PmkUdBeOaBnabwmo/6thUHKuXg1mTCmUjZoWSHj6jc3k33KmAd/RIfEKHUacEnb5cnyAlOBoEJsiy6NJGe8axXgqTG32Eq3zM2W2yy8hbTS+ZRk5V+16Lu0jOYjDCFacbHTUZkvnoJtE7lOe2LP4Fe6YXxhkIW3jkQC+LDHwGu2mV0Vb0jocu39qx7Q5+mGJybDAQ2bwspKopmYRkt+KFgDAc6ocxj7aIy8yH0gE7LTqaUaRKbJ+S0QIDAQAB",
+  "permissions": [
+    "bookmarks",
+    "tabs",
+    "tabGroups",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:47621"
+  },
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  },
+  "options_page": "options.html"
+}
