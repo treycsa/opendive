@@ -172,6 +172,7 @@ pub enum Progress {
     Heard(String),
     /// A local-only cancellation recognized while speech output was playing.
     VoiceStop,
+    LocalNote(String),
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.
