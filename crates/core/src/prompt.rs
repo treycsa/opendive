@@ -29,6 +29,22 @@ X is 0 at the left edge and 1000 at the right, and Y is 0 at the top and 1000 at
     let commands = USAGES.join("\n");
     let keys = Key::names().collect::<Vec<_>>().join(" ");
     let longest_wait = MAX_WAIT.as_millis();
+    #[cfg(feature = "chrome-companion")]
+    let chrome = "Chrome companion commands use `chrome ` followed by one JSON object. `inspect` has `query` with optional string fields `bookmarks`, `folders`, `tabs`, `groups`, and optional integer fields `window_id`, `limit`, `offset`. `move_bookmark` has a `bookmark` with exact `id`, `title`, `url`, `parent_id`, and a `destination` folder with exact `id`, `title`, `parent_id`, `path`. `set_pinned` has an exact `tab` with `id`, `title`, `url`, `window_id`, `pinned`, `group_id`, and a boolean `pinned`. `set_group` has an array `tabs` of those exact tab records and `target`: `{\"kind\":\"existing\",\"id\":ID,\"title\":TITLE,\"window_id\":ID,\"color\":COLOR}`, `{\"kind\":\"create\",\"title\":TITLE,\"color\":COLOR}`, or `{\"kind\":\"ungroup\"}`. Example read: `chrome {\"op\":\"inspect\",\"query\":{\"tabs\":\"docs\",\"limit\":20}}`. Use only exact state from a recent inspection for a mutation, and inspect again after each mutation. Browser changes require the person's approval.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_limits = "For `inspect`, include at least one non-empty search string selector; each selector is at most 256 characters. Results are capped at 50 aggregate records, and offset is at most 10000. The returned snapshot's window_id is null when no window filter was used. For an existing group target, copy its inspected id, title, window_id, and color exactly.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_limits = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_folder_ops = "`create_folder` uses `parent` with exact `id`, `title`, `parent_id`, `path`, plus a non-empty new `title`; `rename_folder` uses `folder` with the same exact current fields, plus a non-empty new `title`. Both return the folder read back from Chrome, require approval, and do not delete folders.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_folder_ops = "";
+    #[cfg(feature = "chrome-companion")]
+    let chrome_errors = "If the companion reports unpaired, disconnected, or conflicting state, stop browser mutations, report its exact error, ask the person to reconnect/pair the companion, and inspect again after it is online. Never fall back to screenshot clicks for bookmark, tab pin, or group changes after a Chrome command error.\n";
+    #[cfg(not(feature = "chrome-companion"))]
+    let chrome_errors = "";
     format!(
         "You use a computer for a person. Each turn you are shown a picture of their screen, {width}×{height} pixels, \
 and you answer with the next commands: one per line, and nothing else.
@@ -57,6 +73,10 @@ paths or options. Write it last: you are shown the screen after it, then use typ
 When open finds nothing by that name, or several, you are told, and nothing was opened. Then choose the next step yourself: \
 the whole name of one it listed, the web address of a service that has a site, another app that does the same, or ask the person.
 wait pauses for something to load, {longest_wait} ms at most.
+{chrome}
+{chrome_limits}
+{chrome_folder_ops}
+{chrome_errors}
 
 Write at most {MAX_LINES} lines a turn. After them you are shown the screen again, so stop where you need to see \
 what happened.

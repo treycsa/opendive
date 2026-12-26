@@ -2,6 +2,27 @@ use opendive_core::command::USAGES;
 use opendive_core::prompt::{command_lines, instructions, question};
 use opendive_core::{Command, Key, Scale, Size, Turn};
 
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn chrome_companion_prompt_describes_typed_operations_and_approval() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+    for requirement in [
+        "move_bookmark",
+        "set_pinned",
+        "set_group",
+        "create_folder",
+        "rename_folder",
+        "exact state",
+        "at least one non-empty search string selector",
+        "50 aggregate records",
+        "copy its inspected id, title, window_id, and color exactly",
+        "require the person's approval",
+        "Never fall back to screenshot clicks",
+    ] {
+        assert!(text.contains(requirement), "the Chrome instructions leave out: {requirement}");
+    }
+}
+
 #[test]
 fn the_instructions_show_every_command_the_parser_reads() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);

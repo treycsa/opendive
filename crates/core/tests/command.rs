@@ -1,3 +1,5 @@
+#[cfg(feature = "chrome-companion")]
+use opendive_core::{BrowserCommand, BrowserQuery};
 use opendive_core::{Button, Command, Key, ParseError, Place, Point, Written};
 
 fn parse(line: &str) -> Result<Command, ParseError> {
@@ -10,6 +12,34 @@ fn at(x: i32, y: i32) -> Place {
 
 fn open(name: &str) -> Command {
     Command::Open { name: name.into() }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn chrome_command_is_bounded_typed_and_round_trips_through_display() {
+    let command = Command::Chrome {
+        command: BrowserCommand::Inspect {
+            query: BrowserQuery {
+                tabs: Some("docs".into()),
+                ..BrowserQuery::default()
+            },
+        },
+    };
+    assert_eq!(command.to_string().parse::<Command>(), Ok(command.clone()));
+    assert_eq!(command.at(), None);
+    assert!(opendive_core::command::USAGES.contains(&"chrome JSON"));
+    assert!("chrome {\"op\":\"unknown\"}".parse::<Command>().is_err());
+    assert!(r#"chrome {"op":"create_folder","parent":{"id":"1","title":"Bookmarks bar","parent_id":null,"path":"Bookmarks bar"},"title":"Work"}"#
+        .parse::<Command>()
+        .is_ok());
+    assert!(r#"chrome {"op":"rename_folder","folder":{"id":"9","title":"Work","parent_id":"1","path":"Bookmarks bar/Work"},"title":"Projects"}"#
+        .parse::<Command>()
+        .is_ok());
+    assert!(
+        format!("chrome {}", " ".repeat(opendive_core::browser::MAX_BROWSER_COMMAND_BYTES + 1))
+            .parse::<Command>()
+            .is_err()
+    );
 }
 
 #[test]
