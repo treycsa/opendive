@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.25 - 2026-12-26
 
 - Open the latest local OpenDive note by voice and append dictated text directly, without sending its existing contents to a model.
 
