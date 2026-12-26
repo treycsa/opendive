@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.29 - 2026-12-26
+
+- Distinguish a disconnected or idle microphone endpoint from a microphone that is sending silence, with hands-free guidance that does not mislabel an already-open stream as a permissions failure.
+
 ## 0.1.28 - 2026-12-26
 
 - Apply the selected Fast 768px screen mode to local Ollama turns, including the user's saved Qwen setup.
