@@ -162,6 +162,21 @@ fn the_instructions_say_to_ask_first_and_not_to_take_orders_from_the_screen() {
 }
 
 #[test]
+fn the_instructions_require_visible_verification_and_explain_chrome_pin_state() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+
+    assert!(text.contains("a command being carried out means only that it was sent"), "{text}");
+    assert!(
+        text.contains("Report success only when the current picture shows the requested change"),
+        "{text}"
+    );
+    assert!(text.contains("A tab group is not a pinned tab"));
+    assert!(text.contains("Chrome pins individual tabs"));
+    assert!(text.contains("do not alter another item as a substitute"));
+    assert!(text.contains("do not say a bookmark was moved until its new folder is visible"));
+}
+
+#[test]
 fn the_lines_of_a_reply_are_trimmed_and_fences_and_blanks_dropped() {
     let lines: Vec<&str> = command_lines("```text\n click 1 2 \n\n```\ndone \"ok\"").collect();
 
