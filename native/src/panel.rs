@@ -175,6 +175,10 @@ pub struct SettingsView {
     pub mesh_candidates: Option<Result<Vec<crate::desktop::MeshCandidate>, String>>,
     /// The only Tailscale read currently pending for this settings view, if any.
     pub mesh_request_id: Option<u64>,
+    /// Local AgentBus health; reading it does not claim or submit a task.
+    pub agent_bus_status: Option<Result<crate::desktop::AgentBusStatus, String>>,
+    /// The AgentBus status request currently pending for this settings view, if any.
+    pub agent_bus_request_id: Option<u64>,
     /// The display used by new screen pictures.
     pub selected_display: Option<u32>,
     /// Why the display list could not be read.
@@ -254,6 +258,8 @@ pub struct Panel {
     focus: u64,
     mesh_next_request_id: u64,
     mesh_active_request_id: Option<u64>,
+    agent_bus_next_request_id: u64,
+    agent_bus_active_request_id: Option<u64>,
 }
 
 impl Panel {
@@ -308,6 +314,8 @@ impl Panel {
             focus: 0,
             mesh_next_request_id: 0,
             mesh_active_request_id: None,
+            agent_bus_next_request_id: 0,
+            agent_bus_active_request_id: None,
         }
     }
 
@@ -509,6 +517,13 @@ impl Panel {
         }
     }
 
+    /// Refreshes read-only AgentBus health while Settings remains responsive.
+    pub fn refresh_agent_bus_status(&mut self) {
+        if self.settings().is_some_and(|settings| settings.agent_bus_request_id.is_none()) {
+            self.request_agent_bus_status();
+        }
+    }
+
     pub fn set_speech_threshold(&mut self, value: SpeechThreshold) {
         let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
             return;
@@ -606,6 +621,19 @@ impl Panel {
                             if settings.mesh_request_id == Some(request_id) {
                                 settings.mesh_request_id = None;
                                 settings.mesh_candidates = Some(result);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::AgentBusStatus { request_id, result } => {
+                if self.agent_bus_active_request_id == Some(request_id) {
+                    self.agent_bus_active_request_id = None;
+                    if self.page() == Some(Page::Settings) {
+                        if let Some(settings) = self.settings.as_mut() {
+                            if settings.agent_bus_request_id == Some(request_id) {
+                                settings.agent_bus_request_id = None;
+                                settings.agent_bus_status = Some(result);
                             }
                         }
                     }
@@ -1292,6 +1320,8 @@ impl Panel {
                 displays,
                 mesh_candidates: None,
                 mesh_request_id: None,
+                agent_bus_status: None,
+                agent_bus_request_id: None,
                 selected_display,
                 display_problem,
                 log_problem: String::new(),
@@ -1299,6 +1329,7 @@ impl Panel {
         });
         if now == Some(Page::Settings) {
             self.request_mesh_candidates();
+            self.request_agent_bus_status();
         }
         self.model_settings = (now == Some(Page::Model)).then(|| ModelSettings::new(Rc::clone(&self.desktop)));
     }
@@ -1318,6 +1349,24 @@ impl Panel {
         if let Some(settings) = self.settings.as_mut() {
             settings.mesh_candidates = None;
             settings.mesh_request_id = Some(request_id);
+        }
+    }
+
+    fn request_agent_bus_status(&mut self) {
+        if self.page() != Some(Page::Settings) {
+            return;
+        }
+        let request_id = if let Some(active) = self.agent_bus_active_request_id {
+            active
+        } else {
+            self.agent_bus_next_request_id = self.agent_bus_next_request_id.wrapping_add(1);
+            self.agent_bus_active_request_id = Some(self.agent_bus_next_request_id);
+            self.desktop.discover_agent_bus_status(self.agent_bus_next_request_id);
+            self.agent_bus_next_request_id
+        };
+        if let Some(settings) = self.settings.as_mut() {
+            settings.agent_bus_status = None;
+            settings.agent_bus_request_id = Some(request_id);
         }
     }
 

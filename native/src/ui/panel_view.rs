@@ -1381,6 +1381,44 @@ impl PanelView {
                 }
             }
         }
+        let checking_agent_bus = settings.agent_bus_request_id.is_some();
+        let refresh_agent_bus = push_button(
+            "refresh-agentbus-status",
+            if checking_agent_bus { "Checking…" } else { "Refresh" },
+            Kind::Plain,
+            !checking_agent_bus,
+            s,
+            self.handle("refresh-agentbus-status", cx).as_ref(),
+        )
+        .on_click(self.on(cx, Panel::refresh_agent_bus_status));
+        card = card
+            .child(rule(s))
+            .child(controls::row("AgentBus", Some("Local gateway · health only".into()), s).child(refresh_agent_bus));
+        match settings.agent_bus_status.as_ref() {
+            None => {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                    "Checking the local AgentBus gateway…",
+                    c.secondary,
+                    s,
+                )));
+            }
+            Some(Err(problem)) => {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(problem.clone(), c.secondary, s)));
+            }
+            Some(Ok(status)) => {
+                let gateway = if status.open { "open" } else { "closed" };
+                let names = if status.named {
+                    "named nodes enabled"
+                } else {
+                    "named nodes unavailable"
+                };
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                    format!("{gateway} · {names} · {} notes held · {}", status.notes_held, status.node),
+                    c.secondary,
+                    s,
+                )));
+            }
+        }
         self.page("settings").child(self.header("Settings", cx)).child(card)
     }
 

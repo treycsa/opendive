@@ -602,6 +602,19 @@ impl Desktop for SystemDesktop {
         );
     }
 
+    fn discover_agent_bus_status(&self, request_id: u64) {
+        self.on_a_thread(
+            move |_| Message::AgentBusStatus {
+                request_id,
+                result: crate::agentbus::status(),
+            },
+            move |_| Message::AgentBusStatus {
+                request_id,
+                result: Err("The local AgentBus status check could not finish.".to_owned()),
+            },
+        );
+    }
+
     fn displays(&self) -> Result<Vec<opendive_core::Display>, String> {
         self.desk.session().displays().map_err(|error| error.to_string())
     }

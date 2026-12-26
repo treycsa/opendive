@@ -467,6 +467,14 @@ impl Desktop for FakeDesktop {
         });
     }
 
+    fn discover_agent_bus_status(&self, request_id: u64) {
+        self.request("discoverAgentBusStatus");
+        self.answer(Message::AgentBusStatus {
+            request_id,
+            result: Err("The local AgentBus gateway is unavailable.".to_owned()),
+        });
+    }
+
     fn selected_display(&self) -> Option<u32> {
         self.selected_display.get()
     }
