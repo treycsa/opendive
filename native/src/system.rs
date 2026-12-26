@@ -231,6 +231,54 @@ impl Folders {
     }
 }
 
+/// The local model to prewarm, only when the saved local setup names a model Ollama lists here.
+/// Ollama may also list cloud models, and OpenDive promises the Ollama provider stays local.
+fn local_model_to_warm(provider: Provider, selected: Option<&str>, installed: &[String]) -> Option<String> {
+    if provider != Provider::Ollama {
+        return None;
+    }
+    let selected = selected?;
+    installed.iter().any(|model| model == selected).then(|| selected.to_owned())
+}
+
+/// Starts loading the selected local model while the panel and microphone come up. No screen,
+/// transcript, or prompt is sent, and the UI thread never waits for Ollama.
+fn schedule_local_model_warmup(folders: &Folders) {
+    let Some(settings) = Settings::read(&folders.settings()) else {
+        return;
+    };
+    let provider = settings.provider;
+    let selected = settings.model;
+    if provider != Provider::Ollama || selected.is_none() {
+        return;
+    }
+    if thread::Builder::new()
+        .name("opendive-ollama-warmup".into())
+        .spawn(move || {
+            let installed = match ollama::state() {
+                ollama::State::Ready { models } => models.into_iter().map(|model| model.value).collect::<Vec<_>>(),
+                _ => return,
+            };
+            let Some(model) = local_model_to_warm(provider, selected.as_deref(), &installed) else {
+                log::write("local Ollama warm-up skipped: the selected model is not installed locally");
+                return;
+            };
+            let started = Instant::now();
+            match OllamaModel::installed(model).warm() {
+                Ok(()) => log::write(&format!("local Ollama model warmed in {} ms", started.elapsed().as_millis())),
+                Err(error) => log::write(&format!(
+                    "local Ollama warm-up failed after {} ms: {}",
+                    started.elapsed().as_millis(),
+                    words::reason(&error.to_string())
+                )),
+            }
+        })
+        .is_err()
+    {
+        log::write("local Ollama warm-up could not start");
+    }
+}
+
 /// The recognition thread may spend an entire playback transcribing a previous
 /// phrase. Remember that overlap until it drains the microphone again.
 #[derive(Default)]
@@ -276,6 +324,24 @@ mod playback_tests {
         playback.set(true);
         assert!(playback.overlapped());
         assert!(playback.overlapped());
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::{Provider, local_model_to_warm};
+
+    #[test]
+    fn startup_warms_only_the_selected_model_listed_as_local_by_ollama() {
+        let installed = ["qwen3.5:4b".to_owned(), "qwen3.5:9b".to_owned()];
+
+        assert_eq!(
+            local_model_to_warm(Provider::Ollama, Some("qwen3.5:9b"), &installed),
+            Some("qwen3.5:9b".to_owned())
+        );
+        assert_eq!(local_model_to_warm(Provider::Ollama, Some("qwen-cloud"), &installed), None);
+        assert_eq!(local_model_to_warm(Provider::ChatGpt, Some("qwen3.5:9b"), &installed), None);
+        assert_eq!(local_model_to_warm(Provider::Ollama, None, &installed), None);
     }
 }
 
@@ -329,6 +395,7 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
+        schedule_local_model_warmup(&folders);
         let pointer_speed = Arc::new(AtomicU8::new(
             fs::read_to_string(folders.pointer_speed())
                 .ok()

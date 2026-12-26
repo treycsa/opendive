@@ -125,6 +125,20 @@ impl<T: Transport> OllamaModel<T> {
         self.vision_mode = vision_mode;
         self
     }
+
+    /// Loads the selected local model without sending a prompt or a picture.
+    ///
+    /// Ollama unloads idle models. Calling this at app startup lets model loading overlap the
+    /// person's first spoken request, while the normal chat request keeps the model warm for ten
+    /// minutes after use.
+    pub fn warm(&self) -> Result<(), ModelError> {
+        let body = json!({ "model": self.model, "keep_alive": "10m" }).to_string();
+        let answer = self
+            .transport
+            .post(&format!("{ADDRESS}/api/generate"), None, JSON, body.as_bytes())
+            .map_err(|reason| ModelError::Unreachable(format!("{reason} Check that Ollama is running.")))?;
+        answer.json().map(|_| ())
+    }
 }
 
 impl<T: Transport> Model for OllamaModel<T> {
