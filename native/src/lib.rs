@@ -7,6 +7,7 @@
 //! settings are plain state, told what happened one [`desktop::Message`] at a time, so tests read
 //! them with no window and no waiting. [`fakes`] stands in for the computer.
 
+pub mod agentbus;
 pub mod companion;
 pub mod cursor_speed;
 pub mod desktop;
