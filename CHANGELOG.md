@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.31 - 2026-12-26
 
-- Give Chrome bookmark moves and tab pin/group tasks a concrete identity-and-verify workflow, and state the limits of screenshot-only browser verification.
-- Add an opt-in OpenAI Realtime voice path that forwards finalized phrases as bounded PCM chunks while keeping local Whisper as the default.
+- Improve Chrome bookmark moves and tab pin/group tasks with exact identity checks and fresh-screen verification; final state is still model-judged through screenshots.
+- Prewarm the selected installed local Ollama model off the UI thread, without sending a prompt, to reduce cold-start delay.
+- Add opt-in OpenAI Realtime microphone input after local phrase detection, with local Whisper as the default and a 30-second audio cap.
+- Complete mesh pairing only after the companion signs the controller's exact capability grant; remote control and camera runtime are not included yet.
 
 ## 0.1.30 - 2026-12-26
 
