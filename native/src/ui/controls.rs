@@ -267,6 +267,7 @@ pub fn pop_up_button(
     let button = plate(id.into(), s)
         .relative()
         .w_full()
+        .flex_1()
         .min_w_0()
         .gap(px(8.))
         .pl(px(s.m.pad))

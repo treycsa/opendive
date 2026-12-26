@@ -651,6 +651,10 @@ impl Desktop for SystemDesktop {
         Some(self.desk.chrome.status())
     }
 
+    fn reset_chrome_companion_pairing(&self) -> Result<(), String> {
+        self.desk.chrome.reset_pairing()
+    }
+
     fn voice_preferences(&self) -> VoicePreferences {
         self.desk.folders.read_voice_preferences()
     }
