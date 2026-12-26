@@ -1026,7 +1026,13 @@ impl Panel {
     /// The box is written in.
     pub fn type_line(&mut self, line: &str) {
         self.desktop.stop_speaking();
+        self.error.clear();
         line.clone_into(&mut self.line);
+    }
+
+    /// Shows why a local note could not be opened from a file drop.
+    pub fn note_drop_problem(&mut self, message: &str) {
+        self.error = message.to_owned();
     }
 
     /// The box is sent, with Enter or with its button.
