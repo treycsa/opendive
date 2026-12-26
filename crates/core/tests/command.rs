@@ -38,7 +38,7 @@ fn chrome_command_is_bounded_typed_and_round_trips_through_display() {
     assert!(r#"chrome {"op":"move_bookmarks","bookmarks":[{"id":"3","title":"Docs","url":"https://example.test/docs","parent_id":"1"},{"id":"4","title":"Guide","url":"https://example.test/guide","parent_id":"1"}],"destination":{"id":"9","title":"Work","parent_id":"2","path":"Bookmarks bar/Work"}}"#
         .parse::<Command>()
         .is_ok());
-    assert!(r#"chrome {"op":"set_pinned_batch","tabs":[{"id":"3","title":"Docs","url":"https://example.test/docs","window_id":1,"pinned":true,"group_id":2},{"id":"4","title":"Guide","url":"https://example.test/guide","window_id":1,"pinned":true,"group_id":2}],"pinned":false}"#
+    assert!(r#"chrome {"op":"set_pinned_batch","tabs":[{"id":"3","title":"Docs","url":"https://example.test/docs","window_id":1,"pinned":true,"group_id":-1},{"id":"4","title":"Guide","url":"https://example.test/guide","window_id":1,"pinned":true,"group_id":-1}],"pinned":false}"#
         .parse::<Command>()
         .is_ok());
     assert!(

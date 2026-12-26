@@ -213,18 +213,31 @@ pub struct BrowserQuery {
 
 impl BrowserQuery {
     fn validate(&self) -> Result<(), BrowserError> {
-        if self.bookmarks.as_deref().is_none_or(|value| value.trim().is_empty())
-            && self.folders.as_deref().is_none_or(|value| value.trim().is_empty())
+        if self.bookmarks.is_none()
+            && self.folders.is_none()
             && self.tabs.as_deref().is_none_or(|value| value.trim().is_empty())
             && self.groups.as_deref().is_none_or(|value| value.trim().is_empty())
         {
             return Err(BrowserError::new(
                 "missing_selector",
-                "An inspection query needs at least one non-empty search selector.",
+                "An inspection query needs at least one selector field; bookmarks and folders may be empty to request all entries.",
             ));
         }
-        for value in [&self.bookmarks, &self.folders, &self.tabs, &self.groups].into_iter().flatten() {
-            validate_text(value, MAX_QUERY_LENGTH, "query", false)?;
+        for (name, value, allow_empty) in [
+            ("bookmarks", &self.bookmarks, true),
+            ("folders", &self.folders, true),
+            ("tabs", &self.tabs, false),
+            ("groups", &self.groups, false),
+        ] {
+            if let Some(value) = value {
+                validate_text(value, MAX_QUERY_LENGTH, name, !allow_empty)?;
+                if allow_empty && !value.is_empty() && value.trim().is_empty() {
+                    return Err(BrowserError::new(
+                        "invalid_field",
+                        format!("The {name} selector must be empty or contain non-whitespace text."),
+                    ));
+                }
+            }
         }
         if self.window_id.is_some_and(|window_id| window_id < 0) {
             return Err(BrowserError::new("invalid_window_id", "Inspection window_id must not be negative."));
@@ -853,7 +866,35 @@ mod tests {
         let no_selector = request(BrowserCommand::Inspect {
             query: BrowserQuery::default(),
         });
-        assert_eq!(no_selector.validate().unwrap_err().code, "missing_selector");
+        let no_selector_error = no_selector.validate().unwrap_err();
+        assert_eq!(no_selector_error.code, "missing_selector");
+        assert!(no_selector_error.message.contains("bookmarks and folders may be empty"));
+
+        let all_bookmarks = request(BrowserCommand::Inspect {
+            query: BrowserQuery {
+                bookmarks: Some(String::new()),
+                limit: Some(50),
+                ..BrowserQuery::default()
+            },
+        });
+        assert!(all_bookmarks.validate().is_ok());
+
+        let all_folders = request(BrowserCommand::Inspect {
+            query: BrowserQuery {
+                folders: Some(String::new()),
+                limit: Some(50),
+                ..BrowserQuery::default()
+            },
+        });
+        assert!(all_folders.validate().is_ok());
+
+        let blank_folder_search = request(BrowserCommand::Inspect {
+            query: BrowserQuery {
+                folders: Some("   ".into()),
+                ..BrowserQuery::default()
+            },
+        });
+        assert_eq!(blank_folder_search.validate().unwrap_err().code, "invalid_field");
 
         let negative_window = request(BrowserCommand::Inspect {
             query: BrowserQuery {
