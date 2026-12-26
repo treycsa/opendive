@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -302,13 +302,19 @@ impl<M: Model> Agent<M> {
         let mut lost = 0;
         for turn in 1..=self.max_turns {
             // The picture is taken once the person's hand is off the mouse.
+            let wait_started = Instant::now();
             self.give_way(session, &mut left, &mut on)?;
+            let person_wait_ms = wait_started.elapsed().as_millis();
             if self.stop.asked() {
                 return Ok(Ending::Stopped);
             }
             on(Event::Asking { turn });
+            let capture_started = Instant::now();
             let picture = session.look(FRAME_WIDTH)?;
+            let capture_ms = capture_started.elapsed().as_millis();
+            let controls_started = Instant::now();
             let controls = session.list_controls();
+            let controls_ms = controls_started.elapsed().as_millis();
             let ask = Ask {
                 goal,
                 picture: &picture,
@@ -343,6 +349,7 @@ impl<M: Model> Agent<M> {
                 redirected |= saw_delta.get() && self.said.has_words();
                 mouse_moved || command_ready.get() || redirected
             };
+            let model_started = Instant::now();
             let reply = self.model.next_stream_until(
                 &ask,
                 &mut |text| {
@@ -365,6 +372,11 @@ impl<M: Model> Agent<M> {
                     }
                 },
                 &mut should_stop,
+            );
+            eprintln!(
+                "opendive timing turn={turn} wait={}ms capture={capture_ms}ms controls={controls_ms}ms model={}ms mouse_moved={mouse_moved}",
+                person_wait_ms,
+                model_started.elapsed().as_millis()
             );
             // A direction can arrive between the transport's last poll and its return, or while
             // it is reporting a transport error. Let it supersede that response too — but only
