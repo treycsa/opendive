@@ -19,8 +19,8 @@ const ADDRESS: &str = "http://127.0.0.1:11434";
 /// the turns so far. Ollama's own choice can be half of it, and what does not fit is cut off unsaid.
 const ROOM: u32 = 8192;
 
-/// The most tokens of one reply. A few commands are far shorter; a small model can write on forever.
-const LONGEST: u32 = 1024;
+/// A short first reply keeps local runs responsive; the agent can ask again from a fresh screen.
+const LONGEST: u32 = 64;
 
 /// Whether goals can be sent to Ollama, for the settings to show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,6 +122,7 @@ impl<T: Transport> Model for OllamaModel<T> {
             "model": self.model,
             "stream": false,
             "think": false,
+            "keep_alive": "10m",
             "options": { "num_ctx": ROOM, "num_predict": LONGEST },
             "messages": [
                 { "role": "system", "content": instructions(ask.picture.size(), Scale::Pixels) },
@@ -138,4 +139,106 @@ impl<T: Transport> Model for OllamaModel<T> {
             .map(str::to_owned)
             .ok_or_else(|| answer.unreadable())
     }
+
+    fn next_stream(&mut self, ask: &Ask<'_>, on_delta: &mut dyn FnMut(&str)) -> Result<String, ModelError> {
+        self.next_stream_until(ask, on_delta, &mut || false)
+    }
+
+    fn next_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        if should_stop() {
+            return Err(ModelError::Stopped);
+        }
+        let body = json!({
+            "model": self.model,
+            "stream": true,
+            "think": false,
+            "keep_alive": "10m",
+            "options": { "num_ctx": ROOM, "num_predict": LONGEST },
+            "messages": [
+                { "role": "system", "content": instructions(ask.picture.size(), Scale::Pixels) },
+                { "role": "user", "content": question(ask.goal, ask.controls, ask.past), "images": [picture(ask.picture)?] },
+            ],
+        })
+        .to_string();
+        let mut pending = Vec::new();
+        let mut reply = String::new();
+        let mut finished = false;
+        let mut failure = None;
+        let answer = self
+            .transport
+            .post_stream_ndjson_until(
+                &format!("{ADDRESS}/api/chat"),
+                None,
+                JSON,
+                body.as_bytes(),
+                &mut |chunk| {
+                    pending.extend_from_slice(chunk);
+                    while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+                        let line: Vec<u8> = pending.drain(..=end).collect();
+                        match ollama_line(&line[..end], &mut reply, on_delta) {
+                            Ok(done) => finished |= done,
+                            Err(error) => {
+                                failure = Some(error);
+                                return false;
+                            }
+                        }
+                        if finished {
+                            return false;
+                        }
+                    }
+                    true
+                },
+                should_stop,
+            )
+            .map_err(|reason| ModelError::Unreachable(format!("{reason} Check that Ollama is running.")))?
+            .ok_or(ModelError::Stopped)?;
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if !(200..300).contains(&answer.status) {
+            answer.json().map_err(sightless)?;
+            return Err(answer.unreadable());
+        }
+        if !pending.is_empty() && !finished {
+            finished = ollama_line(&pending, &mut reply, on_delta)?;
+        }
+        if !finished {
+            return Err(ModelError::Unreadable(
+                "Ollama ended the stream before the answer finished.".to_owned(),
+            ));
+        }
+        if should_stop() {
+            return Err(ModelError::Stopped);
+        }
+        if reply.is_empty() { Err(ModelError::Blank) } else { Ok(reply) }
+    }
+}
+
+/// Reads one newline-delimited Ollama response and forwards only generated answer text.
+fn ollama_line(line: &[u8], reply: &mut String, on_delta: &mut dyn FnMut(&str)) -> Result<bool, ModelError> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return Ok(false);
+    }
+    let event: Value =
+        serde_json::from_slice(line).map_err(|error| ModelError::Unreadable(format!("Ollama sent invalid stream data: {error}")))?;
+    if let Some(error) = event.get("error").and_then(Value::as_str) {
+        return Err(ModelError::Unreadable(format!("Ollama could not finish the answer: {error}")));
+    }
+    if let Some(text) = event
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        reply.push_str(text);
+        on_delta(text);
+    }
+    Ok(event.get("done").and_then(Value::as_bool).unwrap_or(false))
 }

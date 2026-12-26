@@ -131,6 +131,20 @@ pub trait Transport {
         if stopped || should_stop() { Ok(None) } else { result.map(Some) }
     }
 
+    /// Sends a newline-delimited JSON stream. Custom transports can use the same compatibility
+    /// path as SSE transports; HTTP sets the media type expected by Ollama.
+    fn post_stream_ndjson_until(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        self.post_stream_until(url, key, content_type, body, on_chunk, should_stop)
+    }
+
     /// Asks for what is at `url`, which should be there at once.
     fn get(&self, url: &str) -> Result<Answer, String>;
 }
@@ -166,6 +180,107 @@ impl HttpTransport {
 
     fn agent(&self, url: &str) -> &Agent {
         if address::is_local(url) { &self.local } else { &self.agent }
+    }
+
+    fn post_stream_with_accept(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        accept: &str,
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Answer, String> {
+        let mut request = self
+            .agent(url)
+            .post(url)
+            .header("Content-Type", content_type)
+            .header("Accept", accept);
+        if let Some(key) = key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request.send(body).map_err(|error| reason(&error, url))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut response = response;
+            let body = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
+            return Ok(Answer { status, body });
+        }
+        let mut reader = response.into_body().into_reader();
+        let mut chunk = [0; 8192];
+        let mut captured = Vec::new();
+        loop {
+            let read = reader.read(&mut chunk).map_err(|error| reason_io(&error, url))?;
+            if read == 0 {
+                break;
+            }
+            captured.extend_from_slice(&chunk[..read]);
+            if !on_chunk(&chunk[..read]) {
+                break;
+            }
+        }
+        Ok(Answer {
+            status,
+            body: String::from_utf8_lossy(&captured).into_owned(),
+        })
+    }
+
+    fn post_stream_until_with_accept(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        accept: &str,
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        if should_stop() {
+            return Ok(None);
+        }
+        let permit = StreamPermit::acquire()?;
+        let transport = self.clone();
+        let (url, key, content_type, body, accept) = (
+            url.to_owned(),
+            key.map(str::to_owned),
+            content_type.to_owned(),
+            body.to_owned(),
+            accept.to_owned(),
+        );
+        // Rendezvous in both directions. The worker cannot read another chunk until the caller
+        // accepts the current one. Dropping the channels on cancellation discards late output.
+        let (events, incoming) = sync_channel(0);
+        let (resume, decision) = sync_channel(0);
+        std::thread::Builder::new()
+            .name("opendive-chat-http".into())
+            .spawn(move || {
+                let _permit = permit;
+                let result = transport.post_stream_with_accept(&url, key.as_deref(), &content_type, &body, &accept, &mut |chunk| {
+                    events.send(StreamEvent::Chunk(chunk.to_vec())).is_ok() && decision.recv().unwrap_or(false)
+                });
+                let _ = events.send(StreamEvent::Finished(result));
+            })
+            .map_err(|error| error.to_string())?;
+        loop {
+            let event = incoming.recv_timeout(STOP_POLL);
+            if should_stop() {
+                return Ok(None);
+            }
+            match event {
+                Ok(StreamEvent::Chunk(chunk)) => {
+                    let more = on_chunk(&chunk);
+                    if should_stop() {
+                        return Ok(None);
+                    }
+                    let _ = resume.send(more);
+                }
+                Ok(StreamEvent::Finished(result)) => return result.map(Some),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("The model response worker exited unexpectedly.".into());
+                }
+            }
+        }
     }
 }
 
@@ -227,38 +342,7 @@ impl Transport for HttpTransport {
         body: &[u8],
         on_chunk: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<Answer, String> {
-        let mut request = self
-            .agent(url)
-            .post(url)
-            .header("Content-Type", content_type)
-            .header("Accept", "text/event-stream");
-        if let Some(key) = key {
-            request = request.header("Authorization", format!("Bearer {key}"));
-        }
-        let response = request.send(body).map_err(|error| reason(&error, url))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            let mut response = response;
-            let body = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
-            return Ok(Answer { status, body });
-        }
-        let mut reader = response.into_body().into_reader();
-        let mut chunk = [0; 8192];
-        let mut captured = Vec::new();
-        loop {
-            let read = reader.read(&mut chunk).map_err(|error| reason_io(&error, url))?;
-            if read == 0 {
-                break;
-            }
-            captured.extend_from_slice(&chunk[..read]);
-            if !on_chunk(&chunk[..read]) {
-                break;
-            }
-        }
-        Ok(Answer {
-            status,
-            body: String::from_utf8_lossy(&captured).into_owned(),
-        })
+        self.post_stream_with_accept(url, key, content_type, body, "text/event-stream", on_chunk)
     }
 
     fn post_stream_until(
@@ -270,44 +354,19 @@ impl Transport for HttpTransport {
         on_chunk: &mut dyn FnMut(&[u8]) -> bool,
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Answer>, String> {
-        if should_stop() {
-            return Ok(None);
-        }
-        let permit = StreamPermit::acquire()?;
-        let transport = self.clone();
-        let (url, key, content_type, body) = (url.to_owned(), key.map(str::to_owned), content_type.to_owned(), body.to_owned());
-        // Rendezvous in both directions. The worker cannot start another read until the caller
-        // accepts the chunk. Dropping the channels on cancellation discards all late output.
-        let (events, incoming) = sync_channel(0);
-        let (resume, decision) = sync_channel(0);
-        std::thread::Builder::new()
-            .name("opendive-chat-http".into())
-            .spawn(move || {
-                let _permit = permit;
-                let result = transport.post_stream(&url, key.as_deref(), &content_type, &body, &mut |chunk| {
-                    events.send(StreamEvent::Chunk(chunk.to_vec())).is_ok() && decision.recv().unwrap_or(false)
-                });
-                let _ = events.send(StreamEvent::Finished(result));
-            })
-            .map_err(|error| error.to_string())?;
-        loop {
-            let event = incoming.recv_timeout(STOP_POLL);
-            if should_stop() {
-                return Ok(None);
-            }
-            match event {
-                Ok(StreamEvent::Chunk(chunk)) => {
-                    let more = on_chunk(&chunk);
-                    if should_stop() {
-                        return Ok(None);
-                    }
-                    let _ = resume.send(more);
-                }
-                Ok(StreamEvent::Finished(result)) => return result.map(Some),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err("The model response worker exited unexpectedly.".into()),
-            }
-        }
+        self.post_stream_until_with_accept(url, key, content_type, body, "text/event-stream", on_chunk, should_stop)
+    }
+
+    fn post_stream_ndjson_until(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        self.post_stream_until_with_accept(url, key, content_type, body, "application/x-ndjson", on_chunk, should_stop)
     }
 
     fn get(&self, url: &str) -> Result<Answer, String> {

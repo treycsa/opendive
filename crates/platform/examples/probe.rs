@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use opendive_core::{Executor, Launcher, Mode, Screen, Session};
-use opendive_platform::{Listening, SystemControls, SystemInput, SystemLauncher, SystemScreen, input_devices};
+use opendive_platform::{InputDevice, Listening, SystemControls, SystemInput, SystemLauncher, SystemScreen, input_devices};
 
 /// The width of the picture `act` and `drive` point at.
 const FRAME_WIDTH: u32 = 1280;
@@ -65,19 +65,19 @@ fn run(args: &[&str]) -> Result<(), String> {
                 .map_or(Ok(8), |seconds| seconds.parse())
                 .map_err(|_| "The seconds must be a number.")?;
             let listening = Listening::start().map_err(|error| error.to_string())?;
-            println!("Reading numeric input levels for {seconds} seconds; audio is not saved.");
-            for second in 1..=seconds {
-                thread::sleep(Duration::from_secs(1));
-                let sound = listening.take();
-                let samples = sound.samples();
-                let peak = samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
-                let rms = if samples.is_empty() {
-                    0.0
-                } else {
-                    (samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
-                };
-                println!("{second}s: {} samples, RMS {rms:.0}, peak {peak} of 32767", samples.len());
-            }
+            meter(listening, seconds);
+        }
+        ["meter-device", id, name, rest @ ..] => {
+            let seconds = rest
+                .first()
+                .map_or(Ok(8), |seconds| seconds.parse())
+                .map_err(|_| "The seconds must be a number.")?;
+            let selected = InputDevice {
+                id: (*id).to_owned(),
+                name: (*name).to_owned(),
+            };
+            let listening = Listening::start_with_device(Some(&selected)).map_err(|error| error.to_string())?;
+            meter(listening, seconds);
         }
         ["shot", path, rest @ ..] => {
             let max_width = rest
@@ -156,9 +156,34 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Use: probe displays | inputs | meter [SECONDS] | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
+                "Use: probe displays | inputs | meter [SECONDS] | meter-device ID NAME [SECONDS] | shot FILE [MAX WIDTH] | pointer | controls [SECONDS] | apps | act \"COMMAND\" | drive \"COMMAND\" | hear FILE [SECONDS]".into(),
             );
         }
     }
     Ok(())
+}
+
+fn meter(listening: Listening, seconds: u64) {
+    let health = listening.health();
+    println!(
+        "Reading numeric input levels from {:?} ({}, {} Hz, {} channels) for {seconds} seconds; audio is not saved.",
+        health.device, health.format, health.rate, health.channels
+    );
+    for second in 1..=seconds {
+        thread::sleep(Duration::from_secs(1));
+        let sound = listening.take();
+        let samples = sound.samples();
+        let peak = samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+        let rms = if samples.is_empty() {
+            0.0
+        } else {
+            (samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+        };
+        println!("{second}s: {} samples, RMS {rms:.0}, peak {peak} of 32767", samples.len());
+    }
+    let health = listening.health();
+    println!(
+        "Total: {} callbacks, {} sample values, {} nonzero.",
+        health.callbacks, health.sample_values, health.nonzero_values
+    );
 }

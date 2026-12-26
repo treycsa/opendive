@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Stream local Ollama answers into the panel as they arrive and stop on the first complete action. Limit each local turn to 64 output tokens so small local models do not spend minutes writing a single answer.
+- Keep local Ollama models loaded for ten minutes between turns, and give hands-free users faster, clearer feedback when the microphone receives no input.
+
 ## 0.1.26 - 2026-12-26
 
 - Diagnose quiet microphone streams with the selected device, input format, and aggregate callback/sample counts. Audio samples are not written to the log.
