@@ -16,7 +16,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 ## Features
 
 - [x] Say it or write it
-- [x] Hands-free voice with **M** as a global mute shortcut when available
+- [x] Hands-free voice with **M** to mute when the OpenDive panel is focused; the **Backslash** key remains the global fallback
 - [x] Choose a display, microphone and transcription language
 - [x] Hold a shortcut to dictate, then review the words before sending
 - [x] Adjust voice detection, background noise filtering and the pause that ends a phrase

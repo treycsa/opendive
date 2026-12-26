@@ -148,7 +148,7 @@ impl PanelView {
         view
     }
 
-    /// Toggles hands-free microphone mute and refreshes the panel for the global M shortcut.
+    /// Toggles hands-free microphone mute and refreshes the panel.
     pub fn toggle_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel.toggle_mute();
         self.after(window, cx);
@@ -250,8 +250,9 @@ impl PanelView {
         cx.listener(move |this, _: &ClickEvent, window, cx| this.act(window, cx, &act))
     }
 
-    /// Keys, before the field in front has them: Ctrl+Space is the microphone anywhere in the
-    /// window, and while the shortcut is waited for every key goes to it.
+    /// Keys before the field in front has them: M toggles mute while the panel is active and no
+    /// text field is focused. Ctrl+Space is the microphone anywhere in the window, and while a
+    /// shortcut is being recorded every key goes to it.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let press = press_of(
@@ -275,6 +276,14 @@ impl PanelView {
             return self.after(window, cx);
         }
         let alone = !press.ctrl && !press.shift && !press.alt && !press.meta;
+        let text_field_focused = self.command.read(cx).focus_handle(cx).is_focused(window)
+            || self.key.read(cx).focus_handle(cx).is_focused(window)
+            || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || self.model_name.read(cx).focus_handle(cx).is_focused(window);
+        if alone && press.code == "KeyM" && !event.is_held && !text_field_focused {
+            cx.stop_propagation();
+            return self.toggle_mute(window, cx);
+        }
         if press.code == "Space" && press.ctrl && !press.shift && !press.alt && !press.meta {
             cx.stop_propagation();
             self.act(window, cx, |panel| panel.key_down(&press));
@@ -785,6 +794,7 @@ impl PanelView {
             } else {
                 "Control+Space"
             })
+            .aria_description("M toggles microphone mute while the OpenDive panel is focused and no text field is active. M remains typeable in the goal and settings fields.")
             .on_click(self.on(cx, Panel::press_talk));
         let modes = [(Mode::DryRun, "Dry-run"), (Mode::Drive, "Drive")];
         let focus = (0..modes.len()).map(|index| self.handle(format!("mode-{index}"), cx)).collect();
