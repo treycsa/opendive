@@ -170,6 +170,8 @@ pub enum Progress {
     Writing,
     /// What was said, written down. Empty when no words were in it.
     Heard(String),
+    /// A local-only cancellation recognized while speech output was playing.
+    VoiceStop,
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.
