@@ -69,6 +69,34 @@ fn saved_group_pin_state_uses_the_visible_chip_only() {
     assert!(!text.contains("After each state-changing Chrome command, wait for a fresh picture"));
 }
 
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn saved_group_chip_unpin_continues_after_unpaired_bookmark_work_stops() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+
+    let companion_error = text
+        .find("If the companion reports unpaired or disconnected")
+        .expect("companion error rule");
+    let mixed_goal_rule = text
+        .find("When one request combines bookmark organization with unpinning a saved group chip")
+        .expect("mixed-goal rule");
+
+    assert!(
+        companion_error < mixed_goal_rule,
+        "the more specific mixed-goal rule must come last"
+    );
+    for requirement in [
+        "stop only the bookmark portion",
+        "leave all bookmark data untouched",
+        "continue the independent chip unpin through the UI-only flow",
+        "verify the chip is gone and the named group remains saved",
+        "If the chip or its state is ambiguous, ask rather than guessing",
+        "This exception never permits screenshot-based bookmark or ordinary tab changes",
+    ] {
+        assert!(text.contains(requirement), "missing mixed-goal behavior: {requirement}");
+    }
+}
+
 #[test]
 fn the_instructions_show_every_command_the_parser_reads() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
