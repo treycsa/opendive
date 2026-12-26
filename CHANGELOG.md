@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.17 - 2026-12-26
+
+- Say “stop” or “cancel” to interrupt a task, including during startup or an approval prompt. During speech playback, only local Whisper can recognize a stop. Other overlapping speech is discarded.
+- Let the desktop agent stop waiting for a stalled HTTP chat stream before the next token arrives.
+- Bound mesh JSON messages before allocating their bodies or sending bytes. Remote desktop pairing is still in development.
+
 ## 0.1.16 - 2026-12-26
 
 - Prevents a second Windows desktop instance from opening another microphone session for the same user.

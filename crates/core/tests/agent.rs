@@ -260,6 +260,18 @@ fn a_model_stopped_while_it_is_asked_ends_the_run_as_stopped() {
 }
 
 #[test]
+fn cancellation_during_dispatch_survives_worker_startup() {
+    let stop = Stop::default();
+    let model = FakeModel::replying(["click 20 20"]);
+    let mut agent = agent(&model).with_stop(stop.clone());
+    stop.ask();
+    let result = agent.run_dispatched(&mut session(&screen(), &FakeInput::new(), Mode::Drive), "go", |_| {
+        panic!("cancelled task started")
+    });
+    assert_eq!(result, Ok(Ending::Stopped));
+}
+
+#[test]
 fn a_stop_from_the_last_run_does_not_stop_the_next_one() {
     let stop = Stop::default();
     let model = FakeModel::replying(["done \"Second run.\""]);

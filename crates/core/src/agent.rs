@@ -268,6 +268,20 @@ impl<M: Model> Agent<M> {
     ) -> Result<Ending, Error> {
         // A stop asked for during the last run is not meant for this one.
         self.stop.clear();
+        self.run_dispatched(session, goal, on)
+    }
+
+    /// For callers that already cleared the stop token before scheduling a worker.
+    /// Preserve any cancellation received while that worker was starting.
+    pub fn run_dispatched<S: Screen, I: Input>(
+        &mut self,
+        session: &mut Session<S, I>,
+        goal: &str,
+        on: impl FnMut(Event<'_>),
+    ) -> Result<Ending, Error> {
+        if self.stop.asked() {
+            return Ok(Ending::Stopped);
+        }
         self.said.open();
         session.set_scale(self.model.scale());
         let ending = self.work(session, goal, on);

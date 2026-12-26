@@ -57,7 +57,13 @@ const BROKE: &str = "Something went wrong in Opendive. Details are in the log.";
 const GOAL_BROKE: &str = "Something went wrong in Opendive, so the task stopped. Details are in the log.";
 
 /// What writes down something that was said, or says why it could not.
-type Writer = Box<dyn FnMut(&Sound) -> Result<String, String> + Send>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechPurpose {
+    Transcript,
+    LocalStopOnly,
+}
+
+type Writer = Box<dyn FnMut(&Sound, SpeechPurpose) -> Result<String, String> + Send>;
 
 type Computer = Session<SystemScreen, MainInput>;
 
@@ -72,7 +78,7 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
         }
     };
     log::write(&format!("local Whisper loaded in {} ms", started.elapsed().as_millis()));
-    Some(Box::new(move |sound| {
+    Some(Box::new(move |sound, _| {
         let started = Instant::now();
         match whisper.words(sound) {
             Ok(words) => {
@@ -225,13 +231,52 @@ impl Folders {
     }
 }
 
+/// The recognition thread may spend an entire playback transcribing a previous
+/// phrase. Remember that overlap until it drains the microphone again.
+#[derive(Default)]
+struct Playback {
+    active: AtomicBool,
+    since_drain: AtomicBool,
+}
+
+impl Playback {
+    fn set(&self, active: bool) {
+        if active {
+            self.since_drain.store(true, Ordering::Release);
+        }
+        self.active.store(active, Ordering::Release);
+    }
+
+    fn overlapped(&self) -> bool {
+        self.since_drain.swap(false, Ordering::AcqRel) || self.active.load(Ordering::Acquire)
+    }
+}
+
 struct Recording {
     id: u64,
     open: Arc<AtomicBool>,
     ptt: bool,
     preferences: VoicePreferences,
-    speaking: Arc<AtomicBool>,
+    speaking: Arc<Playback>,
     signals: Signals,
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::Playback;
+
+    #[test]
+    fn overlapping_samples_stay_restricted_if_playback_ends_between_drains() {
+        let playback = Playback::default();
+        assert!(!playback.overlapped());
+        playback.set(true);
+        playback.set(false);
+        assert!(playback.overlapped());
+        assert!(!playback.overlapped());
+        playback.set(true);
+        assert!(playback.overlapped());
+        assert!(playback.overlapped());
+    }
 }
 
 impl Recording {
@@ -271,7 +316,7 @@ pub struct SystemDesktop {
     desk: Arc<Desk>,
     keys: Keys,
     speaking: Arc<Mutex<Option<Speaking>>>,
-    speaking_active: Arc<AtomicBool>,
+    speaking_active: Arc<Playback>,
     recording: Cell<u64>,
     listening: Cell<Option<Arc<AtomicBool>>>,
     holding: Cell<bool>,
@@ -314,7 +359,7 @@ impl SystemDesktop {
             }),
             keys,
             speaking: Arc::default(),
-            speaking_active: Arc::new(AtomicBool::new(false)),
+            speaking_active: Arc::default(),
             recording: Cell::default(),
             listening: Cell::default(),
             holding: Cell::default(),
@@ -718,7 +763,6 @@ impl Desktop for SystemDesktop {
             return;
         }
         self.stop_speaking();
-        self.speaking_active.store(false, Ordering::Release);
         let started = Instant::now();
         match opendive_platform::speak(text) {
             Ok(speech) => {
@@ -745,7 +789,7 @@ impl Desktop for SystemDesktop {
                         if speech.is_finished() {
                             log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
                             current.take();
-                            speaking_active.store(false, Ordering::Release);
+                            speaking_active.set(false);
                             return;
                         }
                         let active = speech.is_active();
@@ -756,22 +800,22 @@ impl Desktop for SystemDesktop {
                             ));
                             playback_started = true;
                         }
-                        speaking_active.store(active, Ordering::Release);
+                        speaking_active.set(active);
                     }
                 });
             }
             Err(error) => {
-                self.speaking_active.store(false, Ordering::Release);
+                self.speaking_active.set(false);
                 log::write(&format!("spoken response failed: {}", words::reason(&error)));
             }
         }
     }
 
     fn stop_speaking(&self) {
-        self.speaking_active.store(false, Ordering::Release);
         if let Some(speech) = locked(&self.speaking).take() {
             speech.stop();
         }
+        self.speaking_active.set(false);
     }
 
     fn open_logs(&self) -> Result<(), String> {
@@ -818,6 +862,9 @@ impl Desk {
     fn send(&self, line: &str, esc: bool) -> Result<Option<Ending>, String> {
         let line = line.trim();
         let mut session = self.session();
+        if self.stop.asked() {
+            return Ok(Some(Ending::Stopped));
+        }
         // Why an `open` opened nothing.
         let mut unopened = None;
         match Written::read(line) {
@@ -830,6 +877,9 @@ impl Desk {
                 }
                 let aim = aim.map_err(|error| failed("a command by hand", &error))?;
                 self.show(&aim);
+                if self.stop.asked() {
+                    return Ok(Some(Ending::Stopped));
+                }
                 match session.act(line) {
                     Ok(step) => {
                         log::write(&format!("by hand: {}", words::step(&step)));
@@ -945,7 +995,8 @@ impl Desk {
             }
         };
         // Without this the panel would never hear how a run ended that broke.
-        let ending = catch_unwind(AssertUnwindSafe(|| agent.run(&mut session, line, on))).map_err(|_| GOAL_BROKE.to_owned())?;
+        let ending = catch_unwind(AssertUnwindSafe(|| agent.run_dispatched(&mut session, line, on)))
+            .map_err(|_| GOAL_BROKE.to_owned())?;
         log::write(&log::ending(&ending));
         ending.map(Some).map_err(|error| error.to_string())
     }
@@ -1000,7 +1051,7 @@ impl Desk {
                 let recording = Sound::new(tail.rate(), samples);
                 if !recording.too_short() {
                     signals.tell(Progress::Writing);
-                    match write(&recording) {
+                    match write(&recording, SpeechPurpose::Transcript) {
                         Ok(words) => signals.tell(Progress::PushToTalkHeard(words)),
                         Err(message) => signals.tell(Progress::Unheard(message)),
                     }
@@ -1009,6 +1060,11 @@ impl Desk {
                 return;
             }
             let mut phrases = Phrases::with_settings(voice_preferences.activity);
+            let interrupt_settings = opendive_core::PhraseSettings {
+                pause: opendive_core::PhrasePause::Short,
+                ..voice_preferences.activity
+            };
+            let mut interruptions = Phrases::with_settings(interrupt_settings);
             let started = Instant::now();
             let mut sounded = false;
             let mut warned_no_sound = false;
@@ -1017,18 +1073,25 @@ impl Desk {
                 if !open.load(Ordering::Acquire) {
                     break;
                 }
-                // Local speech output must not become a new command or an approval. Drop the
-                // samples and reset VAD while the computer speaks; the mic resumes afterward.
-                if speaking.load(Ordering::Acquire) {
-                    let _ = listening.take();
-                    phrases = Phrases::with_settings(voice_preferences.activity);
-                    continue;
-                }
                 let sound = listening.take();
                 if let Some(error) = listening.error() {
                     log::write(&format!("the microphone stream failed: {}", words::reason(&error)));
                     signals.tell(Progress::MicrophoneFailed(error));
                     break;
+                }
+                // Keep the entire overlapping phrase in a separate detector, including its
+                // tail after playback ends. No transcript, approval or remote STT on this path.
+                if speaking.overlapped() || interruptions.speaking() {
+                    phrases = Phrases::with_settings(voice_preferences.activity);
+                    for phrase in interruptions.hear(&sound) {
+                        if open.load(Ordering::Acquire)
+                            && let Ok(words) = write(&phrase, SpeechPurpose::LocalStopOnly)
+                            && crate::panel::voice_stop(&words)
+                        {
+                            signals.tell(Progress::VoiceStop);
+                        }
+                    }
+                    continue;
                 }
                 if sound.samples().iter().any(|&sample| sample != 0) {
                     if !sounded {
@@ -1048,7 +1111,7 @@ impl Desk {
                     let audio_ms = phrase.samples().len() as u64 * 1_000 / u64::from(phrase.rate().max(1));
                     log::write(&format!("voice phrase ready: {audio_ms} ms audio"));
                     signals.tell(Progress::Writing);
-                    match write(&phrase) {
+                    match write(&phrase, SpeechPurpose::Transcript) {
                         Ok(words) => signals.tell(Progress::Heard(words)),
                         Err(message) => signals.tell(Progress::Unheard(message)),
                     }
@@ -1076,11 +1139,20 @@ impl Desk {
             Ok(model) => {
                 let counter = self.counter();
                 let model = model.with_spent(move |spent| counter.count(spent));
-                let mut fallback = None;
+                let mut fallback = std::sync::OnceLock::new();
                 let fallback_path = self.folders.voice();
                 let fallback_languages = languages.to_vec();
                 let fallback_language = language.map(str::to_owned);
-                Ok(Some(Box::new(move |sound| {
+                Ok(Some(Box::new(move |sound, purpose| {
+                    let mut local = || {
+                        fallback.get_or_init(|| {
+                            local_writer(fallback_path.clone(), fallback_languages.clone(), fallback_language.clone())
+                        });
+                        fallback.get_mut().and_then(Option::as_mut).map(|writer| writer(sound, purpose))
+                    };
+                    if purpose == SpeechPurpose::LocalStopOnly {
+                        return local().unwrap_or_else(|| Ok(String::new()));
+                    }
                     let started = Instant::now();
                     match model.words(sound) {
                         Ok(words) => {
@@ -1096,13 +1168,7 @@ impl Desk {
                                 "remote speech transcription failed after {} ms; trying local Whisper",
                                 started.elapsed().as_millis()
                             ));
-                            if fallback.is_none() {
-                                fallback = local_writer(fallback_path.clone(), fallback_languages.clone(), fallback_language.clone());
-                            }
-                            match fallback.as_mut() {
-                                Some(writer) => writer(sound),
-                                None => Err(unheard(error)),
-                            }
+                            local().unwrap_or_else(|| Err(unheard(error)))
                         }
                     }
                 })))
