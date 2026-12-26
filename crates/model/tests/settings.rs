@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use opendive_model::{Config, Provider, Settings};
+use opendive_model::{Config, Provider, Settings, VisionMode};
 
 /// A place for one test's file that no other test uses. It is emptied first.
 fn place(name: &str) -> PathBuf {
@@ -201,6 +201,34 @@ fn a_server_of_ones_own_needs_no_key_and_is_read_back() {
         serde_json::json!({ "provider": "server", "key": "", "model": "local-model", "address": "http://localhost:1234/v1" })
     );
     assert_eq!(Settings::read(&file), Some(settings));
+}
+
+#[test]
+fn vision_mode_is_saved_and_old_settings_keep_the_detailed_default() {
+    let file = place("vision-mode");
+    let mut settings = server("", "http://localhost:1234/v1").unwrap();
+    settings.vision_mode = VisionMode::Fast;
+
+    settings.save(&file).unwrap();
+
+    assert_eq!(Settings::read(&file), Some(settings));
+    assert_eq!(
+        serde_json::from_str::<Settings>(r#"{"provider":"server","key":"","model":"qwen","address":"http://localhost:1234/v1"}"#)
+            .unwrap()
+            .vision_mode,
+        VisionMode::Detailed
+    );
+}
+
+#[test]
+fn fast_vision_config_uses_a_smaller_frame_and_low_detail() {
+    let mut settings = server("", "http://localhost:1234/v1").unwrap();
+    settings.vision_mode = VisionMode::Fast;
+
+    let config = Config::from_settings(&settings).unwrap();
+
+    assert_eq!(config.vision_mode.frame_width(), 768);
+    assert_eq!(config.vision_mode.detail(), "low");
 }
 
 #[test]

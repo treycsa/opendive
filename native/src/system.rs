@@ -554,6 +554,7 @@ impl Desktop for SystemDesktop {
             model: settings.model.clone().unwrap_or_default(),
             key_end: settings.key_end().to_owned(),
             address: settings.address.clone().unwrap_or_default(),
+            vision_mode: settings.vision_mode,
         })
     }
 
@@ -567,15 +568,17 @@ impl Desktop for SystemDesktop {
 
     fn save_settings(&self, change: Change) -> Result<(), String> {
         let file = self.desk.folders.settings();
-        Settings::changed(
+        let mut settings = Settings::changed(
             Settings::read(&file).as_ref(),
             change.provider,
             &change.key,
             &change.model,
             &change.address,
-        )?
-        .save(&file)
-        .map_err(|error| format!("The settings could not be saved: {error}"))
+        )?;
+        settings.vision_mode = change.vision_mode;
+        settings
+            .save(&file)
+            .map_err(|error| format!("The settings could not be saved: {error}"))
     }
 
     fn forget_settings(&self) -> Result<(), String> {

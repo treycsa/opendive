@@ -53,7 +53,7 @@ impl<T: Transport> ChatModel<T> {
                 { "role": "user", "content": [
                     { "type": "text", "text": question(ask.goal, ask.controls, ask.past) },
                     // "high" keeps the picture at its own size, so a pixel the model names is a pixel of it.
-                    { "type": "image_url", "image_url": { "url": picture_url(ask.picture)?, "detail": "high" } },
+                    { "type": "image_url", "image_url": { "url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail() } },
                 ] },
             ],
         }))
@@ -72,6 +72,10 @@ impl<T: Transport> Model for ChatModel<T> {
             (self.on_spent)(spent);
         }
         reply_text(&body).ok_or_else(|| answer.unreadable())
+    }
+
+    fn frame_width(&self) -> u32 {
+        self.config.vision_mode.frame_width()
     }
 
     fn next_stream(&mut self, ask: &Ask<'_>, on_delta: &mut dyn FnMut(&str)) -> Result<String, ModelError> {

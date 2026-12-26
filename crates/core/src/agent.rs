@@ -17,7 +17,7 @@ use crate::gate::Danger;
 use crate::geometry::{Point, Scale};
 use crate::model::{Ask, Model, ModelError, Turn};
 use crate::prompt::{MAX_LINES, command_lines};
-use crate::session::{FRAME_WIDTH, Session};
+use crate::session::Session;
 
 /// The most turns one goal gets before the run gives up.
 pub const MAX_TURNS: usize = 25;
@@ -312,7 +312,8 @@ impl<M: Model> Agent<M> {
             }
             on(Event::Asking { turn });
             let capture_started = Instant::now();
-            let picture = session.look(FRAME_WIDTH)?;
+            let frame_width = self.model.frame_width();
+            let picture = session.look(frame_width)?;
             let capture_ms = capture_started.elapsed().as_millis();
             let controls_started = Instant::now();
             let controls = session.list_controls();
@@ -474,7 +475,7 @@ impl<M: Model> Agent<M> {
                 // A fast reply can beat the next sample. The person may also have used
                 // the mouse to approve, so compare against its position after hand-back.
                 if session.mode() == Mode::Drive && (results.is_empty() || approved_at.is_some()) {
-                    let current = session.peek(FRAME_WIDTH)?;
+                    let current = session.peek(frame_width)?;
                     let baseline = approved_at.or(cursor_at);
                     let moved = if let Some(at) = baseline {
                         let now = session.pointer()?;

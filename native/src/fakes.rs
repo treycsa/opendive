@@ -346,6 +346,7 @@ impl Desktop for FakeDesktop {
                 model: change.model.clone(),
                 key_end: String::new(),
                 address: String::new(),
+                vision_mode: change.vision_mode,
             });
             *self.model_name.borrow_mut() = if change.model.is_empty() {
                 "ChatGPT".to_owned()
@@ -374,6 +375,7 @@ impl Desktop for FakeDesktop {
             model: model.clone(),
             key_end,
             address: change.address.trim().to_owned(),
+            vision_mode: change.vision_mode,
         });
         *self.model_name.borrow_mut() = if model.is_empty() {
             format!("usual-{}-model", provider_name(change.provider))

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechThreshold, Spot};
+use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechThreshold, Spot, VisionMode};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -48,6 +48,7 @@ pub struct PanelView {
     microphone_area: Area,
     language_area: Area,
     model_area: Area,
+    vision_area: Area,
     display_area: Area,
     command: Entity<InputState>,
     key: Entity<InputState>,
@@ -129,6 +130,7 @@ impl PanelView {
             microphone_area: Area::default(),
             language_area: Area::default(),
             model_area: Area::default(),
+            vision_area: Area::default(),
             display_area: Area::default(),
             command,
             key,
@@ -1550,6 +1552,46 @@ impl PanelView {
             }
             if let Some(hint) = settings.model_hint() {
                 form = form.child(hint_under(hint, s));
+            }
+            if !matches!(
+                settings.provider(),
+                crate::desktop::Provider::ChatGpt | crate::desktop::Provider::Ollama
+            ) {
+                let mode = settings.vision_mode();
+                let shown = match mode {
+                    VisionMode::Fast => "Fast · 768 px",
+                    VisionMode::Detailed => "Detailed · 1280 px",
+                };
+                let button = pop_up_button(
+                    "vision-mode",
+                    "Screen detail",
+                    shown,
+                    true,
+                    s,
+                    self.handle("vision-mode", cx).as_ref(),
+                    &self.vision_area,
+                );
+                let selected = usize::from(mode == VisionMode::Detailed);
+                let button = button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let area = this.vision_area.clone();
+                    this.open_menu(
+                        &area,
+                        vec!["Fast · 768 px".to_owned(), "Detailed · 1280 px".to_owned()],
+                        Some(selected),
+                        window,
+                        cx,
+                        |panel, index| {
+                            if let Some(settings) = panel.model_settings_mut() {
+                                let mode = if index == 0 { VisionMode::Fast } else { VisionMode::Detailed };
+                                settings.choose_vision_mode(mode);
+                            }
+                        },
+                    );
+                }));
+                form = form
+                    .child(rule(s))
+                    .child(field_row("Screen detail", button, s))
+                    .child(hint_under("Fast can shorten vision turns; detailed keeps small text clearer.", s));
             }
         }
         let ready = settings.ready();

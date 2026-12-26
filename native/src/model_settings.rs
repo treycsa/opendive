@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use crate::desktop::{Change, CodexState, Desktop, Offered, OllamaState, Provider, Saved, message_of};
+use crate::desktop::{Change, CodexState, Desktop, Offered, OllamaState, Provider, Saved, VisionMode, message_of};
 use crate::models::{is_listed, models, takes_key};
 use crate::spent::spent_text;
 
@@ -117,6 +117,7 @@ pub struct ModelSettings {
     key: String,
     model: String,
     address: String,
+    vision_mode: VisionMode,
     custom: bool,
     /// What Codex said of itself. Nothing while it is asked.
     codex: Option<CodexState>,
@@ -138,6 +139,7 @@ impl ModelSettings {
             key: String::new(),
             model: String::new(),
             address: String::new(),
+            vision_mode: VisionMode::Detailed,
             custom: false,
             codex: None,
             ollama: None,
@@ -148,6 +150,7 @@ impl ModelSettings {
             page.provider = saved.provider;
             page.model.clone_from(&saved.model);
             page.address.clone_from(&saved.address);
+            page.vision_mode = saved.vision_mode;
             page.custom = by_hand(saved.provider, &saved.model);
             page.saved = Some(saved);
         }
@@ -187,6 +190,14 @@ impl ModelSettings {
 
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    pub fn vision_mode(&self) -> VisionMode {
+        self.vision_mode
+    }
+
+    pub fn choose_vision_mode(&mut self, mode: VisionMode) {
+        self.vision_mode = mode;
     }
 
     /// The model written by hand, for a server or a custom one.
@@ -405,6 +416,11 @@ impl ModelSettings {
         self.provider = next;
         self.custom = by_hand(next, &named);
         self.model = named;
+        self.vision_mode = self
+            .saved
+            .as_ref()
+            .filter(|saved| saved.provider == next)
+            .map_or(VisionMode::Detailed, |saved| saved.vision_mode);
         self.ask_program();
     }
 
@@ -445,6 +461,7 @@ impl ModelSettings {
             key: if listing { String::new() } else { self.key.clone() },
             model: self.chosen(),
             address: if server { self.address.clone() } else { String::new() },
+            vision_mode: self.vision_mode,
         };
         let saved = self.desktop.save_settings(change);
         self.finish(saved)
