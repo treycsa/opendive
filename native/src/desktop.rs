@@ -183,7 +183,7 @@ pub enum Progress {
     /// last told.
     Level(Vec<f32>),
     /// The open microphone has received no sound for five seconds. It stays open for hands-free use.
-    NoSound,
+    NoSound { callbacks: u64, nonzero_values: u64 },
     /// The microphone has received sound after a no-input warning.
     SoundDetected,
     /// The microphone stream failed after it was opened.

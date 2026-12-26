@@ -1141,7 +1141,10 @@ impl Desk {
                         health.sample_values,
                         health.nonzero_values
                     ));
-                    signals.tell(Progress::NoSound);
+                    signals.tell(Progress::NoSound {
+                        callbacks: health.callbacks,
+                        nonzero_values: health.nonzero_values,
+                    });
                 }
                 signals.tell(Progress::Level(levels(&sound)));
                 for phrase in phrases.hear(&sound) {

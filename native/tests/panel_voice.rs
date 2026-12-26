@@ -118,6 +118,29 @@ fn microphone_check_keeps_listening_and_does_not_swallow_commands() {
 }
 
 #[test]
+fn no_microphone_callbacks_explain_that_the_selected_input_is_not_delivering_audio() {
+    let mut window = open();
+
+    window.tell(Progress::NoSound { callbacks: 0, nonzero_values: 0 });
+
+    assert!(window.note().contains("No microphone audio has arrived for 5 seconds"));
+    assert!(window.note().contains("selected microphone is awake and connected"));
+    assert!(!window.note().to_lowercase().contains("privacy"));
+    assert_eq!(window.panel.voice(), Voice::Listening);
+}
+
+#[test]
+fn silent_microphone_callbacks_do_not_blame_privacy_settings() {
+    let mut window = open();
+
+    window.tell(Progress::NoSound { callbacks: 20, nonzero_values: 0 });
+
+    assert!(window.note().contains("The selected microphone is delivering silence"));
+    assert!(window.note().contains("check the headset mute"));
+    assert_eq!(window.panel.voice(), Voice::Listening);
+}
+
+#[test]
 fn listens_as_soon_as_it_opens_with_nothing_held() {
     let window = open();
 
