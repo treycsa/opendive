@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.24 - 2026-12-26
+
+- Add a saved Fast screen detail option for OpenAI-compatible model servers, using 768px frames and low image detail to reduce vision latency. Detailed 1280px frames stay the default for clearer small text.
+
 ## 0.1.23 - 2026-12-26
 
 - Drop one `.txt`, `.md`, or `.markdown` note onto the command box to open it in its default app and stage a follow-up task. Note contents are not imported or uploaded, and the task is not submitted automatically.
