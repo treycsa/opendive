@@ -4,7 +4,7 @@
 //! Only what a control is, what it is called and where it is are asked for. The text in a field
 //! never is, so neither is a password.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::thread;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use crate::front::InFront;
 
 /// The longest a turn waits for the list. A program answers for its own window, so a slow or hung
 /// one could hold it up for as long as it likes.
-const LIST_LIMIT: Duration = Duration::from_millis(1500);
+const LIST_LIMIT: Duration = Duration::from_millis(300);
 
 /// The longest a command waits to have one control read again.
 const AGAIN_LIMIT: Duration = Duration::from_millis(500);
@@ -56,7 +56,7 @@ const ROLES: [(ControlType, &str); 17] = [
 /// is left behind, to end by itself once it does, and the next reading starts another.
 #[derive(Debug, Default)]
 pub struct SystemControls {
-    reader: Option<Sender<Request>>,
+    reader: Option<SyncSender<Request>>,
 }
 
 /// What the reading thread is asked, and where its answer goes.
@@ -99,19 +99,27 @@ impl Controls for SystemControls {
 impl SystemControls {
     /// The answer, or nothing when there is none in time.
     fn ask<T>(&mut self, limit: Duration, request: impl FnOnce(Sender<T>) -> Request) -> Option<T> {
-        let (answer, answered) = channel();
-        let reader = self.reader.get_or_insert_with(|| {
-            let (reader, requests) = channel();
+        if self.reader.is_none() {
+            let (reader, requests) = sync_channel(1);
             thread::spawn(move || read(&requests));
-            reader
-        });
-        // A send that fails drops `answer`, so the wait below ends at once.
-        let _ = reader.send(request(answer));
-        let read = answered.recv_timeout(limit).ok();
-        if read.is_none() {
-            self.reader = None;
+            self.reader = Some(reader);
         }
-        read
+        ask_over(&mut self.reader, limit, request)
+    }
+}
+
+/// Sends one request without blocking behind a slow UI Automation provider. A timed-out worker is
+/// reused, and its one-item queue prevents later turns from building an unbounded backlog.
+fn ask_over<T>(reader: &mut Option<SyncSender<Request>>, limit: Duration, request: impl FnOnce(Sender<T>) -> Request) -> Option<T> {
+    let (answer, answered) = channel();
+    let sent = reader.as_ref()?.try_send(request(answer));
+    match sent {
+        Ok(()) => answered.recv_timeout(limit).ok(),
+        Err(TrySendError::Full(_)) => None,
+        Err(TrySendError::Disconnected(_)) => {
+            *reader = None;
+            None
+        }
     }
 }
 
@@ -129,6 +137,49 @@ fn read(requests: &Receiver<Request>) {
             Request::Front(answer) => drop(answer.send(InFront::find().and_then(|front| front.told()))),
             Request::GiveBack(answer) => drop(answer.send(reader.give_back().unwrap_or(false))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_out_control_reader_keeps_one_bounded_queued_request() {
+        let (sender, requests) = sync_channel(1);
+        let worker = thread::spawn(move || {
+            if let Ok(Request::Front(answer)) = requests.recv() {
+                thread::sleep(Duration::from_millis(50));
+                let _ = answer.send(None);
+            }
+            let _ = requests.recv();
+        });
+        let mut reader = Some(sender);
+
+        assert!(ask_over(&mut reader, Duration::from_millis(5), Request::Front).is_none());
+        assert!(reader.is_some());
+        assert!(ask_over(&mut reader, Duration::from_millis(5), Request::Front).is_none());
+
+        let started = std::time::Instant::now();
+        assert!(ask_over(&mut reader, Duration::from_secs(1), Request::Front).is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(reader.is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn disconnected_control_reader_is_discarded() {
+        let (sender, requests) = sync_channel(1);
+        drop(requests);
+        let mut reader = Some(sender);
+
+        assert!(ask_over(&mut reader, Duration::from_millis(5), Request::Front).is_none());
+        assert!(reader.is_none());
+    }
+
+    #[test]
+    fn accessibility_listing_has_a_short_per_turn_budget() {
+        assert_eq!(LIST_LIMIT, Duration::from_millis(300));
     }
 }
 
