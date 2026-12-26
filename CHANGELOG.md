@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Give Chrome bookmark moves and tab pin/group tasks a concrete identity-and-verify workflow, and state the limits of screenshot-only browser verification.
+
 ## 0.1.30 - 2026-12-26
 
 - Require visible verification before claiming desktop changes succeeded, and clarify Chrome bookmark, pinned-tab, and tab-group handling.
