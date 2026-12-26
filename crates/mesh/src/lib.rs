@@ -171,6 +171,23 @@ impl IdentityKeyPair {
             signature: key_pair.sign(&message).as_ref().to_vec(),
         })
     }
+
+    /// Signs the exact grant only when this key belongs to the requested role in its transcript.
+    /// On the companion this is the final local-consent acknowledgement.
+    pub fn sign_grant(&self, grant: &CapabilityGrant, role: PairingRole) -> Result<PairingSignature, PairingError> {
+        if grant.transcript.identity_key(role) != self.public_key || !grant.capabilities.is_subset(grant.transcript.capabilities()) {
+            return Err(PairingError::InvalidGrant);
+        }
+        if role == PairingRole::Companion {
+            grant.verify_controller()?;
+        }
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&self.seed).map_err(|_| PairingError::InvalidIdentityKey)?;
+        let message = grant.transcript.grant_signing_bytes(&grant.capabilities, role)?;
+        Ok(PairingSignature {
+            role,
+            signature: key_pair.sign(&message).as_ref().to_vec(),
+        })
+    }
 }
 
 impl Drop for IdentityKeyPair {
@@ -325,6 +342,27 @@ impl PairingTranscript {
         Ok(bytes)
     }
 
+    fn grant_signing_bytes(&self, capabilities: &BTreeSet<Capability>, role: PairingRole) -> Result<Vec<u8>, PairingError> {
+        let mut bytes = Vec::with_capacity(512);
+        bytes.extend_from_slice(b"OpenDive capability grant\0v1");
+        bytes.push(match role {
+            PairingRole::Controller => 1,
+            PairingRole::Companion => 2,
+        });
+        bytes.extend_from_slice(&self.signing_bytes(PairingRole::Controller)?);
+        bytes.extend_from_slice(&self.signing_bytes(PairingRole::Companion)?);
+        let count = u16::try_from(capabilities.len()).map_err(|_| PairingError::InvalidTranscript)?;
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for capability in capabilities {
+            bytes.push(match capability {
+                Capability::ScreenRead => 1,
+                Capability::DesktopControl => 2,
+                Capability::CameraCapture => 3,
+            });
+        }
+        Ok(bytes)
+    }
+
     pub fn verify(&self, signature: &PairingSignature) -> Result<(), PairingError> {
         if signature.signature.len() != 64 {
             return Err(PairingError::InvalidSignature);
@@ -333,6 +371,90 @@ impl PairingTranscript {
             .verify(&self.signing_bytes(signature.role)?, &signature.signature)
             .map_err(|_| PairingError::InvalidSignature)
     }
+}
+
+/// The controller's exact capability grant. Both signatures bind to this grant, the complete
+/// pairing transcript, both identities, and both nonces. The companion must sign only after its
+/// local owner approves the exact capabilities shown by the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapabilityGrant {
+    transcript: PairingTranscript,
+    capabilities: BTreeSet<Capability>,
+    controller_signature: PairingSignature,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityGrantWire {
+    transcript: PairingTranscript,
+    capabilities: BTreeSet<Capability>,
+    controller_signature: PairingSignature,
+}
+
+impl<'de> Deserialize<'de> for CapabilityGrant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CapabilityGrantWire::deserialize(deserializer)?;
+        let grant = Self {
+            transcript: wire.transcript,
+            capabilities: wire.capabilities,
+            controller_signature: wire.controller_signature,
+        };
+        grant.verify_controller().map_err(serde::de::Error::custom)?;
+        Ok(grant)
+    }
+}
+
+impl CapabilityGrant {
+    pub fn pairing_id(&self) -> PairingId {
+        self.transcript.pairing_id()
+    }
+
+    pub fn controller_node_id(&self) -> NodeId {
+        self.transcript.controller_node_id()
+    }
+
+    pub fn companion_node_id(&self) -> NodeId {
+        self.transcript.companion_node_id()
+    }
+
+    pub fn capabilities(&self) -> &BTreeSet<Capability> {
+        &self.capabilities
+    }
+
+    pub fn controller_signature(&self) -> &PairingSignature {
+        &self.controller_signature
+    }
+
+    pub fn verify_controller(&self) -> Result<(), PairingError> {
+        if self.controller_signature.role() != PairingRole::Controller || !self.capabilities.is_subset(self.transcript.capabilities()) {
+            return Err(PairingError::InvalidGrant);
+        }
+        verify_grant_signature(&self.transcript, &self.capabilities, &self.controller_signature)
+    }
+
+    pub fn verify_companion_acknowledgement(&self, acknowledgement: &PairingSignature) -> Result<(), PairingError> {
+        if acknowledgement.role() != PairingRole::Companion || !self.capabilities.is_subset(self.transcript.capabilities()) {
+            return Err(PairingError::InvalidGrant);
+        }
+        self.verify_controller()?;
+        verify_grant_signature(&self.transcript, &self.capabilities, acknowledgement)
+    }
+}
+
+fn verify_grant_signature(
+    transcript: &PairingTranscript,
+    capabilities: &BTreeSet<Capability>,
+    signature: &PairingSignature,
+) -> Result<(), PairingError> {
+    if signature.signature.len() != 64 {
+        return Err(PairingError::InvalidSignature);
+    }
+    UnparsedPublicKey::new(&ED25519, transcript.identity_key(signature.role()).as_bytes())
+        .verify(
+            &transcript.grant_signing_bytes(capabilities, signature.role())?,
+            &signature.signature,
+        )
+        .map_err(|_| PairingError::InvalidSignature)
 }
 
 #[derive(Deserialize)]
@@ -617,8 +739,8 @@ impl PairingPeer {
     }
 }
 
-/// A peer approved by this controller. This local record is not proof of remote acknowledgement,
-/// persistent trust, or permission to open a transport; `capabilities` are local grants.
+/// A peer approved by both identities for this exact capability set. The record is in-memory only;
+/// it is not persistent trust or permission to open an unauthenticated transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairedNode {
     pub node_id: NodeId,
@@ -1165,6 +1287,8 @@ struct PendingPairing {
     code_digest: SecretDigest,
     attempts: u8,
     peer: Option<PairingPeer>,
+    transcript: Option<PairingTranscript>,
+    grant: Option<CapabilityGrant>,
 }
 
 /// A peer whose Ed25519 transcript proof passed verification after the transport asserted a
@@ -1255,8 +1379,8 @@ pub enum PairingAttempt {
     InvalidCode {
         attempts_remaining: u8,
     },
-    /// A locally valid code. The returned controller proof can be sent to the companion, but the
-    /// local record is not fully paired until a later bilateral-acknowledgement protocol exists.
+    /// A locally valid code. The controller still needs to approve capabilities and verify the
+    /// companion's signed acknowledgement of the exact grant before pairing completes.
     AwaitingApproval {
         node_id: NodeId,
         transcript: PairingTranscript,
@@ -1316,6 +1440,12 @@ pub enum PairingError {
     AlreadyPaired,
     #[error("a requested capability was not reported by the authenticated peer")]
     UnsupportedCapability,
+    #[error("the companion acknowledgement does not match the approved capability grant")]
+    InvalidGrant,
+    #[error("the capability grant was already issued for this offer")]
+    GrantAlreadyIssued,
+    #[error("the companion has not acknowledged the capability grant")]
+    GrantNotAcknowledged,
     #[error("peer protocol {peer:?} is incompatible with local protocol {local:?}")]
     IncompatibleProtocol { peer: ProtocolVersion, local: ProtocolVersion },
     #[error("the pairing lifetime cannot be represented by the monotonic clock")]
@@ -1368,6 +1498,8 @@ impl PairingManager {
                         code_digest: SecretDigest(code.digest()),
                         attempts: 0,
                         peer: None,
+                        transcript: None,
+                        grant: None,
                     },
                 );
                 return Ok(PairingOffer {
@@ -1505,6 +1637,7 @@ impl PairingManager {
         let transcript = authenticated.transcript;
         let controller_proof = self.identity.sign_transcript(&transcript, PairingRole::Controller)?;
         pending.peer = Some(peer);
+        pending.transcript = Some(transcript.clone());
         Ok(PairingAttempt::AwaitingApproval {
             node_id,
             transcript,
@@ -1512,17 +1645,21 @@ impl PairingManager {
         })
     }
 
-    /// Locally approves a verified peer and grants only capabilities selected by the user.
+    /// Locally approves exact capabilities and returns a controller-signed grant. The peer is not
+    /// added to the paired set until [`Self::acknowledge_grant`] verifies the companion signature.
     pub fn approve(
         &mut self,
         offer_id: PairingId,
         granted_capabilities: BTreeSet<Capability>,
         now: Instant,
-    ) -> Result<PairedNode, PairingError> {
+    ) -> Result<CapabilityGrant, PairingError> {
         let pending = self.pending.get(&offer_id).ok_or(PairingError::UnknownOffer)?;
         if now >= pending.expires_at {
             self.pending.remove(&offer_id);
             return Err(PairingError::Expired);
+        }
+        if pending.grant.is_some() {
+            return Err(PairingError::GrantAlreadyIssued);
         }
         let peer = pending.peer.as_ref().ok_or(PairingError::NotAwaitingApproval)?;
         if peer.protocol_version != PROTOCOL_VERSION {
@@ -1533,6 +1670,46 @@ impl PairingManager {
         }
         if !granted_capabilities.is_subset(&peer.reported_capabilities) {
             return Err(PairingError::UnsupportedCapability);
+        }
+        let transcript = pending.transcript.clone().ok_or(PairingError::NotAwaitingApproval)?;
+        let controller_signature = self.identity.sign_grant(
+            &CapabilityGrant {
+                transcript: transcript.clone(),
+                capabilities: granted_capabilities.clone(),
+                controller_signature: PairingSignature {
+                    role: PairingRole::Controller,
+                    signature: Vec::new(),
+                },
+            },
+            PairingRole::Controller,
+        )?;
+        let grant = CapabilityGrant {
+            transcript,
+            capabilities: granted_capabilities,
+            controller_signature,
+        };
+        self.pending.get_mut(&offer_id).ok_or(PairingError::UnknownOffer)?.grant = Some(grant.clone());
+        Ok(grant)
+    }
+
+    /// Completes pairing only when the companion proves possession of the transcript identity key
+    /// and acknowledges the exact controller-approved capability set.
+    pub fn acknowledge_grant(
+        &mut self,
+        offer_id: PairingId,
+        acknowledgement: PairingSignature,
+        now: Instant,
+    ) -> Result<PairedNode, PairingError> {
+        let pending = self.pending.get(&offer_id).ok_or(PairingError::UnknownOffer)?;
+        if now >= pending.expires_at {
+            self.pending.remove(&offer_id);
+            return Err(PairingError::Expired);
+        }
+        let grant = pending.grant.clone().ok_or(PairingError::GrantNotAcknowledged)?;
+        grant.verify_companion_acknowledgement(&acknowledgement)?;
+        let peer = pending.peer.as_ref().ok_or(PairingError::NotAwaitingApproval)?;
+        if grant.companion_node_id() != peer.node_id() || grant.pairing_id() != offer_id {
+            return Err(PairingError::InvalidGrant);
         }
         let peer = self
             .pending
@@ -1550,7 +1727,7 @@ impl PairingManager {
             tailnet_id: peer.tailnet_id,
             host_label: peer.host_label,
             operating_system: peer.operating_system,
-            capabilities: granted_capabilities,
+            capabilities: grant.capabilities.clone(),
             // Pairing approval may outlive the socket used for the handshake. Only a later
             // authenticated live connection may set an allowlisted peer to Online.
             status: NodeStatus::Unknown,
@@ -1622,4 +1799,154 @@ fn pairing_code_digest(code: &str) -> Option<[u8; 32]> {
     let digest = Sha256::digest(normalized).into();
     normalized.zeroize();
     Some(digest)
+}
+
+#[cfg(test)]
+mod pairing_grant_tests {
+    use super::*;
+
+    fn identity(byte: u8) -> IdentityKeyPair {
+        IdentityKeyPair::from_seed(&mut [byte; 32]).expect("valid deterministic test identity")
+    }
+
+    fn capabilities() -> BTreeSet<Capability> {
+        [Capability::ScreenRead, Capability::DesktopControl].into_iter().collect()
+    }
+
+    #[test]
+    fn controller_pairing_waits_for_exact_companion_grant_acknowledgement() {
+        let now = Instant::now();
+        let controller = identity(11);
+        let companion = identity(12);
+        let controller_tailnet = TailnetNodeId::new("controller-node").unwrap();
+        let companion_tailnet = TailnetNodeId::new("companion-node").unwrap();
+        let candidate = Candidate::new(companion_tailnet.clone(), "companion", OperatingSystem::Macos, Reachability::Online).unwrap();
+        let mut manager = PairingManager::new(controller, controller_tailnet, PairingPolicy::default());
+        let offer = manager.create_offer(candidate.clone(), now).unwrap();
+        let reported = capabilities();
+        let peer = PairingPeer {
+            identity_key: companion.public_key(),
+            tailnet_id: companion_tailnet.clone(),
+            host_label: "companion".to_owned(),
+            operating_system: OperatingSystem::Macos,
+            reported_capabilities: reported.clone(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let transcript = PairingTranscript::new(
+            offer.id,
+            PROTOCOL_VERSION,
+            offer.controller_tailnet_id.clone(),
+            offer.controller_key,
+            offer.controller_nonce,
+            companion_tailnet.clone(),
+            companion.public_key(),
+            "companion".to_owned(),
+            OperatingSystem::Macos,
+            [13; 32],
+            reported,
+        )
+        .unwrap();
+        let companion_proof = companion.sign_transcript(&transcript, PairingRole::Companion).unwrap();
+        let authenticated = manager
+            .authenticate_peer_after_whois(
+                offer.id,
+                &companion_tailnet,
+                &companion_tailnet,
+                peer,
+                [13; 32],
+                companion_proof,
+                now,
+            )
+            .unwrap();
+        let PairingAttempt::AwaitingApproval { .. } = manager
+            .attempt(
+                offer.id,
+                &companion_tailnet,
+                &offer.code.expose_for_local_display(),
+                authenticated,
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("valid code should await local approval")
+        };
+
+        let grant = manager.approve(offer.id, capabilities(), now).unwrap();
+        let node_id = grant.companion_node_id();
+        assert!(manager.paired(node_id).is_none(), "local approval alone is not pairing");
+        assert_eq!(manager.paired_nodes().count(), 0);
+
+        let mut altered_grant = grant.clone();
+        altered_grant.capabilities.remove(&Capability::DesktopControl);
+        assert_eq!(altered_grant.verify_controller(), Err(PairingError::InvalidSignature));
+        assert_eq!(
+            companion.sign_grant(&altered_grant, PairingRole::Companion),
+            Err(PairingError::InvalidSignature)
+        );
+        let mut wire = serde_json::to_value(&grant).unwrap();
+        wire["capabilities"] = serde_json::json!(["screen_read"]);
+        assert!(serde_json::from_value::<CapabilityGrant>(wire).is_err());
+
+        let acknowledgement = companion.sign_grant(&grant, PairingRole::Companion).unwrap();
+        let paired = manager.acknowledge_grant(offer.id, acknowledgement, now).unwrap();
+        assert_eq!(paired.node_id, node_id);
+        assert_eq!(&paired.capabilities, grant.capabilities());
+        assert!(manager.paired(node_id).is_some());
+    }
+
+    #[test]
+    fn transcript_signature_cannot_acknowledge_a_capability_grant() {
+        let now = Instant::now();
+        let controller = identity(21);
+        let companion = identity(22);
+        let controller_tailnet = TailnetNodeId::new("controller-node").unwrap();
+        let companion_tailnet = TailnetNodeId::new("companion-node").unwrap();
+        let candidate = Candidate::new(companion_tailnet.clone(), "companion", OperatingSystem::Macos, Reachability::Online).unwrap();
+        let mut manager = PairingManager::new(controller, controller_tailnet, PairingPolicy::default());
+        let offer = manager.create_offer(candidate, now).unwrap();
+        let reported = capabilities();
+        let transcript = PairingTranscript::new(
+            offer.id,
+            PROTOCOL_VERSION,
+            offer.controller_tailnet_id.clone(),
+            offer.controller_key,
+            offer.controller_nonce,
+            companion_tailnet.clone(),
+            companion.public_key(),
+            "companion".to_owned(),
+            OperatingSystem::Macos,
+            [23; 32],
+            reported.clone(),
+        )
+        .unwrap();
+        let peer = PairingPeer {
+            identity_key: companion.public_key(),
+            tailnet_id: companion_tailnet.clone(),
+            host_label: "companion".to_owned(),
+            operating_system: OperatingSystem::Macos,
+            reported_capabilities: reported,
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let proof = companion.sign_transcript(&transcript, PairingRole::Companion).unwrap();
+        let authenticated = manager
+            .authenticate_peer_after_whois(offer.id, &companion_tailnet, &companion_tailnet, peer, [23; 32], proof, now)
+            .unwrap();
+        let _ = manager
+            .attempt(
+                offer.id,
+                &companion_tailnet,
+                &offer.code.expose_for_local_display(),
+                authenticated,
+                now,
+            )
+            .unwrap();
+        let grant = manager.approve(offer.id, capabilities(), now).unwrap();
+
+        let wrong_acknowledgement = companion.sign_transcript(&transcript, PairingRole::Companion).unwrap();
+        assert_eq!(
+            manager.acknowledge_grant(offer.id, wrong_acknowledgement, now),
+            Err(PairingError::InvalidSignature)
+        );
+        assert!(manager.paired(grant.companion_node_id()).is_none());
+    }
 }
