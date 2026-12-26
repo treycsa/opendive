@@ -24,7 +24,9 @@ OpenDive sends one JSON text frame per request:
 
 Each authenticated request gets one correlated JSON reply. Successful replies use `data.kind` `inspection` or `mutation`; errors return a bounded `code` and `message`. Incoming text frames are limited to 64 KiB and strictly validated before any Chrome API call. Result pages contain no more than 50 items total, counting returned group members. Bookmark results include folder paths; returned groups include as many members as fit the cap and set `truncated` when more are present. Group mutation replies confirm group metadata after tab and group state has been re-read.
 
-Bookmark moves, pin changes, and group changes require exact current IDs and expected properties. Stale state returns `conflict`. Mutations are re-read through Chrome APIs and must match requested state before success is reported. Grouping rejects pinned tabs, and pinning a grouped tab requires an explicit ungroup operation first.
+Tab IDs are decimal strings on the wire. Bookmark inspection records include the slash-separated path of their containing folders; folder records include their full path and parent ID. Group inspection records include Chrome's `collapsed` state and nested tab members. Group mutation replies carry the four group identity fields without inspection-only members.
+
+Bookmark moves, folder creation and renaming, pin changes, and group changes require exact current IDs and expected properties. A move destination includes `{id,title,parent_id,path}` and all four fields are checked both before and after the move. `create_folder` checks the parent tuple and verifies the new child path; `rename_folder` checks the current folder tuple and verifies its new title and path. Duplicate sibling folder names are rejected to avoid accidental duplicate creation or ambiguous renames. Stale state returns `conflict`. Mutations are re-read through Chrome APIs and must match requested state before success is reported. Grouping rejects pinned tabs, and pinning a grouped tab requires an explicit ungroup operation first.
 
 ## Tests
 

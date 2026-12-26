@@ -4,6 +4,8 @@ const MAX_OFFSET = 10_000;
 const MAX_REQUEST_ID_LENGTH = 128;
 const MAX_QUERY_LENGTH = 256;
 const MAX_BOOKMARK_DEPTH = 256;
+const MAX_FIELD_LENGTH = 8_192;
+const MAX_GROUP_TITLE_LENGTH = 80;
 const GROUP_COLORS = new Set([
   "grey",
   "blue",
@@ -40,8 +42,8 @@ function exactKeys(value, allowed, label) {
   }
 }
 
-function requireString(value, label, { allowEmpty = false, max = 4096 } = {}) {
-  if (typeof value !== "string" || (!allowEmpty && value.trim().length === 0) || value.length > max) {
+function requireString(value, label, { allowEmpty = false, max = MAX_FIELD_LENGTH } = {}) {
+  if (typeof value !== "string" || (!allowEmpty && value.trim().length === 0) || Array.from(value).length > max) {
     fail("invalid_request", `${label} must be a ${allowEmpty ? "string" : "nonempty string"} of at most ${max} characters.`);
   }
   return value;
@@ -54,14 +56,30 @@ function requireInteger(value, label, { min = 0, max = Number.MAX_SAFE_INTEGER }
   return value;
 }
 
+function chromeTabId(value, label) {
+  if (!/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    fail("invalid_request", `${label} must be a decimal Chrome tab id.`);
+  }
+  return Number(value);
+}
+
 function validateTabExpectation(tab, label = "tab") {
   exactKeys(tab, ["id", "title", "url", "window_id", "pinned", "group_id"], label);
-  requireInteger(tab.id, `${label}.id`, { min: 0 });
+  requireString(tab.id, `${label}.id`);
+  chromeTabId(tab.id, `${label}.id`);
   requireString(tab.title, `${label}.title`, { allowEmpty: true });
-  requireString(tab.url, `${label}.url`, { allowEmpty: true, max: 16_384 });
+  requireString(tab.url, `${label}.url`);
   requireInteger(tab.window_id, `${label}.window_id`, { min: 0 });
   if (typeof tab.pinned !== "boolean") fail("invalid_request", `${label}.pinned must be a boolean.`);
   requireInteger(tab.group_id, `${label}.group_id`, { min: -1 });
+}
+
+function validateFolderExpectation(folder, label = "folder") {
+  exactKeys(folder, ["id", "title", "parent_id", "path"], label);
+  requireString(folder.id, `${label}.id`);
+  requireString(folder.title, `${label}.title`, { allowEmpty: true });
+  if (folder.parent_id !== null) requireString(folder.parent_id, `${label}.parent_id`);
+  requireString(folder.path, `${label}.path`);
 }
 
 function validateCommand(command) {
@@ -94,13 +112,25 @@ function validateCommand(command) {
   if (command.op === "move_bookmark") {
     exactKeys(command, ["op", "bookmark", "destination"], "command");
     exactKeys(command.bookmark, ["id", "title", "url", "parent_id"], "bookmark");
-    requireString(command.bookmark.id, "bookmark.id", { max: 128 });
+    requireString(command.bookmark.id, "bookmark.id");
     requireString(command.bookmark.title, "bookmark.title", { allowEmpty: true });
-    requireString(command.bookmark.url, "bookmark.url", { allowEmpty: true, max: 16_384 });
-    requireString(command.bookmark.parent_id, "bookmark.parent_id", { max: 128 });
-    exactKeys(command.destination, ["id", "title"], "destination");
-    requireString(command.destination.id, "destination.id", { max: 128 });
-    requireString(command.destination.title, "destination.title", { allowEmpty: true });
+    requireString(command.bookmark.url, "bookmark.url");
+    requireString(command.bookmark.parent_id, "bookmark.parent_id");
+    validateFolderExpectation(command.destination, "destination");
+    return;
+  }
+
+  if (command.op === "create_folder") {
+    exactKeys(command, ["op", "parent", "title"], "command");
+    validateFolderExpectation(command.parent, "parent");
+    requireString(command.title, "title");
+    return;
+  }
+
+  if (command.op === "rename_folder") {
+    exactKeys(command, ["op", "folder", "title"], "command");
+    validateFolderExpectation(command.folder, "folder");
+    requireString(command.title, "title");
     return;
   }
 
@@ -126,14 +156,14 @@ function validateCommand(command) {
     exactKeys(command.target, ["kind", "id", "title", "window_id", "color"], "target");
     if (command.target.kind === "existing") {
       requireInteger(command.target.id, "target.id", { min: 0 });
-      requireString(command.target.title, "target.title", { allowEmpty: true });
+      requireString(command.target.title, "target.title", { allowEmpty: true, max: MAX_GROUP_TITLE_LENGTH });
       requireInteger(command.target.window_id, "target.window_id", { min: 0 });
-      if (own(command.target, "color")) fail("invalid_request", "existing target must not include color.");
+      if (!GROUP_COLORS.has(command.target.color)) fail("invalid_request", "target.color is not a supported Chrome tab group color.");
     } else if (command.target.kind === "create") {
       if (own(command.target, "id") || own(command.target, "window_id")) {
         fail("invalid_request", "create target must not include id or window_id.");
       }
-      requireString(command.target.title, "target.title", { max: 80 });
+      requireString(command.target.title, "target.title", { max: MAX_GROUP_TITLE_LENGTH });
       if (!GROUP_COLORS.has(command.target.color)) fail("invalid_request", "target.color is not a supported Chrome tab group color.");
     } else if (command.target.kind === "ungroup") {
       if (["id", "title", "window_id", "color"].some((key) => own(command.target, key))) {
@@ -191,17 +221,27 @@ function errorResponse(requestId, error) {
 }
 
 function tabState(tab) {
-  return {
-    id: tab.id,
+  const state = {
+    id: String(tab.id),
     title: typeof tab.title === "string" ? tab.title : "",
     url: typeof tab.url === "string" ? tab.url : "",
     window_id: tab.windowId,
     pinned: Boolean(tab.pinned),
     group_id: Number.isSafeInteger(tab.groupId) ? tab.groupId : -1,
   };
+  requireString(state.id, "tab.id");
+  requireString(state.title, "tab.title", { allowEmpty: true });
+  requireString(state.url, "tab.url");
+  requireInteger(state.window_id, "tab.window_id");
+  requireInteger(state.group_id, "tab.group_id", { min: -1 });
+  return state;
 }
 
 function groupState(group, members = []) {
+  requireInteger(group.id, "group.id");
+  requireString(group.title, "group.title", { allowEmpty: true, max: MAX_GROUP_TITLE_LENGTH });
+  if (!GROUP_COLORS.has(group.color)) fail("invalid_state", "Chrome returned an unsupported tab group color.");
+  requireInteger(group.windowId, "group.window_id");
   return {
     id: group.id,
     title: group.title,
@@ -229,17 +269,71 @@ function flattenBookmarks(nodes, parent = null, ancestors = [], result = []) {
 }
 
 function bookmarkState(node, path) {
-  return {
+  const state = {
     id: node.id,
     title: node.title,
     url: node.url,
     parent_id: node.parentId,
-    path,
+    path: path.map((folder) => folder.title).join("/"),
   };
+  requireString(state.id, "bookmark.id");
+  requireString(state.title, "bookmark.title", { allowEmpty: true });
+  requireString(state.url, "bookmark.url");
+  requireString(state.parent_id, "bookmark.parent_id");
+  requireString(state.path, "bookmark.path");
+  return state;
 }
 
 function folderState(node, path) {
-  return { id: node.id, title: node.title, parent_id: node.parentId, path };
+  const state = {
+    id: node.id,
+    title: node.title,
+    parent_id: node.parentId === undefined || node.parentId === "0" ? null : node.parentId,
+    path: [...path.map((folder) => folder.title), node.title].join("/"),
+  };
+  requireString(state.id, "folder.id");
+  requireString(state.title, "folder.title", { allowEmpty: true });
+  if (state.parent_id !== null) requireString(state.parent_id, "folder.parent_id");
+  requireString(state.path, "folder.path");
+  return state;
+}
+
+function sameFolderState(actual, expected) {
+  return actual.id === expected.id
+    && actual.title === expected.title
+    && actual.parent_id === expected.parent_id
+    && actual.path === expected.path;
+}
+
+async function getFolderState(chromeApi, id) {
+  const tree = await chromeApi.bookmarks.getTree();
+  const matches = flattenBookmarks(tree).filter(({ node }) => node.id === id && node.url === undefined);
+  if (matches.length !== 1) {
+    fail(matches.length > 1 ? "ambiguous" : "not_found", `Folder id '${id}' did not resolve to exactly one folder.`);
+  }
+  return folderState(matches[0].node, matches[0].path);
+}
+
+async function requireCurrentFolder(chromeApi, expected, label = "Folder") {
+  const node = await getSingleBookmark(chromeApi, expected.id, label);
+  if (node.url !== undefined) fail("conflict", `${label} id '${expected.id}' is not a folder.`);
+  const current = await getFolderState(chromeApi, node.id);
+  if (!sameFolderState(current, expected)) fail("conflict", `${label} id '${expected.id}' changed since it was inspected.`);
+  return { node, state: current };
+}
+
+async function getFolderParentState(chromeApi, parentId) {
+  if (parentId === null || parentId === "0") return null;
+  return getFolderState(chromeApi, parentId);
+}
+
+async function hasFolderSiblingWithTitle(chromeApi, parentId, title, exceptId = null) {
+  const tree = await chromeApi.bookmarks.getTree();
+  const chromeParentId = parentId === null ? "0" : parentId;
+  return flattenBookmarks(tree).some(({ node }) => node.url === undefined
+    && node.parentId === chromeParentId
+    && node.id !== exceptId
+    && node.title === title);
 }
 
 function includesText(value, query) {
@@ -379,28 +473,76 @@ async function moveBookmark(chromeApi, command) {
   if (current.url === undefined || current.title !== expected.title || current.url !== expected.url || current.parentId !== expected.parent_id) {
     fail("conflict", `Bookmark id '${expected.id}' changed since it was inspected.`);
   }
-  const folder = await getSingleBookmark(chromeApi, destination.id, "Destination folder");
-  if (folder.url !== undefined || folder.title !== destination.title) {
-    fail("conflict", `Destination folder id '${destination.id}' changed since it was inspected.`);
-  }
+  const { node: folder } = await requireCurrentFolder(chromeApi, destination, "Destination folder");
 
   if (current.parentId !== folder.id) await chromeApi.bookmarks.move(current.id, { parentId: folder.id });
   const after = await getSingleBookmark(chromeApi, expected.id, "Moved bookmark");
-  if (after.url !== expected.url || after.title !== expected.title || after.parentId !== folder.id) {
+  const afterFolder = await getFolderState(chromeApi, folder.id);
+  if (after.url !== expected.url || after.title !== expected.title || after.parentId !== folder.id
+    || afterFolder.title !== destination.title
+    || afterFolder.parent_id !== destination.parent_id
+    || afterFolder.path !== destination.path) {
     fail("verification_failed", `Bookmark id '${expected.id}' did not read back in the requested folder.`);
   }
   return { kind: "bookmark", bookmark: { id: after.id, title: after.title, url: after.url, parent_id: after.parentId } };
 }
 
+async function createFolder(chromeApi, command) {
+  const { node: parent, state: parentState } = await requireCurrentFolder(chromeApi, command.parent, "Parent folder");
+  if (await hasFolderSiblingWithTitle(chromeApi, parent.id, command.title)) {
+    fail("conflict", `A folder named '${command.title}' already exists in the destination.`);
+  }
+  const created = await chromeApi.bookmarks.create({ parentId: parent.id, title: command.title });
+  if (!created || typeof created.id !== "string") fail("verification_failed", "Chrome did not return a new folder id.");
+  const after = await getFolderState(chromeApi, created.id);
+  const afterParent = await getFolderState(chromeApi, parent.id);
+  const expectedPath = `${parentState.path}/${command.title}`;
+  if (!sameFolderState(afterParent, parentState)
+    || after.title !== command.title
+    || after.parent_id !== parent.id
+    || after.path !== expectedPath) {
+    fail("verification_failed", `New folder id '${created.id}' did not read back in the requested parent.`);
+  }
+  return { kind: "folder", folder: after };
+}
+
+async function renameFolder(chromeApi, command) {
+  const { node: folder, state: current } = await requireCurrentFolder(chromeApi, command.folder);
+  const parentBefore = await getFolderParentState(chromeApi, current.parent_id);
+  const parentPath = parentBefore?.path ?? "";
+  const expectedCurrentPath = parentPath ? `${parentPath}/${current.title}` : current.title;
+  if (current.path !== expectedCurrentPath) fail("conflict", `Folder id '${current.id}' has a changed parent path.`);
+  if (command.title !== current.title && await hasFolderSiblingWithTitle(chromeApi, current.parent_id, command.title, folder.id)) {
+    fail("conflict", `A folder named '${command.title}' already exists in the same parent.`);
+  }
+  if (folder.title !== command.title) await chromeApi.bookmarks.update(folder.id, { title: command.title });
+  const after = await getFolderState(chromeApi, folder.id);
+  const afterParentState = await getFolderParentState(chromeApi, current.parent_id);
+  const afterParentPath = afterParentState?.path ?? "";
+  const parentStable = parentBefore === null
+    ? afterParentState === null
+    : afterParentState !== null && sameFolderState(afterParentState, parentBefore);
+  const expectedPath = afterParentPath ? `${afterParentPath}/${command.title}` : command.title;
+  if (!parentStable
+    || after.id !== current.id
+    || after.title !== command.title
+    || after.parent_id !== current.parent_id
+    || after.path !== expectedPath) {
+    fail("verification_failed", `Folder id '${current.id}' did not read back with the requested title and path.`);
+  }
+  return { kind: "folder", folder: after };
+}
+
 async function setPinned(chromeApi, command) {
-  const current = await getSingleTab(chromeApi, command.tab.id);
+  const tabId = chromeTabId(command.tab.id, "tab.id");
+  const current = await getSingleTab(chromeApi, tabId);
   requireCurrent(current, command.tab, "Tab");
   if (command.pinned && command.tab.group_id !== -1) {
     fail("conflict", "A grouped tab must be ungrouped before it can be pinned.");
   }
 
   if (current.pinned !== command.pinned) await chromeApi.tabs.update(current.id, { pinned: command.pinned });
-  const after = await getSingleTab(chromeApi, command.tab.id);
+  const after = await getSingleTab(chromeApi, tabId);
   const afterState = tabState(after);
   if (afterState.id !== command.tab.id
     || afterState.window_id !== command.tab.window_id
@@ -417,7 +559,7 @@ async function setGroup(chromeApi, command) {
   const expectations = command.tabs;
   const tabs = [];
   for (const expected of expectations) {
-    const current = await getSingleTab(chromeApi, expected.id);
+    const current = await getSingleTab(chromeApi, chromeTabId(expected.id, "tab.id"));
     requireCurrent(current, expected, `Tab id ${expected.id}`);
     tabs.push(current);
   }
@@ -429,7 +571,16 @@ async function setGroup(chromeApi, command) {
   if (command.target.kind === "ungroup") {
     if (tabs.some((tab) => tab.groupId !== -1)) await chromeApi.tabs.ungroup(tabIds);
     const after = await Promise.all(tabIds.map((id) => getSingleTab(chromeApi, id)));
-    if (after.some((tab, index) => tab.groupId !== -1 || tab.windowId !== windowId || tab.pinned !== tabs[index].pinned)) {
+    if (after.some((tab, index) => {
+      const beforeState = tabState(tabs[index]);
+      const afterState = tabState(tab);
+      return afterState.id !== beforeState.id
+        || afterState.title !== beforeState.title
+        || afterState.url !== beforeState.url
+        || afterState.group_id !== -1
+        || afterState.window_id !== windowId
+        || afterState.pinned !== beforeState.pinned;
+    })) {
       fail("verification_failed", "Tabs did not read back as ungrouped in the original window.");
     }
     return { kind: "tabs", tabs: after.map(tabState) };
@@ -443,7 +594,10 @@ async function setGroup(chromeApi, command) {
   let oldTargetMembers = [];
   if (command.target.kind === "existing") {
     targetGroup = await getSingleGroup(chromeApi, command.target.id);
-    if (targetGroup.id !== command.target.id || targetGroup.title !== command.target.title || targetGroup.windowId !== command.target.window_id) {
+    if (targetGroup.id !== command.target.id
+      || targetGroup.title !== command.target.title
+      || targetGroup.windowId !== command.target.window_id
+      || targetGroup.color !== command.target.color) {
       fail("conflict", `Target group id ${command.target.id} changed since it was inspected.`);
     }
     if (targetGroup.windowId !== windowId) fail("invalid_request", "Target group and tabs must belong to the same window.");
@@ -461,11 +615,20 @@ async function setGroup(chromeApi, command) {
   const afterGroup = await getSingleGroup(chromeApi, targetGroup.id);
   const afterTabs = await Promise.all(tabIds.map((id) => getSingleTab(chromeApi, id)));
   const targetTitle = command.target.title;
-  const expectedColor = command.target.kind === "create" ? command.target.color : targetGroup.color;
+  const expectedColor = command.target.color;
   if (afterGroup.windowId !== windowId || afterGroup.title !== targetTitle || afterGroup.color !== expectedColor) {
     fail("verification_failed", "Target group did not read back with the requested title, color, and window.");
   }
-  if (afterTabs.some((tab) => tab.groupId !== afterGroup.id || tab.windowId !== windowId || tab.pinned)) {
+  if (afterTabs.some((tab, index) => {
+    const beforeState = tabState(tabs[index]);
+    const afterState = tabState(tab);
+    return afterState.id !== beforeState.id
+      || afterState.title !== beforeState.title
+      || afterState.url !== beforeState.url
+      || afterState.group_id !== afterGroup.id
+      || afterState.window_id !== windowId
+      || afterState.pinned;
+  })) {
     fail("verification_failed", "One or more tabs did not read back in the requested group.");
   }
 
@@ -511,6 +674,12 @@ export async function handleRequestFrame(frame, chromeApi) {
         break;
       case "move_bookmark":
         data = { kind: "mutation", entity: await moveBookmark(chromeApi, request.command) };
+        break;
+      case "create_folder":
+        data = { kind: "mutation", entity: await createFolder(chromeApi, request.command) };
+        break;
+      case "rename_folder":
+        data = { kind: "mutation", entity: await renameFolder(chromeApi, request.command) };
         break;
       case "set_pinned":
         data = { kind: "mutation", entity: await setPinned(chromeApi, request.command) };
