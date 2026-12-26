@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Let Chrome companion inspections page through bookmark and folder inventories, and report when the offset cap prevents completeness.
+- Propose conservative bookmark moves with source paths, destinations, item counts, and exclusions before any approved changes.
+
 ## 0.1.37 - 2026-12-26
 
 - Explain when speech is captured but no words are recognized, and keep hands-free listening open.

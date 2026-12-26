@@ -112,12 +112,13 @@ function validateCommand(command) {
     const supplied = searchFields.filter((key) => own(query, key));
     if (supplied.length === 0) fail("invalid_request", "inspect needs at least one search field.");
     for (const field of supplied) {
-      const value = requireString(query[field], `query.${field}`, { allowEmpty: field === "bookmarks", max: MAX_QUERY_LENGTH });
-      if (field !== "bookmarks" && value.trim().length === 0) {
+      const allowsEmpty = field === "bookmarks" || field === "folders";
+      const value = requireString(query[field], `query.${field}`, { allowEmpty: allowsEmpty, max: MAX_QUERY_LENGTH });
+      if (!allowsEmpty && value.trim().length === 0) {
         fail("invalid_request", `query.${field} must not be blank.`);
       }
-      if (field === "bookmarks" && value.length > 0 && value.trim().length === 0) {
-        fail("invalid_request", "query.bookmarks must be empty or contain non-whitespace text.");
+      if (allowsEmpty && value.length > 0 && value.trim().length === 0) {
+        fail("invalid_request", `query.${field} must be empty or contain non-whitespace text.`);
       }
     }
     if (own(query, "window_id")) requireInteger(query.window_id, "query.window_id", { min: 0 });
@@ -448,7 +449,7 @@ async function inspect(chromeApi, query) {
     }
     if (own(query, "folders")) {
       for (const { node, path } of flat) {
-        if (node.url === undefined && includesText(`${node.title}\n${path.map((folder) => folder.title).join("/")}`, query.folders)) {
+        if (node.url === undefined && (query.folders === "" || includesText(`${node.title}\n${path.map((folder) => folder.title).join("/")}`, query.folders))) {
           candidates.push({ kind: "folder", id: node.id, value: folderState(node, path) });
         }
       }

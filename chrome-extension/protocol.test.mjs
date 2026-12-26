@@ -613,6 +613,31 @@ test("inspect returns a matching bookmark with its folder path and respects the 
   assert.equal(response.data.snapshot.truncated, true);
 });
 
+test("inspect can page through all bookmarks and all folders with empty selectors", async () => {
+  const { chrome } = makeChrome({ bookmarks: [
+    { id: "0", title: "", children: [
+      { id: "1", title: "Bookmarks bar", parentId: "0", children: [
+        { id: "2", title: "Work", parentId: "1", children: [
+          { id: "3", title: "Guide", url: "https://example.test/guide", parentId: "2" },
+        ] },
+        { id: "4", title: "Loose bookmark", url: "https://example.test/loose", parentId: "1" },
+      ] },
+    ] },
+  ] });
+  const bookmarks = await handleRequestFrame(request({ op: "inspect", query: { bookmarks: "", limit: 1, offset: 0 } }), chrome);
+  assert.equal(bookmarks.ok, true);
+  assert.equal(bookmarks.data.snapshot.bookmarks.length, 1);
+  assert.equal(bookmarks.data.snapshot.truncated, true);
+  const nextPage = await handleRequestFrame(request({ op: "inspect", query: { bookmarks: "", limit: 1, offset: 1 } }), chrome);
+  assert.equal(nextPage.ok, true);
+  assert.equal(nextPage.data.snapshot.bookmarks.length, 1);
+  assert.equal(nextPage.data.snapshot.truncated, false);
+
+  const folders = await handleRequestFrame(request({ op: "inspect", query: { folders: "", limit: 50 } }), chrome);
+  assert.equal(folders.ok, true);
+  assert.deepEqual(folders.data.snapshot.folders.map((folder) => folder.title), ["Bookmarks bar", "Work"]);
+});
+
 test("set_group verifies creation and returns confirmed group metadata", async () => {
   const { chrome } = makeChrome({ tabs: [tab()] });
   const response = await handleRequestFrame(request({

@@ -20,10 +20,16 @@ fn chrome_companion_prompt_describes_typed_operations_and_approval() {
         "create_folder",
         "rename_folder",
         "exact state",
-        "at least one non-empty search string selector",
+        "use a non-empty selector for tabs and groups",
         "50 aggregate records",
         "copy its inspected id, title, window_id, and color exactly",
         "require the person's approval",
+        "an empty `bookmarks` selector returns all bookmarks",
+        "an empty `folders` selector returns all folders",
+        "If `truncated` is true, page with offset",
+        "If it is still truncated at offset 10000, stop and report that inventory as incomplete",
+        "confirm from the visible OpenDive model/provider setting that the active model is local",
+        "ask whether the person approves sending bookmark titles, URLs, and folder paths to that model",
         "Never fall back to screenshot clicks",
         "If it reports a partial move, stop and inspect again",
         "If pinning or unpinning reports a partial change, stop and inspect every requested tab again",
@@ -55,7 +61,7 @@ fn tab_unpin_conflicts_are_reinspected_and_not_sent_to_pairing_settings() {
 fn saved_group_pin_state_uses_the_visible_chip_only() {
     let text = instructions(Size::new(1280, 720), Scale::Pixels);
     assert!(text.contains("Saved group pin state is separate from tab pin state"));
-    assert!(text.contains("visually identify the exact pinned chip"));
+    assert!(text.contains("Visually identify the exact pinned chip"));
     assert!(text.contains("verify the chip is gone while the named group remains saved in Chrome's Tab Groups menu"));
     assert!(text.contains("Preserve its current open/closed state"));
     assert!(text.contains("Never choose Delete group"));
@@ -248,7 +254,14 @@ fn chrome_bookmark_moves_use_the_manager_and_verify_the_same_entry_in_its_destin
         "Select Edit to inspect one entry's exact title and full URL",
         "set the requested destination folder, and Save",
         "verify the same title and URL there",
-        "ask one short question about the preferred organization before moving anything",
+        "inspect the visible folder structure and entries first",
+        "infer a small set of categories from titles and URL hosts",
+        "Do not move entries from meaningful or sensitive folders based on inference",
+        "Summarize each proposed source-to-destination path, counts, example titles, and exclusions",
+        "ask for approval before moving anything",
+        "Do not rename or delete existing folders unless explicitly asked",
+        "skip entries already in the destination",
+        "verify each moved title and URL in its destination",
         "Never claim to have organized entries that were not visible and checked",
     ] {
         assert!(text.contains(requirement), "missing {requirement:?} in:\n{text}");
