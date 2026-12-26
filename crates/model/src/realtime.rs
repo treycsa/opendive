@@ -116,7 +116,7 @@ impl RealtimeModel {
                     "type": "message", "role": "user",
                     "content": [
                         {"type":"input_text", "text": question(ask.goal, ask.controls, ask.past)},
-                        {"type":"input_image", "image_url": picture_url(ask.picture)?, "detail":"high"}
+                        {"type":"input_image", "image_url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail()}
                     ]
                 }]
             }
@@ -215,6 +215,10 @@ impl Model for RealtimeModel {
 
     fn needs_completed_reply(&self) -> bool {
         true
+    }
+
+    fn frame_width(&self) -> u32 {
+        self.config.vision_mode.frame_width()
     }
 }
 

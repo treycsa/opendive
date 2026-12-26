@@ -78,6 +78,37 @@ fn the_goal_and_the_earlier_turns_are_sent_with_the_picture() {
 }
 
 #[test]
+fn fast_screen_mode_sends_low_detail_for_a_768_pixel_frame() {
+    use opendive_model::VisionMode;
+
+    let mut config = config();
+    config.vision_mode = VisionMode::Fast;
+    let transport = FakeTransport::answering(200, REPLY);
+    let mut model = ChatModel::new(config, transport.clone());
+    let size = Size::new(1024, 576);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let source = Frame::new(display, size, vec![128; 4 * 1024 * 576]).unwrap();
+    let picture = source.fit_width(768);
+    let ask = Ask {
+        goal: "open settings",
+        picture: &picture,
+        controls: "",
+        past: &[],
+    };
+
+    model.next(&ask).unwrap();
+
+    let image = &transport.posted()[0].body["messages"][1]["content"][1]["image_url"];
+    assert_eq!(image["detail"], "low");
+    assert_eq!(model.frame_width(), 768);
+}
+
+#[test]
 fn the_reply_is_the_text_of_the_first_choice() {
     assert_eq!(ask(&FakeTransport::answering(200, REPLY)).unwrap(), "click 10 20");
 }

@@ -6,7 +6,7 @@ use std::fmt;
 use opendive_core::ModelError;
 use serde::{Deserialize, Serialize};
 
-use crate::settings::Settings;
+use crate::settings::{Settings, VisionMode};
 
 /// The model to use. Any model the server offers that can read a picture.
 pub const MODEL: &str = "OPENDIVE_MODEL";
@@ -107,6 +107,8 @@ pub struct Config {
     /// The model that writes speech down. Another server has none until it is named, and only
     /// speech needs it, so a setup without it is still good for goals that are typed.
     pub speech_model: Option<String>,
+    /// Screen picture detail sent to the model.
+    pub vision_mode: VisionMode,
     key: Option<String>,
 }
 
@@ -142,6 +144,7 @@ impl Config {
             model,
             speech_url: format!("{base}/audio/transcriptions"),
             speech_model,
+            vision_mode: VisionMode::Detailed,
             key,
         })
     }
@@ -151,7 +154,11 @@ impl Config {
         match settings.provider {
             Provider::ChatGpt => Err(ModelError::NotSetUp("A ChatGPT subscription has no key to ask with.".into())),
             Provider::Ollama => Err(ModelError::NotSetUp("Ollama is asked in its own way.".into())),
-            _ => Self::from_env(|name| settings.var(name)),
+            _ => {
+                let mut config = Self::from_env(|name| settings.var(name))?;
+                config.vision_mode = settings.vision_mode;
+                Ok(config)
+            }
         }
     }
 
@@ -193,6 +200,7 @@ impl fmt::Debug for Config {
             .field("model", &self.model)
             .field("speech_url", &self.speech_url)
             .field("speech_model", &self.speech_model)
+            .field("vision_mode", &self.vision_mode)
             .field("key", &self.key.as_ref().map(|_| "<hidden>"))
             .finish()
     }

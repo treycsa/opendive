@@ -14,7 +14,7 @@ pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseS
 pub use opendive_mesh::Candidate as MeshCandidate;
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
-pub use opendive_model::{Provider, Spent};
+pub use opendive_model::{Provider, Spent, VisionMode};
 pub use opendive_platform::InputDevice as Microphone;
 
 /// Said when something failed and gave no reason.
@@ -53,6 +53,7 @@ pub struct Saved {
     pub model: String,
     pub key_end: String,
     pub address: String,
+    pub vision_mode: VisionMode,
 }
 
 /// A setup to save. An empty key keeps the one saved for that provider and address.
@@ -62,6 +63,7 @@ pub struct Change {
     pub key: String,
     pub model: String,
     pub address: String,
+    pub vision_mode: VisionMode,
 }
 
 /// The shortcut that shows the panel from any program, such as "Ctrl+Shift+Space".

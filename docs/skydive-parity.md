@@ -16,6 +16,7 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Change direction while the agent works | Partial | Text or voice can steer a running goal; risky steps pause for approval. Voice steering still waits for phrase transcription, and direct user pointer/keyboard takeover is not consistently detected. |
 | Stop a task immediately | Partial | Stop, Escape and standalone spoken stop commands cancel the task. HTTP chat checks for cancellation during stalls. A cancelled network read can outlive the task until the next response or timeout. Voice cancellation waits for the phrase boundary and recognition. During playback, only local Whisper can recognize cancellation. |
 | User-selectable action speed | Implemented, limited | Pointer speed is configurable. It does not yet expose separate model speed and action speed controls. |
+| User-selectable screen detail | Implemented, limited | OpenAI-compatible Server, OpenAI and OpenRouter setups can use Fast 768px/low-detail frames or Detailed 1280px/high-detail frames. Fast can reduce Qwen vision latency but may miss small text. |
 
 ## Feedback and voice
 
@@ -47,6 +48,7 @@ Per-step latency is dominated by one model roundtrip plus screen capture per tur
 - Direct OpenAI-compatible providers stream reply deltas, and the first complete command line is dispatched as soon as it arrives.
 - When a turn goes through the operational local gateway, its current Qwen adapter requests a complete non-streamed model answer; the HTTP handler then emits that completed answer as one SSE content chunk. The Rust client cannot show model deltas before the gateway finishes the whole turn.
 - A live snapshot on 2026-12-24 showed 5–11 seconds for short text turns and 42–88 seconds for recent screen turns. The configured Qwen4 service was reachable and loaded; TeesPC's Ollama had no model loaded. The slow screen turns are on the selected remote model path, not a cold local Ollama load.
+- A synthetic screen probe took 30.801 seconds to first text and 37.452 seconds total at 1280×720 with low image detail. Fast mode's 768×432 low-detail probe took 19.345 seconds to first text and 26.919 seconds total. It improves this sample, but does not meet realtime; 512×288 reached 11.617 seconds to first text with visibly less reliable UI targeting. Keep 1280px Detailed as the compatibility default and let the user select Fast.
 - The operational gateway source is outside this repository's Git worktree. Version its source in the OpenDive PR flow before changing this route. The streaming implementation needs a request/job-scoped bounded event queue between the worker and HTTP handler, upstream SSE parsing, cancellation on disconnect, and one fully assembled validated response as the only input to command parsing and approval.
 - `look`/`peek` take one monitor enumeration per frame (`Screen::capture_display`) rather than listing displays twice for every picture.
 - Screen-change checks while streaming stay capped at twice a second and only interrupt on a broad change.
