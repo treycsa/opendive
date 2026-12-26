@@ -1046,6 +1046,11 @@ impl Desk {
             log::write(&format!("the microphone failed: {}", words::reason(&error)));
             error
         })?;
+        let health = listening.health();
+        log::write(&format!(
+            "microphone capture started: device {:?}, {} Hz, {} channels, {}",
+            health.device, health.rate, health.channels, health.format
+        ));
         let open = recording.open.clone();
         let ptt = recording.ptt;
         let voice_preferences = recording.preferences;
@@ -1123,7 +1128,17 @@ impl Desk {
                     }
                 } else if !sounded && !warned_no_sound && started.elapsed() >= NO_SOUND_FOR {
                     warned_no_sound = true;
-                    log::write("the microphone gave no sound yet; hands-free listening stays open");
+                    let health = listening.health();
+                    log::write(&format!(
+                        "the microphone gave no sound yet; device {:?}, {} Hz, {} channels, {}; {} callbacks, {} sample values, {} nonzero",
+                        health.device,
+                        health.rate,
+                        health.channels,
+                        health.format,
+                        health.callbacks,
+                        health.sample_values,
+                        health.nonzero_values
+                    ));
                     signals.tell(Progress::NoSound);
                 }
                 signals.tell(Progress::Level(levels(&sound)));
