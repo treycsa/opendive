@@ -237,7 +237,20 @@ struct Playback {
 
 impl Playback {
     fn open(cancelled: Arc<AtomicBool>) -> Result<Self, String> {
-        let device = cpal::default_host()
+        let host = cpal::default_host();
+        #[cfg(windows)]
+        let device = {
+            // Resolve the live default to its concrete endpoint. CPAL's default WASAPI stream
+            // can fail after endpoint-change callbacks poison a Windows pool thread's COM mode.
+            let default = host
+                .default_output_device()
+                .ok_or_else(|| "No audio output device is available.".to_owned())?;
+            let id = default.id().map_err(|error| error.to_string())?;
+            host.device_by_id(&id)
+                .ok_or_else(|| "The default audio output device is unavailable.".to_owned())?
+        };
+        #[cfg(not(windows))]
+        let device = host
             .default_output_device()
             .ok_or_else(|| "No audio output device is available.".to_owned())?;
         let config = device

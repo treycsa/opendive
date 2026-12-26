@@ -55,7 +55,22 @@ impl Listening {
                     .filter(|device| device.description().is_ok_and(|description| description.name() == selected.name))
                     .ok_or_else(|| DesktopError::Microphone(format!("the selected input device {:?} is unavailable", selected.name)))?
             }
-            None => host.default_input_device().ok_or(DesktopError::NoMicrophone)?,
+            None => {
+                #[cfg(windows)]
+                {
+                    // CPAL 0.18.2's dynamic default-device activation can fail after Windows
+                    // endpoint callbacks leave a pool thread in an incompatible COM apartment.
+                    // Resolve the current default to a concrete endpoint for this listening
+                    // session; a later session resolves the then-current default again.
+                    let default = host.default_input_device().ok_or(DesktopError::NoMicrophone)?;
+                    let id = default.id().map_err(failed)?;
+                    host.device_by_id(&id).ok_or(DesktopError::NoMicrophone)?
+                }
+                #[cfg(not(windows))]
+                {
+                    host.default_input_device().ok_or(DesktopError::NoMicrophone)?
+                }
+            }
         };
         let config = device.default_input_config().map_err(failed)?;
         let (rate, channels) = (config.sample_rate(), config.channels());
@@ -106,7 +121,10 @@ impl Listening {
 /// Starts the default render endpoint with silence so WASAPI continues to signal capture frames.
 #[cfg(windows)]
 fn silent_output() -> Option<Stream> {
-    let device = cpal::default_host().default_output_device()?;
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    let id = default.id().ok()?;
+    let device = host.device_by_id(&id)?;
     let config = device.default_output_config().ok()?;
     let stream_config = config.config();
     let stream = match config.sample_format() {

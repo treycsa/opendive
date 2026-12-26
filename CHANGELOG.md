@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.15 - 2026-12-26
+
+- Resolves the current Windows default microphone and speaker to concrete endpoints before opening CPAL streams, avoiding fragile default-device activation after Bluetooth or other audio endpoint changes.
+
 ## 0.1.14 - 2026-12-26
 
 - Shows read-only health for the local AgentBus gateway in Settings, without claiming or submitting tasks.
