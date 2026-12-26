@@ -95,6 +95,8 @@ pub const PRESS_YES: &str = "Say yes to approve it.";
 /// Said in the list once the voice file is here.
 pub const VOICE_READY: &str = "Listening hands-free. Say something; press M to mute.";
 
+const EMPTY_TRANSCRIPT: &str = "I heard audio, but didn't catch any words. I'm still listening.";
+
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
 #[derive(Debug, Clone, PartialEq)]
@@ -254,6 +256,8 @@ pub struct Panel {
     spent: Spent,
     error: String,
     voice: Voice,
+    /// Avoid repeating the same spoken warning for every empty phrase in a noisy room.
+    empty_transcript_reported: bool,
     mute_available: bool,
     announced_voice_ready: bool,
     /// Whether recognized speech is staged for review instead of sent right away.
@@ -324,6 +328,7 @@ impl Panel {
             spent: Spent::default(),
             error: String::new(),
             voice: Voice::Listening,
+            empty_transcript_reported: false,
             mute_available,
             announced_voice_ready: false,
             review_transcript,
@@ -930,8 +935,20 @@ impl Panel {
     }
 
     fn hear_audio(&mut self, open: bool, words: &str, audio: Option<crate::desktop::Sound>) {
-        if !open || words.is_empty() {
+        if !open {
             return;
+        }
+        if words.trim().is_empty() {
+            if !self.empty_transcript_reported {
+                self.empty_transcript_reported = true;
+                self.error = EMPTY_TRANSCRIPT.to_owned();
+                self.desktop.speak(EMPTY_TRANSCRIPT);
+            }
+            return;
+        }
+        self.empty_transcript_reported = false;
+        if self.error == EMPTY_TRANSCRIPT {
+            self.error.clear();
         }
         self.desktop.stop_speaking();
         if self.stopping {
@@ -1221,6 +1238,10 @@ impl Panel {
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
+            self.empty_transcript_reported = false;
+            if self.error == EMPTY_TRANSCRIPT {
+                self.error.clear();
+            }
             self.levels.clear();
             self.desktop.stop_listening();
             self.desktop.speak("Microphone muted.");
@@ -1228,6 +1249,7 @@ impl Panel {
         }
         self.review_transcript = self.desktop.voice_preferences().review_transcript;
         self.voice = Voice::Listening;
+        self.empty_transcript_reported = false;
         self.levels.clear();
         self.error.clear();
         self.offer = None;
