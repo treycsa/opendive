@@ -18,6 +18,7 @@ use crate::geometry::{Point, Scale};
 use crate::model::{Ask, Model, ModelError, Turn};
 use crate::prompt::{MAX_LINES, command_lines};
 use crate::session::Session;
+use crate::sound::Sound;
 
 /// The most turns one goal gets before the run gives up.
 pub const MAX_TURNS: usize = 25;
@@ -278,12 +279,24 @@ impl<M: Model> Agent<M> {
         goal: &str,
         on: impl FnMut(Event<'_>),
     ) -> Result<Ending, Error> {
+        self.run_dispatched_with_audio(session, goal, None, on)
+    }
+
+    /// Starts a run from a finalized microphone phrase. Audio is offered to the first model turn
+    /// only; later turns use the same text context and protocol as an ordinary run.
+    pub fn run_dispatched_with_audio<S: Screen, I: Input>(
+        &mut self,
+        session: &mut Session<S, I>,
+        goal: &str,
+        audio: Option<&Sound>,
+        on: impl FnMut(Event<'_>),
+    ) -> Result<Ending, Error> {
         if self.stop.asked() {
             return Ok(Ending::Stopped);
         }
         self.said.open();
         session.set_scale(self.model.scale());
-        let ending = self.work(session, goal, on);
+        let ending = self.work(session, goal, audio, on);
         // What a person writes by hand after the run is in pixels.
         session.set_scale(Scale::Pixels);
         self.said.close();
@@ -294,6 +307,7 @@ impl<M: Model> Agent<M> {
         &mut self,
         session: &mut Session<S, I>,
         goal: &str,
+        mut first_audio: Option<&Sound>,
         mut on: impl FnMut(Event<'_>),
     ) -> Result<Ending, Error> {
         let mut past: Vec<Turn> = Vec::new();
@@ -353,29 +367,30 @@ impl<M: Model> Agent<M> {
                 mouse_moved || command_ready.get() || redirected
             };
             let model_started = Instant::now();
-            let reply = self.model.next_stream_until(
-                &ask,
-                &mut |text| {
-                    saw_delta.set(true);
-                    on(Event::TextDelta(text));
-                    if first_command.is_none() {
-                        streamed.push_str(text);
-                        // split_terminator also returns an unterminated tail. A syntactically
-                        // valid prefix like "click 1 2" may still become "click 1 234".
-                        if wait_for_completion || !text.contains('\n') {
-                            return;
-                        }
-                        if let Some((complete, _)) = streamed.rsplit_once('\n')
-                            && let Some(line) = command_lines(complete).next()
-                            && line.parse::<Command>().is_ok()
-                        {
-                            first_command = Some(line.to_owned());
-                            command_ready.set(true);
-                        }
+            let mut on_delta = |text: &str| {
+                saw_delta.set(true);
+                on(Event::TextDelta(text));
+                if first_command.is_none() {
+                    streamed.push_str(text);
+                    // split_terminator also returns an unterminated tail. A syntactically
+                    // valid prefix like "click 1 2" may still become "click 1 234".
+                    if wait_for_completion || !text.contains('\n') {
+                        return;
                     }
-                },
-                &mut should_stop,
-            );
+                    if let Some((complete, _)) = streamed.rsplit_once('\n')
+                        && let Some(line) = command_lines(complete).next()
+                        && line.parse::<Command>().is_ok()
+                    {
+                        first_command = Some(line.to_owned());
+                        command_ready.set(true);
+                    }
+                }
+            };
+            let reply = if let Some(audio) = first_audio.take() {
+                self.model.next_audio_stream_until(&ask, audio, &mut on_delta, &mut should_stop)
+            } else {
+                self.model.next_stream_until(&ask, &mut on_delta, &mut should_stop)
+            };
             on(Event::Timing {
                 turn,
                 wait_ms: person_wait_ms,

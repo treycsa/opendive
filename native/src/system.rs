@@ -65,6 +65,10 @@ enum SpeechPurpose {
 
 type Writer = Box<dyn FnMut(&Sound, SpeechPurpose) -> Result<String, String> + Send>;
 
+fn use_remote_speech(allow_remote_audio: bool, realtime_audio_selected: bool) -> bool {
+    allow_remote_audio && !realtime_audio_selected
+}
+
 type Computer = Session<SystemScreen, MainInput>;
 
 /// Load local speech recognition only when a custom server needs a fallback.
@@ -231,6 +235,54 @@ impl Folders {
     }
 }
 
+/// The local model to prewarm, only when the saved local setup names a model Ollama lists here.
+/// Ollama may also list cloud models, and OpenDive promises the Ollama provider stays local.
+fn local_model_to_warm(provider: Provider, selected: Option<&str>, installed: &[String]) -> Option<String> {
+    if provider != Provider::Ollama {
+        return None;
+    }
+    let selected = selected?;
+    installed.iter().any(|model| model == selected).then(|| selected.to_owned())
+}
+
+/// Starts loading the selected local model while the panel and microphone come up. No screen,
+/// transcript, or prompt is sent, and the UI thread never waits for Ollama.
+fn schedule_local_model_warmup(folders: &Folders) {
+    let Some(settings) = Settings::read(&folders.settings()) else {
+        return;
+    };
+    let provider = settings.provider;
+    let selected = settings.model;
+    if provider != Provider::Ollama || selected.is_none() {
+        return;
+    }
+    if thread::Builder::new()
+        .name("opendive-ollama-warmup".into())
+        .spawn(move || {
+            let installed = match ollama::state() {
+                ollama::State::Ready { models } => models.into_iter().map(|model| model.value).collect::<Vec<_>>(),
+                _ => return,
+            };
+            let Some(model) = local_model_to_warm(provider, selected.as_deref(), &installed) else {
+                log::write("local Ollama warm-up skipped: the selected model is not installed locally");
+                return;
+            };
+            let started = Instant::now();
+            match OllamaModel::installed(model).warm() {
+                Ok(()) => log::write(&format!("local Ollama model warmed in {} ms", started.elapsed().as_millis())),
+                Err(error) => log::write(&format!(
+                    "local Ollama warm-up failed after {} ms: {}",
+                    started.elapsed().as_millis(),
+                    words::reason(&error.to_string())
+                )),
+            }
+        })
+        .is_err()
+    {
+        log::write("local Ollama warm-up could not start");
+    }
+}
+
 /// The recognition thread may spend an entire playback transcribing a previous
 /// phrase. Remember that overlap until it drains the microphone again.
 #[derive(Default)]
@@ -257,13 +309,14 @@ struct Recording {
     open: Arc<AtomicBool>,
     ptt: bool,
     preferences: VoicePreferences,
+    remote_audio_allowed: Arc<AtomicBool>,
     speaking: Arc<Playback>,
     signals: Signals,
 }
 
 #[cfg(test)]
 mod playback_tests {
-    use super::Playback;
+    use super::{Playback, use_remote_speech};
 
     #[test]
     fn overlapping_samples_stay_restricted_if_playback_ends_between_drains() {
@@ -276,6 +329,31 @@ mod playback_tests {
         playback.set(true);
         assert!(playback.overlapped());
         assert!(playback.overlapped());
+    }
+
+    #[test]
+    fn remote_speech_requires_opt_in_and_realtime_skips_remote_transcription() {
+        assert!(!use_remote_speech(false, false));
+        assert!(use_remote_speech(true, false));
+        assert!(!use_remote_speech(true, true));
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::{Provider, local_model_to_warm};
+
+    #[test]
+    fn startup_warms_only_the_selected_model_listed_as_local_by_ollama() {
+        let installed = ["qwen3.5:4b".to_owned(), "qwen3.5:9b".to_owned()];
+
+        assert_eq!(
+            local_model_to_warm(Provider::Ollama, Some("qwen3.5:9b"), &installed),
+            Some("qwen3.5:9b".to_owned())
+        );
+        assert_eq!(local_model_to_warm(Provider::Ollama, Some("qwen-cloud"), &installed), None);
+        assert_eq!(local_model_to_warm(Provider::ChatGpt, Some("qwen3.5:9b"), &installed), None);
+        assert_eq!(local_model_to_warm(Provider::Ollama, None, &installed), None);
     }
 }
 
@@ -323,12 +401,15 @@ pub struct SystemDesktop {
     pointer_speed: Arc<AtomicU8>,
     /// The languages of the computer: what is said is most likely in one of them.
     languages: Vec<String>,
+    remote_audio_allowed: Arc<AtomicBool>,
 }
 
 impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
+        schedule_local_model_warmup(&folders);
+        let remote_audio_allowed = Arc::new(AtomicBool::new(folders.read_voice_preferences().allow_remote_audio));
         let pointer_speed = Arc::new(AtomicU8::new(
             fs::read_to_string(folders.pointer_speed())
                 .ok()
@@ -365,6 +446,7 @@ impl SystemDesktop {
             holding: Cell::default(),
             pointer_speed,
             languages: sys_locale::get_locales().collect(),
+            remote_audio_allowed,
         }
     }
 
@@ -418,6 +500,7 @@ impl SystemDesktop {
         let microphone = self.microphone();
         let language = self.voice_language();
         let preferences = self.voice_preferences();
+        let remote_audio_allowed = self.remote_audio_allowed.clone();
         let speaking = self.speaking_active.clone();
         thread::spawn(move || {
             let recording = Recording {
@@ -425,6 +508,7 @@ impl SystemDesktop {
                 open,
                 ptt,
                 preferences,
+                remote_audio_allowed,
                 speaking,
                 signals: desk.signals.clone(),
             };
@@ -563,7 +647,9 @@ impl Desktop for SystemDesktop {
     }
 
     fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
-        self.desk.folders.save_voice_preferences(settings)
+        self.desk.folders.save_voice_preferences(settings)?;
+        self.remote_audio_allowed.store(settings.allow_remote_audio, Ordering::Release);
+        Ok(())
     }
 
     fn save_settings(&self, change: Change) -> Result<(), String> {
@@ -695,6 +781,16 @@ impl Desktop for SystemDesktop {
         let esc = self.keys.hold_esc();
         let line = line.to_owned();
         self.goal_on_a_thread(move |desk| Message::Sent(desk.send(&line, esc)));
+    }
+
+    fn send_with_audio(&self, line: &str, audio: Sound) {
+        if !self.remote_audio_allowed.load(Ordering::Acquire) {
+            return self.send(line);
+        }
+        self.desk.stop.clear();
+        let esc = self.keys.hold_esc();
+        let line = line.to_owned();
+        self.goal_on_a_thread(move |desk| Message::Sent(desk.send_with_audio(&line, esc, Some(&audio))));
     }
 
     /// False when no goal is worked on, as when it ended in that moment: the words went nowhere.
@@ -863,6 +959,11 @@ impl Desk {
     /// A line that is a command is carried out as it is; anything else is a goal, which the model
     /// works on until it ends. The answer is how a goal ended, or nothing for a single command.
     fn send(&self, line: &str, esc: bool) -> Result<Option<Ending>, String> {
+        self.send_with_audio(line, esc, None)
+    }
+
+    fn send_with_audio(&self, line: &str, esc: bool, audio: Option<&Sound>) -> Result<Option<Ending>, String> {
+        let audio = audio.filter(|_| self.folders.read_voice_preferences().allow_remote_audio);
         let line = line.trim();
         let mut session = self.session();
         if self.stop.asked() {
@@ -1020,7 +1121,7 @@ impl Desk {
             }
         };
         // Without this the panel would never hear how a run ended that broke.
-        let ending = catch_unwind(AssertUnwindSafe(|| agent.run_dispatched(&mut session, line, on)))
+        let ending = catch_unwind(AssertUnwindSafe(|| agent.run_dispatched_with_audio(&mut session, line, audio, on)))
             .map_err(|_| GOAL_BROKE.to_owned())?;
         log::write(&log::ending(&ending));
         ending.map(Some).map_err(|error| error.to_string())
@@ -1036,7 +1137,10 @@ impl Desk {
         microphone: Option<&Microphone>,
         recording: Recording,
     ) -> Result<bool, String> {
-        let Some(mut write) = self.writer(languages, language)? else {
+        let voice_preferences = recording.preferences;
+        let realtime_audio = voice_preferences.allow_remote_audio && self.realtime_audio_selected();
+        let remote_audio_allowed = recording.remote_audio_allowed.clone();
+        let Some(mut write) = self.writer(languages, language, remote_audio_allowed.clone())? else {
             return Ok(false);
         };
         if !recording.open.load(Ordering::Acquire) {
@@ -1055,8 +1159,8 @@ impl Desk {
         ));
         let open = recording.open.clone();
         let ptt = recording.ptt;
-        let voice_preferences = recording.preferences;
         let speaking = recording.speaking.clone();
+        let remote_audio_allowed = recording.remote_audio_allowed.clone();
         let signals = recording;
         // The microphone is read by a thread of its own, and closed when that thread ends.
         thread::spawn(move || {
@@ -1155,6 +1259,9 @@ impl Desk {
                     log::write(&format!("voice phrase ready: {audio_ms} ms audio"));
                     signals.tell(Progress::Writing);
                     match write(&phrase, SpeechPurpose::Transcript) {
+                        Ok(words) if realtime_audio && remote_audio_allowed.load(Ordering::Acquire) => {
+                            signals.tell(Progress::HeardAudio { words, audio: phrase })
+                        }
                         Ok(words) => signals.tell(Progress::Heard(words)),
                         Err(message) => signals.tell(Progress::Unheard(message)),
                     }
@@ -1167,9 +1274,18 @@ impl Desk {
     /// What writes down what is said: the provider's speech model or, where there is none, the one on
     /// this computer. A key lying elsewhere is not used for it without being asked. Nothing when the
     /// one on this computer is needed and has not been downloaded.
-    fn writer(&self, languages: &[String], language: Option<&str>) -> Result<Option<Writer>, String> {
+    fn writer(
+        &self,
+        languages: &[String],
+        language: Option<&str>,
+        remote_audio_allowed: Arc<AtomicBool>,
+    ) -> Result<Option<Writer>, String> {
         let saved = self.saved();
         if let Some(Provider::ChatGpt | Provider::Ollama) = saved.as_ref().map(|settings| settings.provider) {
+            return Ok(self.own_writer(languages, language));
+        }
+        let realtime_audio_selected = config(saved.as_ref()).is_ok_and(|settings| settings.is_realtime_vision());
+        if !use_remote_speech(remote_audio_allowed.load(Ordering::Acquire), realtime_audio_selected) {
             return Ok(self.own_writer(languages, language));
         }
         let unheard = |error: ModelError| failed("writing down speech", &error.into());
@@ -1186,6 +1302,7 @@ impl Desk {
                 let fallback_path = self.folders.voice();
                 let fallback_languages = languages.to_vec();
                 let fallback_language = language.map(str::to_owned);
+                let remote_audio_allowed = remote_audio_allowed.clone();
                 Ok(Some(Box::new(move |sound, purpose| {
                     let mut local = || {
                         fallback.get_or_init(|| {
@@ -1195,6 +1312,11 @@ impl Desk {
                     };
                     if purpose == SpeechPurpose::LocalStopOnly {
                         return local().unwrap_or_else(|| Ok(String::new()));
+                    }
+                    if !remote_audio_allowed.load(Ordering::Acquire) {
+                        return local().unwrap_or_else(|| {
+                            Err("Remote speech is disabled and local Whisper is unavailable.".to_owned())
+                        });
                     }
                     let started = Instant::now();
                     match model.words(sound) {
@@ -1229,6 +1351,10 @@ impl Desk {
                 }
             }
         }
+    }
+
+    fn realtime_audio_selected(&self) -> bool {
+        config(self.saved().as_ref()).is_ok_and(|settings| settings.is_realtime_vision())
     }
 
     /// The speech model on this computer. Nothing when it has not been downloaded: a file that

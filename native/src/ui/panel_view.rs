@@ -1266,13 +1266,38 @@ impl PanelView {
                 })
                 .collect(),
         );
+        let remote_audio_options = [(false, "Local only"), (true, "Allow remote")];
+        let remote_audio = segmented(
+            "voice-remote-audio-consent",
+            "Remote microphone use",
+            &remote_audio_options,
+            settings.voice_preferences.allow_remote_audio,
+            true,
+            190.,
+            s,
+            (0..remote_audio_options.len())
+                .map(|index| self.handle(format!("voice-remote-audio-consent-{index}"), cx))
+                .collect(),
+            remote_audio_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_allow_remote_audio(value))
+                })
+                .collect(),
+        );
         card = card
             .child(rule(s))
             .child(controls::row("Voice activity", Some("Applies next time you open Talk.".into()), s))
             .child(controls::row("Voice level", Some("Accept softer speech or filter quiet sounds.".into()), s).child(threshold))
             .child(controls::row("Noise filter", Some("Stronger settings reduce steady background noise.".into()), s).child(noise))
             .child(controls::row("End pause", Some("Wait for quiet before sending the phrase.".into()), s).child(pause))
-            .child(controls::row("Talk transcripts", Some("Push to talk always opens a draft.".into()), s).child(review));
+            .child(controls::row("Talk transcripts", Some("Push to talk always opens a draft.".into()), s).child(review))
+            .child(controls::row(
+                "Remote microphone use",
+                Some("Local only keeps transcription on this computer. Allow remote sends speech to the selected provider and may use paid API calls.".into()),
+                s,
+            ).child(remote_audio));
         if !settings.voice_preferences_problem.is_empty() {
             card = card.child(
                 div()

@@ -163,6 +163,31 @@ fn the_fast_vision_setting_uses_a_768_pixel_frame_for_local_ollama() {
 }
 
 #[test]
+fn warming_a_local_model_sends_no_prompt_or_picture_and_keeps_it_loaded() {
+    let transport = FakeTransport::answering(200, r#"{"model":"sees:4b","done":true}"#);
+    let model = OllamaModel::new("sees:4b".into(), transport.clone());
+
+    model.warm().unwrap();
+
+    let posted = &transport.posted()[0];
+    assert_eq!(posted.url, "http://127.0.0.1:11434/api/generate");
+    assert_eq!(posted.key, None);
+    assert_eq!(posted.body["model"], "sees:4b");
+    assert_eq!(posted.body["keep_alive"], "10m");
+    assert_eq!(posted.body.as_object().unwrap().len(), 2, "{:#}", posted.body);
+}
+
+#[test]
+fn a_failed_local_model_warmup_is_reported() {
+    let transport = FakeTransport::answering(503, r#"{"error":"model service unavailable"}"#);
+    let model = OllamaModel::new("sees:4b".into(), transport);
+
+    let error = model.warm().unwrap_err();
+
+    assert!(matches!(error, ModelError::Refused { status: 503, .. }));
+}
+
+#[test]
 fn streamed_ollama_deltas_arrive_before_the_full_ndjson_reply() {
     let wire = concat!(
         r#"{"message":{"role":"assistant","content":"click "},"done":false}"#,

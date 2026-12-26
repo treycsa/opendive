@@ -4,8 +4,8 @@ use std::time::Duration;
 use opendive_core::agent::{AT_REST, GLANCE, SETTLE};
 use opendive_core::fakes::{FakeInput, FakeLauncher, FakeModel, FakeScreen, Sent};
 use opendive_core::{
-    Agent, Button, Command, DesktopError, Ending, Error, Event, Executor, Mode, Model, ModelError, Point, Said, Scale, Session, Size, Stop,
-    Thing,
+    Agent, Ask, Button, Command, DesktopError, Ending, Error, Event, Executor, Mode, Model, ModelError, Point, Said, Scale, Session, Size,
+    Sound, Stop, Thing,
 };
 
 /// A screen the size of the picture a model is shown, so a pixel of one is a pixel of the other.
@@ -53,6 +53,45 @@ fn told(event: Event<'_>) -> String {
         Event::Approval { danger, .. } => format!("approval {}", danger.question),
         Event::Answered { yes } => format!("answered {}", if yes { "yes" } else { "no" }),
     }
+}
+
+#[derive(Clone)]
+struct AudioModel(Arc<Mutex<Option<Vec<i16>>>>);
+
+impl Model for AudioModel {
+    fn next(&mut self, _ask: &Ask<'_>) -> Result<String, ModelError> {
+        Ok("done \"Audio received.\"".to_owned())
+    }
+
+    fn next_audio_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        audio: &Sound,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        *self.0.lock().unwrap() = Some(audio.samples().to_vec());
+        self.next_stream_until(ask, on_delta, should_stop)
+    }
+}
+
+#[test]
+fn a_finalized_voice_phrase_reaches_the_first_model_turn_as_audio() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let audio = Sound::new(16_000, vec![17, -21, 30]);
+    let received = Arc::new(Mutex::new(None));
+    let model = AudioModel(received.clone());
+    let mut agent = Agent::new(model).with_pause(|_| {});
+
+    let ending = agent.run_dispatched_with_audio(
+        &mut session(&screen, &input, Mode::Drive),
+        "check this",
+        Some(&audio),
+        |_| {},
+    );
+
+    assert_eq!(ending, Ok(Ending::Done { summary: "Audio received.".into() }));
+    assert_eq!(*received.lock().unwrap(), Some(vec![17, -21, 30]));
 }
 
 #[test]
@@ -104,6 +143,31 @@ fn in_drive_each_turn_is_carried_out_and_the_screen_is_looked_at_again() {
     assert_eq!(screen.captures(), 6);
     assert_eq!(events.iter().filter(|event| event.starts_with("asking")).count(), 3);
     assert_eq!(events.last().unwrap(), "step done \"Typed hello.\"");
+}
+
+#[test]
+fn a_chrome_pin_is_not_reported_done_from_the_same_reply_that_clicked_pin() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let model = FakeModel::replying([
+        "click 100 200\ndone \"Pinned the requested tab.\"",
+        "done \"Pinned the requested tab.\"",
+    ]);
+    let goal = "pin the open Chrome tab at https://example.test";
+    let mut agent = agent(&model);
+    let mut session = session(&screen, &input, Mode::Drive);
+    let mut events = Vec::new();
+
+    let ending = agent.run(&mut session, goal, |event| keep(&mut events, event));
+
+    assert_eq!(
+        ending,
+        Ok(Ending::Done {
+            summary: "Pinned the requested tab.".into()
+        })
+    );
+    assert_eq!(model.asked().len(), 2, "the result must be seen on a later turn");
+    assert_eq!(model.asked()[0].goal, goal);
+    assert_eq!(model.asked()[1].past[0].results, ["click 100 200 (carried out)"]);
 }
 
 #[test]

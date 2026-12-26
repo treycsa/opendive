@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Size, Stop, Turn};
@@ -259,7 +260,12 @@ fn the_state_is_sent_in_the_shape_the_panel_reads() {
 
 /// An empty folder for one test.
 fn folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("opendive-codex-{}-{name}", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let folder = std::env::temp_dir().join(format!(
+        "opendive-codex-{}-{name}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     folder

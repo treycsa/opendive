@@ -170,10 +170,46 @@ fn the_instructions_require_visible_verification_and_explain_chrome_pin_state() 
         text.contains("Report success only when the current picture shows the requested change"),
         "{text}"
     );
-    assert!(text.contains("A tab group is not a pinned tab"));
-    assert!(text.contains("Chrome pins individual tabs"));
-    assert!(text.contains("do not alter another item as a substitute"));
-    assert!(text.contains("do not say a bookmark was moved until its new folder is visible"));
+    assert!(text.contains("Group membership and a saved group button are not pinned-tab state"));
+    assert!(text.contains("do not guess or substitute another pinned tab"));
+    assert!(text.contains("verify the same title and URL there"));
+}
+
+#[test]
+fn chrome_bookmark_moves_use_the_manager_and_verify_the_same_entry_in_its_destination() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+
+    for requirement in [
+        "distinguish a saved bookmark from an open tab",
+        "Bookmarks and lists > Bookmark Manager",
+        "Select Edit to inspect one entry's exact title and full URL",
+        "set the requested destination folder, and Save",
+        "verify the same title and URL there",
+    ] {
+        assert!(text.contains(requirement), "missing {requirement:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn chrome_pin_and_group_workflows_keep_target_identity_and_verify_each_state() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+
+    for requirement in [
+        "Match the requested open page by its exact visible title and address",
+        "open it as a new tab, and verify its address before pinning or grouping it",
+        "If more than one tab or bookmark matches, or none match, do not guess",
+        "right-click the matched page tab and choose Pin",
+        "If its menu already offers Unpin, it is already pinned: do not click Unpin",
+        "verify its context menu now offers Unpin",
+        "confirm its address still matches the target",
+        "use Add tab to group",
+        "verify the same target tab is inside the requested named group",
+        "Group membership and a saved group button are not pinned-tab state",
+        "do not guess or substitute another pinned tab",
+        "Never say done until the final picture shows the exact target identity",
+    ] {
+        assert!(text.contains(requirement), "missing {requirement:?} in:\n{text}");
+    }
 }
 
 #[test]
