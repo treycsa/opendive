@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.38 - 2026-12-26
 
 - Let Chrome companion inspections page through bookmark and folder inventories, and report when the offset cap prevents completeness.
 - Propose conservative bookmark moves with source paths, destinations, item counts, and exclusions before any approved changes.
