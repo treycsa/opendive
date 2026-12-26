@@ -35,6 +35,43 @@ fn offered(names: &[&str]) -> State {
 const SEES: &str = r#"{"capabilities":["completion","vision"]}"#;
 const BLIND: &str = r#"{"capabilities":["completion","tools"]}"#;
 
+struct SplitStreamTransport {
+    body: String,
+}
+
+impl Transport for SplitStreamTransport {
+    fn post(&self, _url: &str, _key: Option<&str>, _content_type: &str, _body: &[u8]) -> Result<Answer, String> {
+        Ok(Answer {
+            status: 200,
+            body: self.body.clone(),
+        })
+    }
+
+    fn get(&self, _url: &str) -> Result<Answer, String> {
+        Err("GET is not used by this test.".to_owned())
+    }
+
+    fn post_stream_ndjson_until(
+        &self,
+        _url: &str,
+        _key: Option<&str>,
+        _content_type: &str,
+        _body: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        for chunk in self.body.as_bytes().chunks(7) {
+            if should_stop() || !on_chunk(chunk) {
+                break;
+            }
+        }
+        Ok(Some(Answer {
+            status: 200,
+            body: self.body.clone(),
+        }))
+    }
+}
+
 #[test]
 fn only_models_that_read_pictures_are_offered() {
     let tags = r#"{"models":[{"name":"words:7b"},{"name":"sees:4b"}]}"#;
@@ -116,6 +153,143 @@ fn a_goal_is_asked_with_the_picture_and_without_thinking_first() {
     assert!(text.contains("#3 button"));
     // "/9j/" is how every JPEG starts once it is written in base64.
     assert!(question["images"][0].as_str().unwrap().starts_with("/9j/"));
+}
+
+#[test]
+fn streamed_ollama_deltas_arrive_before_the_full_ndjson_reply() {
+    let wire = concat!(
+        r#"{"message":{"role":"assistant","content":"click "},"done":false}"#,
+        "\n",
+        r##"{"message":{"role":"assistant","content":"#3"},"done":false}"##,
+        "\n",
+        r#"{"message":{"role":"assistant","content":"\n"},"done":true}"#,
+        "\n",
+    );
+    let transport = FakeTransport::answering(200, wire);
+    let size = Size::new(64, 36);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let picture = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+    let mut model = OllamaModel::new("sees:4b".into(), transport.clone());
+    let mut deltas = Vec::new();
+
+    let reply = model
+        .next_stream_until(
+            &Ask {
+                goal: "open the settings",
+                picture: &picture,
+                controls: "#3 button \"Save\" 10 20\n",
+                past: &[],
+            },
+            &mut |delta| deltas.push(delta.to_owned()),
+            &mut || false,
+        )
+        .unwrap();
+
+    assert_eq!(reply, "click #3\n");
+    assert_eq!(deltas, ["click ", "#3", "\n"]);
+    let posted = &transport.posted()[0];
+    assert_eq!(posted.body["stream"], true);
+    assert_eq!(posted.body["think"], false);
+    assert_eq!(posted.body["keep_alive"], "10m");
+    assert_eq!(posted.body["options"]["num_predict"], 64);
+}
+
+#[test]
+fn streamed_ollama_keeps_json_lines_split_across_network_chunks() {
+    let wire = concat!(
+        r#"{"message":{"role":"assistant","content":"click #3"},"done":false}"#,
+        "\n",
+        r#"{"message":{"role":"assistant","content":"\n"},"done":true}"#,
+        "\n",
+    );
+    let transport = SplitStreamTransport { body: wire.to_owned() };
+    let size = Size::new(64, 36);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let picture = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+    let mut model = OllamaModel::new("sees:4b".into(), transport);
+    let mut deltas = Vec::new();
+
+    let reply = model
+        .next_stream(
+            &Ask {
+                goal: "open the settings",
+                picture: &picture,
+                controls: "",
+                past: &[],
+            },
+            &mut |delta| deltas.push(delta.to_owned()),
+        )
+        .unwrap();
+
+    assert_eq!(reply, "click #3\n");
+    assert_eq!(deltas, ["click #3", "\n"]);
+}
+
+#[test]
+fn an_ollama_stream_which_ends_before_done_is_not_accepted_as_complete() {
+    let wire = r#"{"message":{"role":"assistant","content":"click #3"},"done":false}"#;
+    let transport = FakeTransport::answering(200, wire);
+    let size = Size::new(64, 36);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let picture = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+    let mut model = OllamaModel::new("sees:4b".into(), transport);
+
+    let error = model
+        .next_stream(
+            &Ask {
+                goal: "open the settings",
+                picture: &picture,
+                controls: "",
+                past: &[],
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, ModelError::Unreadable(message) if message.contains("before the answer finished")));
+}
+
+#[test]
+fn a_stopped_stream_does_not_send_a_request() {
+    let transport = FakeTransport::answering(200, "");
+    let size = Size::new(64, 36);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let picture = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+    let mut model = OllamaModel::new("sees:4b".into(), transport.clone());
+
+    let result = model.next_stream_until(
+        &Ask {
+            goal: "open the settings",
+            picture: &picture,
+            controls: "",
+            past: &[],
+        },
+        &mut |_| {},
+        &mut || true,
+    );
+
+    assert_eq!(result, Err(ModelError::Stopped));
+    assert!(transport.posted().is_empty());
 }
 
 #[test]

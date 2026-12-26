@@ -26,6 +26,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Clicks, types, scrolls, drags, and opens apps, folders and websites by name
 - [x] Asks for your **Yes** before it sends, buys, deletes, installs or closes something
 - [x] Change your mind while it works, or press Esc to stop it
+- [x] Stream local Ollama replies so the first complete command can run before the full answer finishes
 - [x] Waits while you move the mouse
 - [x] Choose how quickly its cursor moves, so you can follow each step
 - [x] Dry-run, to only see where it would act

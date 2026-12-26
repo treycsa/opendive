@@ -93,7 +93,7 @@ fn spoken_text(text: &str) -> String {
 pub const PRESS_YES: &str = "Say yes to approve it.";
 
 /// Said in the list once the voice file is here.
-pub const VOICE_READY: &str = "Voice is ready. In OpenDive, press M when you are not typing to toggle the microphone.";
+pub const VOICE_READY: &str = "Listening hands-free. Say something; press M to mute.";
 
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
@@ -815,7 +815,7 @@ impl Panel {
                 self.desktop.speak(&message);
             }
             Progress::SoundDetected => {
-                if self.error.starts_with("No input from the microphone for 10 seconds.") {
+                if self.error.starts_with("No input from the microphone for 5 seconds.") {
                     self.error.clear();
                 }
             }
@@ -829,9 +829,9 @@ impl Panel {
             Progress::NoSound => {
                 if self.voice != Voice::Off {
                     self.error = if self.mac {
-                        "No input from the microphone for 10 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
+                        "No input from the microphone for 5 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
                     } else {
-                        "No input from the microphone for 10 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
+                        "No input from the microphone for 5 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
                     }
                     .to_owned();
                     self.desktop
