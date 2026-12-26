@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.40 - 2026-12-26
+
+- Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
+
 ## 0.1.39 - 2026-12-26
 
 - Cap Windows UI Automation control listing at 300 ms and bound pending work, keeping slow accessibility providers from adding 1.5 seconds to every turn.
