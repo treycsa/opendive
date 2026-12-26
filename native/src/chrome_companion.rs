@@ -259,7 +259,7 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State, generation: u6
         if generation != state.session_generation.load(Ordering::Acquire) {
             return Err("Chrome pairing was reset. Reconnect the extension and use the new code in OpenDive Settings.".to_owned());
         }
-        let Some(message) = read_message(socket, remaining)? else {
+        let Some(message) = read_message(socket, remaining, state, generation)? else {
             return Err("Chrome companion disconnected during pairing.".to_owned());
         };
         let text = message
@@ -337,7 +337,7 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State, generation: u6
                     }
                 };
                 send_json(socket, &json!({ "version": 1, "type": "paired_pending", "token": token }))?;
-                let Some(confirmation) = read_message(socket, Duration::from_secs(8))? else {
+                let Some(confirmation) = read_message(socket, Duration::from_secs(8), state, generation)? else {
                     return Err("Chrome companion pairing confirmation timed out. Retry with the code in OpenDive Settings.".to_owned());
                 };
                 let confirmation = confirmation
@@ -373,7 +373,7 @@ fn authenticate(socket: &mut WebSocket<TcpStream>, state: &State, generation: u6
 }
 
 fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Dispatch>, state: &State, generation: u64) {
-    let mut pending: Option<(String, SyncSender<Result<BrowserReply, String>>, Instant)> = None;
+    let mut pending: Option<(String, SyncSender<Result<BrowserReply, String>>, Instant, u64)> = None;
     loop {
         if generation != state.session_generation.load(Ordering::Acquire) || !state.paired.load(Ordering::Acquire) {
             break;
@@ -397,7 +397,7 @@ fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Di
                             let _ = dispatch.reply.send(Err(format!("Chrome companion disconnected: {error}")));
                             break;
                         }
-                        pending = Some((request_id, dispatch.reply, Instant::now() + REQUEST_TIMEOUT));
+                        pending = Some((request_id, dispatch.reply, Instant::now() + REQUEST_TIMEOUT, dispatch.generation));
                     }
                     Ok(_) => {
                         let _ = dispatch
@@ -427,9 +427,16 @@ fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Di
                         break;
                     }
                 };
-                let Some((request_id, reply, _deadline)) = pending.take() else {
+                let Some((request_id, reply, _deadline, pending_generation)) = pending.take() else {
                     continue;
                 };
+                let _session = lock(&state.session_gate);
+                if pending_generation != state.session_generation.load(Ordering::Acquire) || !state.paired.load(Ordering::Acquire) {
+                    let _ = reply.send(Err(
+                        "Chrome pairing changed before the browser result was verified. Inspect again after reconnecting.".to_owned(),
+                    ));
+                    break;
+                }
                 match serde_json::from_value::<BrowserReply>(value) {
                     Ok(response) if response.request_id == request_id && response.version == 1 => {
                         let _ = reply.send(Ok(response));
@@ -458,10 +465,10 @@ fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Di
             }
         }
 
-        if let Some((_, _, deadline)) = &pending
+        if let Some((_, _, deadline, _)) = &pending
             && Instant::now() >= *deadline
         {
-            let (_, reply, _) = pending.take().expect("the request is still pending");
+            let (_, reply, _, _) = pending.take().expect("the request is still pending");
             let _ = reply.send(Err(
                 "Chrome did not verify the requested change in time. Inspect the browser before retrying.".to_owned(),
             ));
@@ -469,14 +476,17 @@ fn serve_authenticated(socket: &mut WebSocket<TcpStream>, requests: &Receiver<Di
         }
         thread::sleep(Duration::from_millis(10));
     }
-    if let Some((_, reply, _)) = pending.take() {
+    if let Some((_, reply, _, _)) = pending.take() {
         let _ = reply.send(Err("Chrome companion disconnected before verifying the request.".to_owned()));
     }
 }
 
-fn read_message(socket: &mut WebSocket<TcpStream>, timeout: Duration) -> Result<Option<Message>, String> {
+fn read_message(socket: &mut WebSocket<TcpStream>, timeout: Duration, state: &State, generation: u64) -> Result<Option<Message>, String> {
     let deadline = Instant::now() + timeout;
     loop {
+        if generation != state.session_generation.load(Ordering::Acquire) {
+            return Err("Chrome pairing was reset. Reconnect the extension and use the new code in OpenDive Settings.".to_owned());
+        }
         match socket.read() {
             Ok(message) => return Ok(Some(message)),
             Err(WebSocketError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
