@@ -48,6 +48,20 @@ fn is_no(words: &str) -> bool {
     matches!(words, "no" | "nope" | "cancel" | "stop")
 }
 
+/// Only standalone microphone checks bypass screen capture and model inference.
+fn microphone_check(words: &str) -> bool {
+    let normalized = words
+        .split(|c: char| c.is_whitespace() || ",.!?".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "mic check" | "microphone check" | "can you hear me" | "testing can you hear me" | "testing testing can you hear me"
+    )
+}
+
 /// Removes formatting and URLs, and keeps spoken summaries short enough to stay responsive.
 fn spoken_text(text: &str) -> String {
     let mut spoken = String::new();
@@ -839,6 +853,14 @@ impl Panel {
             }
         } else if self.busy || !self.pages.is_empty() {
             self.write(words);
+        } else if microphone_check(words) {
+            let reply = "I heard you. Your microphone is working.";
+            self.entries.push(Entry::Said(words.to_owned()));
+            self.entries.push(Entry::Note {
+                text: reply.to_owned(),
+                about: None,
+            });
+            self.desktop.speak(reply);
         } else {
             self.run(words);
         }

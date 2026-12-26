@@ -102,6 +102,14 @@ fn a_refusal_carries_the_servers_own_message() {
 }
 
 #[test]
+fn empty_gateway_errors_report_an_unreachable_service() {
+    for status in 502..=504 {
+        let error = ask(&FakeTransport::answering(status, "  ")).unwrap_err();
+        assert!(matches!(error, ModelError::Unreachable(message) if message.contains(&status.to_string())));
+    }
+}
+
+#[test]
 fn a_refusal_that_is_not_json_is_quoted() {
     let error = ask(&FakeTransport::answering(502, "<html>Bad Gateway</html>")).unwrap_err();
 
