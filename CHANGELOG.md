@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.34 - 2026-12-26
 
 - Reset a stale Chrome companion pairing from Settings and issue a fresh one-time code without restarting OpenDive.
 - Keep Chrome companion, microphone, and language controls readable in narrow Settings windows.
