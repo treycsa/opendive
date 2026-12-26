@@ -19,6 +19,7 @@ fn step(command: Command, at: Option<Point>) -> Step {
         spot: None,
         control: None,
         opens: None,
+        result: None,
         performed: false,
     }
 }

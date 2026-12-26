@@ -258,6 +258,11 @@ pub enum Command {
     Done {
         summary: String,
     },
+    /// A typed request to the optional local Chrome companion.
+    #[cfg(feature = "chrome-companion")]
+    Chrome {
+        command: crate::browser::BrowserCommand,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -281,9 +286,14 @@ const OPEN: &str = "open NAME or ADDRESS";
 const WAIT: &str = "wait MS";
 const ASK: &str = "ask \"question\"";
 const DONE: &str = "done \"summary\"";
+#[cfg(feature = "chrome-companion")]
+const CHROME: &str = "chrome JSON";
 
 /// Every command as it is written, in the order a model is told about them.
+#[cfg(not(feature = "chrome-companion"))]
 pub const USAGES: [&str; 11] = [MOVE, CLICK, DOUBLE, DRAG, SCROLL, TYPE, KEY, OPEN, WAIT, ASK, DONE];
+#[cfg(feature = "chrome-companion")]
+pub const USAGES: [&str; 12] = [MOVE, CLICK, DOUBLE, DRAG, SCROLL, TYPE, KEY, OPEN, WAIT, ASK, DONE, CHROME];
 
 /// What a line written by a person is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +343,8 @@ impl Command {
         match self {
             Self::Move { at } | Self::Click { at, .. } | Self::Scroll { at, .. } | Self::Drag { from: at, .. } => Some(*at),
             Self::Type { .. } | Self::Key { .. } | Self::Open { .. } | Self::Wait { .. } | Self::Ask { .. } | Self::Done { .. } => None,
+            #[cfg(feature = "chrome-companion")]
+            Self::Chrome { .. } => None,
         }
     }
 }
@@ -397,6 +409,15 @@ impl FromStr for Command {
             "done" => Ok(Self::Done {
                 summary: quoted(rest, DONE)?,
             }),
+            #[cfg(feature = "chrome-companion")]
+            "chrome" => {
+                if rest.len() > crate::browser::MAX_BROWSER_COMMAND_BYTES {
+                    return Err(ParseError::Usage(CHROME));
+                }
+                let command: crate::browser::BrowserCommand = serde_json::from_str(rest).map_err(|_| ParseError::Usage(CHROME))?;
+                command.validate().map_err(|_| ParseError::Usage(CHROME))?;
+                Ok(Self::Chrome { command })
+            }
             other => Err(ParseError::Unknown(other.to_owned())),
         }
     }
@@ -513,6 +534,8 @@ impl fmt::Display for Command {
             Self::Wait { ms } => write!(f, "wait {ms}"),
             Self::Ask { question } => write!(f, "ask {}", quote(question)),
             Self::Done { summary } => write!(f, "done {}", quote(summary)),
+            #[cfg(feature = "chrome-companion")]
+            Self::Chrome { command } => write!(f, "chrome {command}"),
         }
     }
 }

@@ -30,6 +30,8 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Waits while you move the mouse
 - [x] Choose how quickly its cursor moves, so you can follow each step
 - [x] Dry-run, to only see where it would act
+- [x] Organize Chrome bookmarks and folders, pin tabs, and manage live tab groups through the paired Chrome companion
+- [x] Move up to 50 bookmarks or pin states in one approved action, with exact preflight and readback
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says
 - [x] ChatGPT plan, OpenRouter, OpenAI, Ollama, or any server with the same chat API
@@ -54,6 +56,10 @@ It is not signed yet, so your computer warns you first:
 | --- | --- |
 | Windows | Run the `.msi`, then **More info** > **Run anyway** |
 | macOS | Drag it to Applications, open it, then System Settings > Privacy & Security > **Open Anyway** |
+
+## Chrome companion
+
+The release package includes the `chrome-extension` folder. In the Chrome profile you use with OpenDive, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked** for that folder. Open OpenDive Settings and enter its pairing code in the companion's Options page. The companion only sends browser records that OpenDive explicitly inspects; it does not read page contents, close tabs, or delete bookmarks. Bookmark moves, tab pin changes, and live group changes require approval and are verified by Chrome readback. Unpinning a saved tab-group chip from the bookmarks bar uses a visual Chrome menu action and preserves the saved group.
 
 ## Models
 

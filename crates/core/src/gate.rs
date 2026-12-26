@@ -236,6 +236,18 @@ pub struct Danger {
     window: Option<u32>,
 }
 
+impl Danger {
+    #[cfg(feature = "chrome-companion")]
+    pub(crate) fn explicit(risk: Risk, question: String) -> Self {
+        Self {
+            risk,
+            question,
+            target: None,
+            window: None,
+        }
+    }
+}
+
 /// What is risky about a command, or nothing for a plain one. Only what is needed is read, so a plain
 /// command costs little.
 pub fn weigh(command: &Command, scene: &mut impl Scene) -> Option<Danger> {
@@ -280,6 +292,8 @@ pub fn weigh(command: &Command, scene: &mut impl Scene) -> Option<Danger> {
             })
         }
         Command::Move { .. } | Command::Scroll { .. } | Command::Wait { .. } | Command::Ask { .. } | Command::Done { .. } => None,
+        #[cfg(feature = "chrome-companion")]
+        Command::Chrome { .. } => None,
     }
 }
 

@@ -154,7 +154,14 @@ pub enum Event<'a> {
     /// The screen is being looked at and the model asked. Turns count from 1.
     Asking { turn: usize },
     /// Stage durations for one request. Contains no user or model text.
-    Timing { turn: usize, wait_ms: u128, capture_ms: u128, controls_ms: u128, model_ms: u128, mouse_moved: bool },
+    Timing {
+        turn: usize,
+        wait_ms: u128,
+        capture_ms: u128,
+        controls_ms: u128,
+        model_ms: u128,
+        mouse_moved: bool,
+    },
     /// The provisional reply ended, successfully or after its stream was interrupted.
     Replied,
     /// The mouse or desktop changed while the model answered, so a fresh screen will be asked about.
@@ -540,6 +547,13 @@ impl<M: Model> Agent<M> {
                             let did = if step.performed { "opened" } else { "would open" };
                             results.push(format!("{line} ({did} {thing})"));
                             // The lines after it were written without seeing what it opened.
+                            break;
+                        }
+                        #[cfg(feature = "chrome-companion")]
+                        if let Some(result) = step.result {
+                            results.push(format!("{line} (browser result: {result})"));
+                            // The next model turn must see the filtered browser result before it
+                            // can safely plan another companion operation.
                             break;
                         }
                         // Next turn the numbers are of another list, so the control is named too.

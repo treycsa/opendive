@@ -5,6 +5,7 @@
 //! `opendive-platform` and `opendive-model` have the real ones; [`fakes`] has stand-ins for tests.
 
 pub mod agent;
+pub mod browser;
 pub mod command;
 pub mod controls;
 pub mod desktop;
@@ -23,6 +24,11 @@ pub mod session;
 pub mod sound;
 
 pub use agent::{Agent, Consent, Ending, Event, Said, Stop};
+pub use browser::{
+    BookmarkExpectation, BookmarkRecord, BrowserCommand, BrowserData, BrowserEntity, BrowserError, BrowserQuery, BrowserReply,
+    BrowserRequest, BrowserSnapshot, BrowserTransport, FolderExpectation, FolderRecord, GroupExpectation, GroupRecord, GroupTarget,
+    TabExpectation,
+};
 pub use command::{Button, Command, Key, ParseError, Place, Written};
 pub use controls::{Control, Controls};
 pub use desktop::{DesktopError, Input, Screen};

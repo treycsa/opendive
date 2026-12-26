@@ -1,9 +1,15 @@
 //! Turns a command into mouse and keyboard input, or only shows where it would act.
 
+#[cfg(feature = "chrome-companion")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "chrome-companion")]
+use crate::browser::{
+    BROWSER_PROTOCOL_VERSION, BrowserCommand, BrowserError, BrowserReply, BrowserRequest, BrowserTransport, MAX_BROWSER_RESULT_BYTES,
+};
 use crate::command::{Command, Place};
 use crate::controls::{self, Control, Controls, NoControls};
 use crate::desktop::Input;
@@ -11,6 +17,9 @@ use crate::error::Error;
 use crate::gate::{self, Danger, Front, Scene, Target};
 use crate::geometry::{FrameMap, Point, Spot};
 use crate::launch::{self, Launcher, NoLauncher, OpenError, Thing};
+
+#[cfg(feature = "chrome-companion")]
+static NEXT_BROWSER_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -38,6 +47,10 @@ pub struct Step {
     /// What an `open` opens, such as `the app "Google Chrome"`, once that was looked up.
     #[serde(skip)]
     pub opens: Option<String>,
+    /// A structured result from the optional browser companion, fed back to the model.
+    #[cfg(feature = "chrome-companion")]
+    #[serde(skip)]
+    pub result: Option<String>,
     /// False in dry-run: nothing was moved, clicked or typed.
     pub performed: bool,
 }
@@ -59,6 +72,8 @@ pub struct Executor<I> {
     /// The controls last listed: the ones a command's numbers are of.
     listed: Vec<Control>,
     launcher: Box<dyn Launcher + Send>,
+    #[cfg(feature = "chrome-companion")]
+    browser_transport: Option<Box<dyn BrowserTransport>>,
     /// What an `open` was last weighed with, and what it opens: looking it up takes a moment, and what
     /// is opened must be what was weighed.
     found: Option<(String, Thing)>,
@@ -74,6 +89,8 @@ impl<I: Input> Executor<I> {
             controls: Box::new(NoControls),
             listed: Vec::new(),
             launcher: Box::new(NoLauncher),
+            #[cfg(feature = "chrome-companion")]
+            browser_transport: None,
             found: None,
         }
     }
@@ -87,6 +104,13 @@ impl<I: Input> Executor<I> {
     /// Opens apps, folders and addresses with this. Without it nothing can be opened.
     pub fn with_launcher(mut self, launcher: impl Launcher + Send + 'static) -> Self {
         self.launcher = Box::new(launcher);
+        self
+    }
+
+    /// Routes typed browser commands through the local companion adapter.
+    #[cfg(feature = "chrome-companion")]
+    pub fn with_browser_transport(mut self, transport: impl BrowserTransport + 'static) -> Self {
+        self.browser_transport = Some(Box::new(transport));
         self
     }
 
@@ -148,6 +172,8 @@ impl<I: Input> Executor<I> {
             spot,
             control,
             opens: None,
+            #[cfg(feature = "chrome-companion")]
+            result: None,
             performed: false,
         })
     }
@@ -156,6 +182,40 @@ impl<I: Input> Executor<I> {
     pub fn weigh(&mut self, command: &Command, map: Option<&FrameMap>) -> Result<Option<Danger>, Error> {
         if self.mode == Mode::DryRun {
             return Ok(None);
+        }
+        #[cfg(feature = "chrome-companion")]
+        if let Command::Chrome { command } = command {
+            return Ok(match command {
+                BrowserCommand::Inspect { .. } => None,
+                BrowserCommand::MoveBookmark { bookmark, destination } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Move Chrome bookmark “{}” into “{}”?", bookmark.title, destination.title),
+                )),
+                BrowserCommand::MoveBookmarks { bookmarks, destination } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Move {} Chrome bookmarks into “{}”?", bookmarks.len(), destination.title),
+                )),
+                BrowserCommand::CreateFolder { parent, title } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Create Chrome bookmark folder “{title}” inside “{}”?", parent.title),
+                )),
+                BrowserCommand::RenameFolder { folder, title } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Rename Chrome bookmark folder “{}” to “{title}”?", folder.title),
+                )),
+                BrowserCommand::SetPinned { tab, pinned } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("{} pin for Chrome tab “{}”?", if *pinned { "Set" } else { "Remove" }, tab.title),
+                )),
+                BrowserCommand::SetPinnedBatch { tabs, pinned } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("{} pin for {} Chrome tabs?", if *pinned { "Set" } else { "Remove" }, tabs.len()),
+                )),
+                BrowserCommand::SetGroup { tabs, target } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Change the Chrome group for {} tab(s) to {target:?}?", tabs.len()),
+                )),
+            });
         }
         if let Command::Open { name } = command {
             let thing = self.find(name)?;
@@ -194,6 +254,13 @@ impl<I: Input> Executor<I> {
             return Ok(step);
         }
         self.check(command)?;
+        #[cfg(feature = "chrome-companion")]
+        if let Command::Chrome { command } = command {
+            let (performed, result) = self.run_browser_command(command);
+            step.performed = performed;
+            step.result = Some(result);
+            return Ok(step);
+        }
         if let Some(at) = step.at {
             self.input.move_to(at)?;
         }
@@ -218,9 +285,65 @@ impl<I: Input> Executor<I> {
                 }
             }
             Command::Wait { ms } => (self.pause)(Duration::from_millis(*ms).min(MAX_WAIT)),
+            #[cfg(feature = "chrome-companion")]
+            Command::Chrome { .. } => unreachable!("browser commands return above"),
         }
         step.performed = true;
         Ok(step)
+    }
+
+    #[cfg(feature = "chrome-companion")]
+    fn run_browser_command(&mut self, command: &BrowserCommand) -> (bool, String) {
+        let request_id = format!("opendive-{}", NEXT_BROWSER_REQUEST_ID.fetch_add(1, Ordering::Relaxed));
+        let request = BrowserRequest {
+            version: BROWSER_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            command: command.clone(),
+        };
+        if let Err(error) = request.validate() {
+            return (
+                false,
+                encode_browser_reply(&browser_failure(&request_id, error.code, error.message), &request_id),
+            );
+        }
+        let Some(transport) = self.browser_transport.as_mut() else {
+            return (
+                false,
+                encode_browser_reply(
+                    &browser_failure(
+                        &request_id,
+                        "companion_unavailable",
+                        "The Chrome companion transport is not configured.",
+                    ),
+                    &request_id,
+                ),
+            );
+        };
+        let reply = match transport.send(request) {
+            Ok(reply) => reply,
+            Err(error) => {
+                return (
+                    false,
+                    format!(
+                        "Chrome companion transport failed: {}",
+                        error.chars().take(8_192).collect::<String>()
+                    ),
+                );
+            }
+        };
+        let performed = reply.ok;
+        let result = if reply.request_id != request_id {
+            browser_failure(
+                &request_id,
+                "request_id_mismatch",
+                "The Chrome companion returned a different request id.",
+            )
+        } else if let Err(error) = reply.validate() {
+            browser_failure(&request_id, error.code, error.message)
+        } else {
+            reply
+        };
+        (performed, encode_browser_reply(&result, &request_id))
     }
 
     /// Opens a thing and waits until another window, or another page in the same one, is in front,
@@ -282,6 +405,32 @@ impl<I: Input> Executor<I> {
             _ => Ok(None),
         }
     }
+}
+
+#[cfg(feature = "chrome-companion")]
+fn browser_failure(request_id: &str, code: impl Into<String>, message: impl Into<String>) -> BrowserReply {
+    BrowserReply {
+        version: BROWSER_PROTOCOL_VERSION,
+        request_id: request_id.to_owned(),
+        ok: false,
+        data: None,
+        error: Some(BrowserError::new(code, message)),
+    }
+}
+
+#[cfg(feature = "chrome-companion")]
+fn encode_browser_reply(reply: &BrowserReply, request_id: &str) -> String {
+    if let Ok(encoded) = serde_json::to_string(reply)
+        && encoded.len() <= MAX_BROWSER_RESULT_BYTES
+    {
+        return encoded;
+    }
+    let too_large = browser_failure(
+        request_id,
+        "result_too_large",
+        "The Chrome companion reply exceeded 65536 bytes. Retry inspection with a narrower query or smaller limit.",
+    );
+    serde_json::to_string(&too_large).expect("a fixed browser error reply serializes")
 }
 
 /// What the gate can read of the screen.
