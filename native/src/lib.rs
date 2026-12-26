@@ -19,6 +19,7 @@ pub mod mesh_discovery;
 pub mod microphone;
 pub mod model_settings;
 pub mod models;
+mod notes;
 pub mod panel;
 pub mod place;
 pub mod preview;

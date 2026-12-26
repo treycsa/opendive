@@ -865,6 +865,12 @@ impl Desk {
         if self.stop.asked() {
             return Ok(Some(Ending::Stopped));
         }
+        if let Some(text) = crate::notes::body(line) {
+            let folder = self.folders.local.join("Notes");
+            let (ending, message) = crate::notes::create(&folder, text, session.mode(), |path| open::that_detached(path))?;
+            self.signals.tell(Progress::LocalNote(message));
+            return Ok(Some(ending));
+        }
         // Why an `open` opened nothing.
         let mut unopened = None;
         match Written::read(line) {

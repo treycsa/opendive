@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.18 - 2026-12-26
+
+- Capture a new note by voice or text without a screenshot or a desktop model call. Drive opens the saved text file directly. Dry-run previews it without writing to disk.
+
 ## 0.1.17 - 2026-12-26
 
 - Say “stop” or “cancel” to interrupt a task, including during startup or an approval prompt. During speech playback, only local Whisper can recognize a stop. Other overlapping speech is discarded.
