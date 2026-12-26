@@ -142,6 +142,15 @@ impl<T: Transport> OllamaModel<T> {
 }
 
 impl<T: Transport> Model for OllamaModel<T> {
+    /// Qwen vision models return places on a 0-to-1000 grid even when asked for pixels.
+    fn scale(&self) -> Scale {
+        if self.model.to_ascii_lowercase().contains("qwen") {
+            Scale::Thousandths
+        } else {
+            Scale::Pixels
+        }
+    }
+
     fn frame_width(&self) -> u32 {
         self.vision_mode.frame_width()
     }
@@ -154,7 +163,7 @@ impl<T: Transport> Model for OllamaModel<T> {
             "keep_alive": "10m",
             "options": { "num_ctx": ROOM, "num_predict": LONGEST },
             "messages": [
-                { "role": "system", "content": instructions(ask.picture.size(), Scale::Pixels) },
+                { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
                 { "role": "user", "content": question(ask.goal, ask.controls, ask.past), "images": [picture(ask.picture)?] },
             ],
         });
@@ -189,7 +198,7 @@ impl<T: Transport> Model for OllamaModel<T> {
             "keep_alive": "10m",
             "options": { "num_ctx": ROOM, "num_predict": LONGEST },
             "messages": [
-                { "role": "system", "content": instructions(ask.picture.size(), Scale::Pixels) },
+                { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
                 { "role": "user", "content": question(ask.goal, ask.controls, ask.past), "images": [picture(ask.picture)?] },
             ],
         })

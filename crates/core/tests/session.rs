@@ -1,5 +1,5 @@
 use opendive_core::fakes::{FakeInput, FakeScreen, Sent};
-use opendive_core::{Button, Command, DesktopError, Display, Error, Executor, Mode, ParseError, Point, Session, Size};
+use opendive_core::{Button, Command, DesktopError, Display, Error, Executor, Mode, ParseError, Point, Scale, Session, Size};
 
 fn session(screen: &FakeScreen, input: &FakeInput) -> Session<FakeScreen, FakeInput> {
     Session::new(screen.clone(), Executor::new(input.clone()))
@@ -41,6 +41,20 @@ fn a_command_points_at_the_frame_last_looked_at() {
             Sent::Click(Button::Left),
         ]
     );
+}
+
+#[test]
+fn a_thousandths_command_maps_to_the_matching_pixel_of_a_fast_frame() {
+    let input = FakeInput::new();
+    let mut session = session(&full_hd(), &input);
+    session.set_mode(Mode::Drive);
+    session.set_scale(Scale::Thousandths);
+
+    let frame = session.look(768).unwrap();
+    session.act("click 500 579").unwrap();
+
+    assert_eq!(frame.size(), Size::new(768, 432));
+    assert_eq!(input.sent(), [Sent::Move(Point::new(960, 625)), Sent::Click(Button::Left)]);
 }
 
 #[test]

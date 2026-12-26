@@ -1,4 +1,4 @@
-use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Size};
+use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size};
 use opendive_model::codex::Offered;
 use opendive_model::fakes::FakeTransport;
 use opendive_model::ollama::{OllamaModel, State, state_of};
@@ -119,6 +119,10 @@ fn what_was_found_is_sent_to_the_app_by_name() {
 }
 
 fn ask(transport: impl Transport) -> Result<String, ModelError> {
+    ask_with_model("sees:4b", transport)
+}
+
+fn ask_with_model(model: &str, transport: impl Transport) -> Result<String, ModelError> {
     let size = Size::new(64, 36);
     let display = Display {
         id: 1,
@@ -127,12 +131,38 @@ fn ask(transport: impl Transport) -> Result<String, ModelError> {
         primary: true,
     };
     let picture = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
-    OllamaModel::new("sees:4b".into(), transport).next(&Ask {
+    OllamaModel::new(model.into(), transport).next(&Ask {
         goal: "open the settings",
         picture: &picture,
         controls: "#3 button \"Save\" 10 20\n",
         past: &[],
     })
+}
+
+#[test]
+fn qwen_vision_models_are_told_to_use_the_normalized_coordinate_grid() {
+    for model in ["qwen3.5:9b", "qwen3-vl:2b-instruct"] {
+        let transport = FakeTransport::answering(200, r#"{"message":{"role":"assistant","content":"click 500 500"},"done":true}"#);
+
+        assert_eq!(OllamaModel::new(model.into(), transport.clone()).scale(), Scale::Thousandths);
+        ask_with_model(model, transport.clone()).unwrap();
+
+        let posted = transport.posted();
+        let instructions = posted[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(instructions.contains("scale of 0 to 1000"), "{model}");
+    }
+}
+
+#[test]
+fn other_local_vision_models_keep_pixel_coordinates() {
+    let transport = FakeTransport::answering(200, r#"{"message":{"role":"assistant","content":"click 10 20"},"done":true}"#);
+
+    assert_eq!(OllamaModel::new("llava:7b".into(), transport.clone()).scale(), Scale::Pixels);
+    ask_with_model("llava:7b", transport.clone()).unwrap();
+
+    let posted = transport.posted();
+    let instructions = posted[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(instructions.contains("X and Y are pixels"));
 }
 
 #[test]
