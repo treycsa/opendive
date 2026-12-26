@@ -815,7 +815,7 @@ impl Panel {
                 self.desktop.speak(&message);
             }
             Progress::SoundDetected => {
-                if self.error.starts_with("No input from the microphone for 10 seconds.") {
+                if self.error.starts_with("No input from the microphone for 5 seconds.") {
                     self.error.clear();
                 }
             }
@@ -829,9 +829,9 @@ impl Panel {
             Progress::NoSound => {
                 if self.voice != Voice::Off {
                     self.error = if self.mac {
-                        "No input from the microphone for 10 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
+                        "No input from the microphone for 5 seconds. It is still listening. Check System Settings › Sound › Input and select the microphone you are using. If it still has no input, check System Settings › Privacy & Security › Microphone."
                     } else {
-                        "No input from the microphone for 10 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
+                        "No input from the microphone for 5 seconds. It is still listening. Check Settings › System › Sound › Input and select the microphone you are using. If it still has no input, check Settings › Privacy & security › Microphone and turn on microphone access for desktop apps."
                     }
                     .to_owned();
                     self.desktop
