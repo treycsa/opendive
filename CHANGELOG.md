@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Reset a stale Chrome companion pairing from Settings and issue a fresh one-time code without restarting OpenDive.
+- Keep Chrome companion, microphone, and language controls readable in narrow Settings windows.
+- Route saved-group chip unpinning directly through its visible Chrome menu, even when the companion is not paired.
+
 ## 0.1.33 - 2026-12-26
 
 - Add the OpenDive Chrome companion for filtered bookmark, folder, tab, and live tab-group inspection with exact state checks and verified readback.
