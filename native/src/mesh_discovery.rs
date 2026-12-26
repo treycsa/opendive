@@ -149,9 +149,9 @@ struct WhoisNode {
     addresses: Vec<String>,
 }
 
-/// Resolves the actual accepted socket peer address to a stable Tailscale identity.
+/// Resolves the actual connected socket peer address to a stable Tailscale identity.
 ///
-/// The caller must pass `TcpStream::peer_addr()` from the accepted connection. Request-body
+/// The caller must pass `TcpStream::peer_addr()` from the connected socket. Request-body
 /// addresses and discovery candidates are never accepted here as socket evidence.
 pub fn whois_socket_peer(peer: SocketAddr) -> Result<TailnetNodeId, String> {
     let address = match peer.ip() {

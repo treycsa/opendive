@@ -38,6 +38,7 @@ opendive-window.workspace = true
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
 serde_json.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 ureq.workspace = true
 # The languages of the computer, which speech written down on it is most likely in.
 sys-locale = "0.3"
