@@ -4,6 +4,7 @@
 
 ## 0.1.16 - 2026-12-26
 
+- Prevents a second Windows desktop instance from opening another microphone session for the same user.
 - Answers standalone spoken microphone checks such as “Can you hear me?” without sending a screenshot or waiting for the desktop model.
 - Explains empty HTTP 502, 503 and 504 responses as service availability errors and suggests checking the model behind the gateway.
 
