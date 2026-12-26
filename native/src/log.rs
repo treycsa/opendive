@@ -113,6 +113,7 @@ pub fn event(event: &Event<'_>, after: Duration) -> Option<String> {
     let ms = after.as_millis();
     Some(match event {
         Event::Asking { turn } => format!("turn {turn}"),
+        Event::Timing { .. } => return None,
         Event::Replied => format!("answered in {ms} ms"),
         Event::Retrying => "the mouse or desktop changed; asking again".to_owned(),
         Event::Redirected => "the person added a direction; asking again".to_owned(),

@@ -951,6 +951,9 @@ impl Desk {
                     model_turn_started = Some(now);
                     model_first_delta = false;
                 }
+                Event::Timing { turn, wait_ms, capture_ms, controls_ms, model_ms, mouse_moved } => {
+                    log::write(&format!("turn {turn} timing: wait {wait_ms} ms, capture {capture_ms} ms, controls {controls_ms} ms, model {model_ms} ms, mouse moved {mouse_moved}"));
+                }
                 Event::TextDelta(text) if !model_first_delta && !text.trim().is_empty() => {
                     if let Some(started) = model_turn_started {
                         log::write(&format!(
@@ -972,6 +975,7 @@ impl Desk {
             }
             match event {
                 Event::Asking { turn } => self.signals.tell(Progress::Asking { turn, esc }),
+                Event::Timing { .. } => {}
                 Event::TextDelta(text) => self.signals.tell(Progress::TextDelta(text.to_owned())),
                 Event::Aim(step) => self.show(step),
                 Event::Step(step) => {

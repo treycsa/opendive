@@ -33,7 +33,7 @@ fn run(agent: &mut Agent<FakeModel>, session: &mut Session<FakeScreen, FakeInput
 
 /// Every event but that the model answered, which is said of every turn and has a test of its own.
 fn keep(events: &mut Vec<String>, event: Event<'_>) {
-    if event != Event::Replied {
+    if !matches!(event, Event::Replied | Event::Timing { .. }) {
         events.push(told(event));
     }
 }
@@ -41,6 +41,7 @@ fn keep(events: &mut Vec<String>, event: Event<'_>) {
 fn told(event: Event<'_>) -> String {
     match event {
         Event::Asking { turn } => format!("asking {turn}"),
+        Event::Timing { .. } => "timing".to_owned(),
         Event::Aim(step) => format!("aim {}", step.line),
         Event::Step(step) => format!("step {}{}", step.line, if step.performed { "" } else { " (shown)" }),
         Event::Problem { line, error } => format!("problem {line}: {error}"),
@@ -470,7 +471,7 @@ fn what_was_said_before_a_question_does_not_answer_it() {
             if matches!(event, Event::Asking { turn: 1 }) {
                 said.say("yes, the blue one");
             }
-            events.push(told(event));
+            if !matches!(event, Event::Timing { .. }) { events.push(told(event)); }
         })
         .unwrap();
 
@@ -848,7 +849,7 @@ fn each_answer_of_the_model_is_told_of_before_it_is_carried_out() {
 
     agent(&model)
         .run(&mut session(&screen(), &FakeInput::new(), Mode::Drive), "wait", |event| {
-            events.push(told(event));
+            if !matches!(event, Event::Timing { .. }) { events.push(told(event)); }
         })
         .unwrap();
 
