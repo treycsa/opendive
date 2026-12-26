@@ -42,6 +42,7 @@ pub fn step_title(command: &Command) -> String {
         Command::Ask { question } => question.clone(),
         Command::Done { summary } if summary.is_empty() => "Done".to_owned(),
         Command::Done { summary } => summary.clone(),
+        Command::Chrome { command } => format!("Chrome {}", shortened(&command.to_string())),
     }
 }
 

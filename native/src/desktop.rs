@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub use crate::agentbus::AgentBusStatus;
+pub use crate::chrome_companion::ChromeCompanionStatus;
 pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_core::Sound;
 pub use opendive_mesh::Candidate as MeshCandidate;
@@ -252,6 +253,10 @@ pub trait Desktop {
     fn model(&self) -> Result<String, String>;
     /// The setup saved in the app, or nothing when none was.
     fn settings(&self) -> Option<Saved>;
+    /// Local Chrome companion pairing and connection state, when supported by this desktop.
+    fn chrome_companion_status(&self) -> Option<ChromeCompanionStatus> {
+        None
+    }
     /// Voice input preferences, with defaults when none were saved.
     fn voice_preferences(&self) -> VoicePreferences {
         VoicePreferences::default()

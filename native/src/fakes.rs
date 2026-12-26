@@ -59,6 +59,7 @@ pub fn step_on(line: &str, performed: bool, shot: &Shot) -> Step {
         spot,
         control: None,
         opens: None,
+        result: None,
         performed,
     }
 }
