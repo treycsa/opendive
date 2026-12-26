@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.27 - 2026-12-26
 
 - Stream local Ollama answers into the panel as they arrive and stop on the first complete action. Limit each local turn to 64 output tokens so small local models do not spend minutes writing a single answer.
 - Keep local Ollama models loaded for ten minutes between turns, and give hands-free users faster, clearer feedback when the microphone receives no input.
