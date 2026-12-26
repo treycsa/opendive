@@ -93,7 +93,7 @@ fn spoken_text(text: &str) -> String {
 pub const PRESS_YES: &str = "Say yes to approve it.";
 
 /// Said in the list once the voice file is here.
-pub const VOICE_READY: &str = "Voice is ready. In OpenDive, press M when you are not typing to toggle the microphone.";
+pub const VOICE_READY: &str = "Listening hands-free. Say something; press M to mute.";
 
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
