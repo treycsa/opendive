@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.30 - 2026-12-26
+
+- Require visible verification before claiming desktop changes succeeded, and clarify Chrome bookmark, pinned-tab, and tab-group handling.
+
 ## 0.1.29 - 2026-12-26
 
 - Distinguish a disconnected or idle microphone endpoint from a microphone that is sending silence, with hands-free guidance that does not mislabel an already-open stream as a permissions failure.
