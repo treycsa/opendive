@@ -23,7 +23,7 @@ pub use launcher::SystemLauncher;
 /// The controls of the window in front are read on Windows only, so far.
 #[cfg(not(windows))]
 pub use mac_controls::SystemControls;
-pub use microphone::{InputDevice, Listening, input_devices};
+pub use microphone::{InputDevice, InputHealth, Listening, input_devices};
 pub use screen::SystemScreen;
 pub use speech::{Speaking, speak};
 pub use system::{from_store, system};

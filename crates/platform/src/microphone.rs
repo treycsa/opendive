@@ -1,6 +1,7 @@
 //! The microphone, with `cpal`: Windows, macOS and Linux behind one call.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -12,6 +13,34 @@ const LONGEST_SECS: usize = 120;
 
 /// What was heard so far: for each moment one sample per channel, from -1 to 1.
 type Heard = Arc<Mutex<Vec<f32>>>;
+
+/// Aggregate capture activity. It never retains or exposes audio samples.
+#[derive(Default)]
+struct CaptureStats {
+    callbacks: AtomicU64,
+    sample_values: AtomicU64,
+    nonzero_values: AtomicU64,
+}
+
+impl CaptureStats {
+    fn record(&self, sample_values: usize, nonzero_values: u64) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        self.sample_values.fetch_add(sample_values as u64, Ordering::Relaxed);
+        self.nonzero_values.fetch_add(nonzero_values, Ordering::Relaxed);
+    }
+}
+
+/// Privacy-safe aggregate health for one open microphone stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputHealth {
+    pub device: String,
+    pub rate: u32,
+    pub channels: u16,
+    pub format: String,
+    pub callbacks: u64,
+    pub sample_values: u64,
+    pub nonzero_values: u64,
+}
 
 /// An input device's stable CPAL identifier and display name. The name is checked again when
 /// opening it so an identifier that is unexpectedly reused cannot silently select another device.
@@ -33,6 +62,9 @@ pub struct Listening {
     heard: Heard,
     /// A runtime failure reported by the microphone stream, if one has occurred.
     error: Arc<Mutex<Option<String>>>,
+    stats: Arc<CaptureStats>,
+    device: String,
+    format: String,
     rate: u32,
     channels: u16,
 }
@@ -74,14 +106,20 @@ impl Listening {
         };
         let config = device.default_input_config().map_err(failed)?;
         let (rate, channels) = (config.sample_rate(), config.channels());
+        let format = format!("{:?}", config.sample_format());
+        let device_name = device
+            .description()
+            .map(|description| description.name().to_owned())
+            .unwrap_or_else(|_| "unnamed input".to_owned());
         let most = rate as usize * usize::from(channels) * LONGEST_SECS;
         let heard = Heard::default();
         let error = Arc::new(Mutex::new(None));
+        let stats = Arc::new(CaptureStats::default());
         let stream = match config.sample_format() {
-            SampleFormat::F32 => open::<f32>(&device, config, heard.clone(), error.clone(), most),
-            SampleFormat::I32 => open::<i32>(&device, config, heard.clone(), error.clone(), most),
-            SampleFormat::I16 => open::<i16>(&device, config, heard.clone(), error.clone(), most),
-            SampleFormat::I8 => open::<i8>(&device, config, heard.clone(), error.clone(), most),
+            SampleFormat::F32 => open::<f32>(&device, config, heard.clone(), error.clone(), stats.clone(), most),
+            SampleFormat::I32 => open::<i32>(&device, config, heard.clone(), error.clone(), stats.clone(), most),
+            SampleFormat::I16 => open::<i16>(&device, config, heard.clone(), error.clone(), stats.clone(), most),
+            SampleFormat::I8 => open::<i8>(&device, config, heard.clone(), error.clone(), stats.clone(), most),
             other => Err(DesktopError::Microphone(format!(
                 "it gives sound as {other}, which is not read yet"
             ))),
@@ -93,6 +131,9 @@ impl Listening {
             _silent_output: silent_output,
             heard,
             error,
+            stats,
+            device: device_name,
+            format,
             rate,
             channels,
         })
@@ -108,6 +149,19 @@ impl Listening {
     /// Returns a runtime error reported by the microphone stream, if one has occurred.
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Returns aggregate stream activity without returning any recorded audio.
+    pub fn health(&self) -> InputHealth {
+        InputHealth {
+            device: self.device.clone(),
+            rate: self.rate,
+            channels: self.channels,
+            format: self.format.clone(),
+            callbacks: self.stats.callbacks.load(Ordering::Relaxed),
+            sample_values: self.stats.sample_values.load(Ordering::Relaxed),
+            nonzero_values: self.stats.nonzero_values.load(Ordering::Relaxed),
+        }
     }
 
     /// Closes the microphone and gives what it heard.
@@ -169,6 +223,7 @@ fn open<T>(
     config: SupportedStreamConfig,
     heard: Heard,
     error: Arc<Mutex<Option<String>>>,
+    stats: Arc<CaptureStats>,
     most: usize,
 ) -> Result<Stream, DesktopError>
 where
@@ -179,6 +234,8 @@ where
         .build_input_stream(
             config.into(),
             move |samples: &[T], _: &_| {
+                let nonzero = samples.iter().filter(|&&sample| f32::from_sample(sample) != 0.0).count() as u64;
+                stats.record(samples.len(), nonzero);
                 let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = most.saturating_sub(heard.len());
                 heard.extend(samples.iter().take(room).map(|&sample| f32::from_sample(sample)));
@@ -203,5 +260,21 @@ fn failed(error: cpal::Error) -> DesktopError {
             DesktopError::Microphone("opendive does not have permission. Allow it in the system's privacy settings.".into())
         }
         _ => DesktopError::Microphone(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureStats;
+
+    #[test]
+    fn capture_stats_count_activity_without_retaining_samples() {
+        let stats = CaptureStats::default();
+        stats.record(4, 2);
+        stats.record(3, 1);
+
+        assert_eq!(stats.callbacks.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(stats.sample_values.load(std::sync::atomic::Ordering::Relaxed), 7);
+        assert_eq!(stats.nonzero_values.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 }
