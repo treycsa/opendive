@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.35 - 2026-12-26
+
+- Match Qwen vision's normalized 0–1000 coordinates so clicks land on the intended screen locations, including Fast 768px frames.
+
 ## 0.1.34 - 2026-12-26
 
 - Reset a stale Chrome companion pairing from Settings and issue a fresh one-time code without restarting OpenDive.
