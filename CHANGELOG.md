@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keeps **M** available for typing while making it a panel-scoped mute shortcut; retains **Backslash** as the global fallback.
+
 ## 0.1.13 - 2026-12-25
 
 - Limits network speech recognition to eight seconds and falls back to local Whisper when a remote transcription service is unavailable.

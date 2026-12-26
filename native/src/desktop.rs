@@ -249,7 +249,7 @@ pub trait Desktop {
     /// [`Message::Ollama`].
     fn ask_ollama(&self);
     fn shortcut(&self) -> Result<Summon, String>;
-    /// Whether the global, unmodified M key is registered to mute the microphone.
+    /// Whether the panel can mute with M when it is focused. Text fields keep M for typing.
     fn mute_available(&self) -> bool {
         true
     }

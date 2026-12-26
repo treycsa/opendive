@@ -27,7 +27,10 @@ fn listens_as_soon_as_it_opens_with_nothing_held() {
 
     assert_eq!(heard(&window), strings(&["listen"]));
     assert_eq!(window.panel.voice(), Voice::Listening);
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -43,7 +46,10 @@ fn sends_what_was_said_as_a_goal_with_nothing_pressed_and_goes_on_listening() {
 
     window.asking(1);
     assert_eq!(window.list()[0], "turn on dark mode");
-    assert_eq!(window.note(), "Listening for speech. Press M to mute. Press Esc to stop.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Esc to stop."
+    );
 }
 
 #[test]
@@ -64,7 +70,10 @@ fn says_while_the_words_are_being_written_down() {
 
     window.tell(Progress::Writing);
 
-    assert_eq!(window.note(), "Writing down what you said. Press M to mute.");
+    assert_eq!(
+        window.note(),
+        "Writing down what you said. In OpenDive, press M when you are not typing to mute."
+    );
     assert_eq!(window.panel.voice(), Voice::Writing);
 }
 
@@ -130,7 +139,10 @@ fn does_nothing_with_a_sound_that_had_no_words_in_it() {
     window.say("");
 
     assert!(window.sent("send").is_empty());
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -144,7 +156,10 @@ fn stops_listening_from_the_next_press_and_does_nothing_with_what_comes_after() 
     assert_eq!(heard(&window), strings(&["listen", "stopListening"]));
     assert_eq!(window.panel.voice(), Voice::Off);
     assert!(window.sent("send").is_empty());
-    assert_eq!(window.note(), format!("Microphone muted. Press M to listen. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Microphone muted. In OpenDive, press M when you are not typing to listen. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -170,7 +185,10 @@ fn asks_before_anything_is_downloaded_and_keeps_the_microphone_closed() {
 
     assert_eq!(window.panel.offer(), Some(Offer::Asked));
     assert_eq!(window.panel.voice(), Voice::Off);
-    assert_eq!(window.note(), format!("Microphone muted. Press M to listen. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Microphone muted. In OpenDive, press M when you are not typing to listen. {DRY_RUN}")
+    );
     assert!(window.sent("getVoice").is_empty());
 
     window.panel.leave_voice();
@@ -215,7 +233,10 @@ fn is_gone_as_soon_as_it_is_cancelled_and_can_be_started_again() {
     assert_eq!(window.panel.offer(), None);
     window.desktop.voice_failed("The voice download did not finish: no connection");
     window.settle();
-    assert_eq!(window.note(), format!("Microphone muted. Press M to listen. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Microphone muted. In OpenDive, press M when you are not typing to listen. {DRY_RUN}")
+    );
     assert!(window.list().is_empty());
 
     window.press_talk();
@@ -319,7 +340,10 @@ fn says_a_yes_heard_while_nothing_waits_on_it_to_the_goal() {
 
     assert_eq!(window.sent("steer"), strings(&["steer okay!"]));
     window.finish(Ending::Shown);
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 // The microphone opens a moment after the press, so a second press may come first.
@@ -350,6 +374,9 @@ fn a_refusal_that_comes_after_the_microphone_was_closed_says_nothing() {
     window.settle();
 
     assert_eq!(heard(&window), strings(&["listen", "listen", "stopListening"]));
-    assert_eq!(window.note(), format!("Microphone muted. Press M to listen. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Microphone muted. In OpenDive, press M when you are not typing to listen. {DRY_RUN}")
+    );
     assert!(!window.alert());
 }

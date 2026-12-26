@@ -1,5 +1,5 @@
 //! The keys heard anywhere on the computer: the shortcut that shows the panel, which can be changed
-//! in the settings, and Esc, which stops the goal being worked on.
+//! in the settings, Esc, which stops the goal being worked on, and Backslash, which toggles mute.
 //!
 //! Another program may hold the same keys. Then the shortcut does nothing, the settings say so, and
 //! the tray icon still shows the panel. Esc is held only while a goal is worked on: the rest of the
@@ -25,7 +25,7 @@ pub enum Pressed {
     Summon,
     /// Esc: stop the goal.
     Stop,
-    /// The unmodified M key: toggle microphone mute.
+    /// The global Backslash key: toggle microphone mute.
     Mute,
     /// The configured push-to-talk key went down.
     TalkDown,
@@ -44,7 +44,7 @@ pub fn stop_key() -> HotKey {
 }
 
 pub fn mute_key() -> HotKey {
-    HotKey::new(None, Code::KeyM)
+    HotKey::new(None, Code::Backslash)
 }
 
 #[derive(Clone, Copy)]
@@ -71,8 +71,6 @@ pub struct Keys {
     chosen: Cell<Chosen>,
     push_to_talk: Cell<Option<Chosen>>,
     push_to_talk_id: Arc<AtomicU32>,
-    /// Whether the global, unmodified M key could be registered.
-    mute_taken: bool,
     /// The file the shortcut is saved in, which is the file of the settings.
     file: PathBuf,
     /// Whether Esc is held now.
@@ -88,7 +86,9 @@ impl Keys {
         let saved = shortcut::read(&file);
         let shortcut = saved.and_then(|keys| read(&keys, MAC).ok()).unwrap_or_else(usual);
         let taken = manager.as_ref().is_none_or(|manager| manager.register(shortcut).is_err());
-        let mute_taken = manager.as_ref().is_none_or(|manager| manager.register(mute_key()).is_err());
+        if let Some(manager) = manager.as_ref() {
+            let _ = manager.register(mute_key());
+        }
         let push_to_talk_id = Arc::new(AtomicU32::new(0));
         let push_to_talk = shortcut::read_push_to_talk(&file).and_then(|keys| {
             let Ok(key) = read(&keys, MAC) else {
@@ -127,7 +127,6 @@ impl Keys {
             chosen: Cell::new(Chosen { shortcut, taken }),
             push_to_talk: Cell::new(push_to_talk),
             push_to_talk_id,
-            mute_taken,
             file,
             esc: Cell::new(false),
         }
@@ -138,7 +137,9 @@ impl Keys {
     }
 
     pub fn mute_available(&self) -> bool {
-        !self.mute_taken
+        // M is handled by the panel before focused text fields. This remains available even if
+        // another app owns the optional global Backslash fallback.
+        true
     }
 
     pub fn push_to_talk(&self) -> Option<PushToTalk> {

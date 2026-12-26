@@ -70,7 +70,7 @@ fn spoken_text(text: &str) -> String {
 pub const PRESS_YES: &str = "Say yes to approve it.";
 
 /// Said in the list once the voice file is here.
-pub const VOICE_READY: &str = "Voice is ready. Press M to toggle the microphone.";
+pub const VOICE_READY: &str = "Voice is ready. In OpenDive, press M when you are not typing to toggle the microphone.";
 
 /// One line of the list: a step, a question asked before a risky step, a note about the run, what
 /// the person said, or what a goal cost.
@@ -264,7 +264,8 @@ impl Panel {
         let model = desktop.model().unwrap_or_default();
         let review_transcript = desktop.voice_preferences().review_transcript;
         let mute_available = desktop.mute_available();
-        // Hands-free speech is available as soon as the panel opens. M toggles the microphone.
+        // Hands-free speech is available as soon as the panel opens. M toggles mute when the panel
+        // is focused and no text field is active.
         desktop.listen();
         desktop.ask_update();
         Self {
@@ -471,12 +472,12 @@ impl Panel {
             mode_about(self.mode).to_owned()
         };
         let mute = if self.mute_available {
-            "Press M to mute."
+            "In OpenDive, press M when you are not typing to mute."
         } else {
-            "The global M shortcut is unavailable."
+            "The microphone mute shortcut is unavailable."
         };
         let unmute = if self.mute_available {
-            "Press M to listen."
+            "In OpenDive, press M when you are not typing to listen."
         } else {
             "Use the microphone button to listen."
         };
@@ -787,8 +788,8 @@ impl Panel {
             return;
         }
         self.desktop.stop_speaking();
-        // Hands-free approvals use a clear yes/no utterance. M is available to mute
-        // when other people speak, and no other phrase can approve the pending step.
+        // Hands-free approvals use a clear yes/no utterance. Other phrases cannot approve the
+        // pending step, and the mute shortcut stays separate from voice approval.
         if let Some(id) = self.approval {
             if is_yes(words) {
                 self.approve(id);
@@ -1024,7 +1025,7 @@ impl Panel {
         self.toggle_mute();
     }
 
-    /// Toggles hands-free listening from the global M shortcut, even while Settings is open.
+    /// Toggles hands-free listening from the panel-scoped M shortcut.
     pub fn toggle_mute(&mut self) {
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
@@ -1058,7 +1059,8 @@ impl Panel {
                     if self.mute_available {
                         self.desktop.speak(VOICE_READY);
                     } else {
-                        self.desktop.speak("Voice is ready, but the global M mute shortcut is unavailable.");
+                        self.desktop
+                            .speak("Voice is ready, but the microphone mute shortcut is unavailable.");
                     }
                 } else {
                     self.desktop.speak("Listening.");

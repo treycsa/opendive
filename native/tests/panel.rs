@@ -20,7 +20,7 @@ fn starts_with_nothing_looked_at_in_the_mode_the_app_is_in() {
     assert!(window.panel.screen().is_none());
     assert_eq!(
         window.note(),
-        "Listening for speech. Press M to mute. Drive uses your real mouse and keyboard."
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Drive uses your real mouse and keyboard."
     );
     assert!(window.sent("look").is_empty());
 }
@@ -161,7 +161,10 @@ fn clears_the_refusal_once_a_command_runs() {
     window.run("click 1 1");
 
     assert!(!window.alert());
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -186,7 +189,7 @@ fn switches_to_drive_tells_the_app_and_says_what_drive_does() {
     assert_eq!(window.panel.mode(), Mode::Drive);
     assert_eq!(
         window.note(),
-        "Listening for speech. Press M to mute. Drive uses your real mouse and keyboard."
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Drive uses your real mouse and keyboard."
     );
 }
 
@@ -301,10 +304,16 @@ fn says_esc_stops_it_while_the_goal_is_worked_on_and_what_the_mode_does_once_it_
     window.run("open the settings");
 
     window.asking(1);
-    assert_eq!(window.note(), "Listening for speech. Press M to mute. Press Esc to stop.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Esc to stop."
+    );
 
     window.finish(Ending::Shown);
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -314,7 +323,10 @@ fn points_at_the_stop_button_when_another_program_holds_the_esc_key() {
 
     window.tell(Progress::Asking { turn: 1, esc: false });
 
-    assert_eq!(window.note(), "Listening for speech. Press M to mute. Press Stop to end.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Stop to end."
+    );
 }
 
 #[test]
@@ -326,14 +338,20 @@ fn says_it_is_stopping_when_esc_was_pressed_and_the_button_cannot_be_pressed_twi
     // The computer hears the key and tells the panel.
     window.tell(Progress::Stopping);
 
-    assert_eq!(window.note(), "Listening for speech. Press M to mute. Stopping…");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Stopping…"
+    );
     assert_eq!(window.panel.stop_button(), Some(false));
     window.press_stop();
     assert!(window.sent("stop").is_empty());
 
     window.finish(Ending::Stopped);
     assert_eq!(window.list(), strings(&["open the settings", "Stopped"]));
-    assert_eq!(window.note(), format!("Listening for speech. Press M to mute. {DRY_RUN}"));
+    assert_eq!(
+        window.note(),
+        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+    );
 }
 
 #[test]
@@ -512,17 +530,20 @@ fn is_added_up_while_the_goal_is_worked_on_and_listed_with_the_total_once_it_end
     let mut window = open();
     window.run("open the settings");
     window.asking(1);
-    assert_eq!(window.note(), "Listening for speech. Press M to mute. Press Esc to stop.");
+    assert_eq!(
+        window.note(),
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Esc to stop."
+    );
 
     window.pay(1.2, 101.2);
     assert_eq!(
         window.note(),
-        "Listening for speech. Press M to mute. Press Esc to stop. Spent $0.012 so far."
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Esc to stop. Spent $0.012 so far."
     );
     window.pay(0.8, 102.0);
     assert_eq!(
         window.note(),
-        "Listening for speech. Press M to mute. Press Esc to stop. Spent $0.02 so far."
+        "Listening for speech. In OpenDive, press M when you are not typing to mute. Press Esc to stop. Spent $0.02 so far."
     );
     window.finish(Ending::Done {
         summary: "Opened.".to_owned(),
