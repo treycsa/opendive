@@ -22,7 +22,7 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Capability | OpenDive status | Notes / next work |
 | --- | --- | --- |
 | Live spoken answers | Partial | A short acknowledgement starts when the first model turn begins; completed responses and approval prompts use ElevenLabs streaming PCM when configured, with local speech as fallback. Action text deltas are not spoken because they contain machine commands. |
-| Interrupt speech and mute hands-free listening | Implemented | `M` mutes/unmutes globally; starting new speech or steering cancels current output. ElevenLabs uses the young Jessica voice, streamed PCM, no style exaggeration, and 1.1x speed. |
+| Interrupt speech and mute hands-free listening | Implemented | `M` mutes/unmutes while the OpenDive panel is focused and no text field is active, so it remains typeable in the composer and settings. The Backslash key is the global fallback. Starting new speech or steering cancels current output. ElevenLabs uses the young Jessica voice, streamed PCM, no style exaggeration, and 1.1x speed. |
 | On-screen pointer and action captions | Implemented, limited | The overlay marks action locations and shows a short caption. |
 | Arbitrary on-screen text, drawings, and annotations | Missing | The overlay does not yet support model-authored persistent notes, drawing primitives, or annotation clearing. |
 | Custom instructions and persistent agent memory | Partial | User preferences and settings persist. A configurable custom-instructions and task-memory surface is not present. |
