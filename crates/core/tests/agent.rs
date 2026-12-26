@@ -4,8 +4,8 @@ use std::time::Duration;
 use opendive_core::agent::{AT_REST, GLANCE, SETTLE};
 use opendive_core::fakes::{FakeInput, FakeLauncher, FakeModel, FakeScreen, Sent};
 use opendive_core::{
-    Agent, Button, Command, DesktopError, Ending, Error, Event, Executor, Mode, Model, ModelError, Point, Said, Scale, Session, Size, Stop,
-    Thing,
+    Agent, Ask, Button, Command, DesktopError, Ending, Error, Event, Executor, Mode, Model, ModelError, Point, Said, Scale, Session, Size,
+    Sound, Stop, Thing,
 };
 
 /// A screen the size of the picture a model is shown, so a pixel of one is a pixel of the other.
@@ -53,6 +53,45 @@ fn told(event: Event<'_>) -> String {
         Event::Approval { danger, .. } => format!("approval {}", danger.question),
         Event::Answered { yes } => format!("answered {}", if yes { "yes" } else { "no" }),
     }
+}
+
+#[derive(Clone)]
+struct AudioModel(Arc<Mutex<Option<Vec<i16>>>>);
+
+impl Model for AudioModel {
+    fn next(&mut self, _ask: &Ask<'_>) -> Result<String, ModelError> {
+        Ok("done \"Audio received.\"".to_owned())
+    }
+
+    fn next_audio_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        audio: &Sound,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        *self.0.lock().unwrap() = Some(audio.samples().to_vec());
+        self.next_stream_until(ask, on_delta, should_stop)
+    }
+}
+
+#[test]
+fn a_finalized_voice_phrase_reaches_the_first_model_turn_as_audio() {
+    let (screen, input) = (screen(), FakeInput::new());
+    let audio = Sound::new(16_000, vec![17, -21, 30]);
+    let received = Arc::new(Mutex::new(None));
+    let model = AudioModel(received.clone());
+    let mut agent = Agent::new(model).with_pause(|_| {});
+
+    let ending = agent.run_dispatched_with_audio(
+        &mut session(&screen, &input, Mode::Drive),
+        "check this",
+        Some(&audio),
+        |_| {},
+    );
+
+    assert_eq!(ending, Ok(Ending::Done { summary: "Audio received.".into() }));
+    assert_eq!(*received.lock().unwrap(), Some(vec![17, -21, 30]));
 }
 
 #[test]

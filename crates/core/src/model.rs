@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::frame::Frame;
 use crate::geometry::Scale;
+use crate::sound::Sound;
 
 /// What a model is asked each turn.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +86,19 @@ pub trait Model {
         if should_stop() { Err(ModelError::Stopped) } else { Ok(reply) }
     }
 
+    /// Asks with a bounded microphone phrase as well as the recognized text. Models that do not
+    /// accept audio keep the existing text-only behavior. Implementations must check cancellation
+    /// between audio chunks and before starting a response.
+    fn next_audio_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        _audio: &Sound,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        self.next_stream_until(ask, on_delta, should_stop)
+    }
+
     /// Some protocols only commit provisional text once a response completes successfully.
     fn needs_completed_reply(&self) -> bool {
         false
@@ -130,5 +144,15 @@ impl<M: Model + ?Sized> Model for Box<M> {
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<String, ModelError> {
         (**self).next_stream_until(ask, on_delta, should_stop)
+    }
+
+    fn next_audio_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        audio: &Sound,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        (**self).next_audio_stream_until(ask, audio, on_delta, should_stop)
     }
 }

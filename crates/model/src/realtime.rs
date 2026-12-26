@@ -6,8 +6,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Model, ModelError};
+use opendive_core::{Ask, Model, ModelError, Sound};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
@@ -23,6 +24,9 @@ const POLL: Duration = Duration::from_millis(100);
 const CONNECT: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(30);
 const TOTAL: Duration = Duration::from_secs(120);
+const AUDIO_RATE: u32 = 24_000;
+const AUDIO_CHUNK_SAMPLES: usize = 2_400;
+const AUDIO_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct RealtimeModel {
     config: Config,
@@ -104,24 +108,17 @@ impl RealtimeModel {
     }
 
     fn exchange(&mut self, ask: &Ask<'_>, delta: &mut dyn FnMut(&str), stop: &mut dyn FnMut() -> bool) -> Result<String, ModelError> {
+        self.exchange_with_audio(ask, None, delta, stop)
+    }
+
+    fn exchange_with_audio(
+        &mut self,
+        ask: &Ask<'_>,
+        audio: Option<&Sound>,
+        delta: &mut dyn FnMut(&str),
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
         let deadline = Instant::now() + TOTAL;
-        check(stop, deadline)?;
-        let request = json!({
-            "type": "response.create",
-            "response": {
-                "conversation": "none",
-                "output_modalities": ["text"],
-                "instructions": instructions(ask.picture.size(), self.scale()),
-                "input": [{
-                    "type": "message", "role": "user",
-                    "content": [
-                        {"type":"input_text", "text": question(ask.goal, ask.controls, ask.past)},
-                        {"type":"input_image", "image_url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail()}
-                    ]
-                }]
-            }
-        })
-        .to_string();
         check(stop, deadline)?;
         // Only a socket that finished its previous response may be reused. On interruption
         // or error we drop it, including any bytes that were in flight.
@@ -129,6 +126,33 @@ impl RealtimeModel {
             Some(socket) => socket,
             None => self.open(stop)?,
         };
+        check(stop, deadline)?;
+        let audio_item = if let Some(audio) = audio {
+            Some(self.append_audio(&mut socket, audio, stop, deadline)?)
+        } else {
+            None
+        };
+        let mut input = Vec::with_capacity(2);
+        if let Some(id) = audio_item {
+            input.push(json!({"type":"item_reference", "id":id}));
+        }
+        input.push(json!({
+            "type": "message", "role": "user",
+            "content": [
+                {"type":"input_text", "text": question(ask.goal, ask.controls, ask.past)},
+                {"type":"input_image", "image_url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail()}
+            ]
+        }));
+        let request = json!({
+            "type": "response.create",
+            "response": {
+                "conversation": "none",
+                "output_modalities": ["text"],
+                "instructions": instructions(ask.picture.size(), self.scale()),
+                "input": input
+            }
+        })
+        .to_string();
         check(stop, deadline)?;
         socket.send(Message::Text(request.into())).map_err(unreachable)?;
         let mut active = None;
@@ -193,6 +217,49 @@ impl RealtimeModel {
             idle = Instant::now() + IDLE;
         }
     }
+
+    fn append_audio(
+        &self,
+        socket: &mut Socket,
+        audio: &Sound,
+        stop: &mut dyn FnMut() -> bool,
+        deadline: Instant,
+    ) -> Result<String, ModelError> {
+        if audio.duration() > AUDIO_LIMIT {
+            return Err(ModelError::Unreadable("Realtime voice phrases are limited to 30 seconds.".into()));
+        }
+        let configure = json!({
+            "type":"session.update",
+            "session": {
+                "type":"realtime",
+                "audio": {"input": {"format": {"type":"audio/pcm", "rate":AUDIO_RATE}, "turn_detection":null}}
+            }
+        });
+        check(stop, deadline)?;
+        socket.send(Message::Text(configure.to_string().into())).map_err(unreachable)?;
+        loop {
+            let event = read(socket, stop, deadline)?;
+            if event["type"] == "session.updated" {
+                break;
+            }
+        }
+        append_audio_events(audio, &mut || check(stop, deadline), |event| {
+            socket.send(Message::Text(event.into())).map_err(unreachable)
+        })?;
+        check(stop, deadline)?;
+        socket
+            .send(Message::Text(json!({"type":"input_audio_buffer.commit"}).to_string().into()))
+            .map_err(unreachable)?;
+        loop {
+            let event = read(socket, stop, deadline)?;
+            if event["type"] == "input_audio_buffer.committed" {
+                return event["item_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ModelError::Unreadable("Realtime did not confirm the audio item.".into()));
+            }
+        }
+    }
 }
 
 impl Model for RealtimeModel {
@@ -213,6 +280,16 @@ impl Model for RealtimeModel {
         self.exchange(ask, on_delta, should_stop)
     }
 
+    fn next_audio_stream_until(
+        &mut self,
+        ask: &Ask<'_>,
+        audio: &Sound,
+        on_delta: &mut dyn FnMut(&str),
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ModelError> {
+        self.exchange_with_audio(ask, Some(audio), on_delta, should_stop)
+    }
+
     fn needs_completed_reply(&self) -> bool {
         true
     }
@@ -220,6 +297,54 @@ impl Model for RealtimeModel {
     fn frame_width(&self) -> u32 {
         self.config.vision_mode.frame_width()
     }
+}
+
+fn pcm_at_24khz(sound: &Sound) -> Result<Vec<i16>, ModelError> {
+    if sound.duration() > AUDIO_LIMIT {
+        return Err(ModelError::Unreadable("Realtime voice phrases are limited to 30 seconds.".into()));
+    }
+    let input = sound.samples();
+    if input.is_empty() {
+        return Err(ModelError::Blank);
+    }
+    let rate = u64::from(sound.rate().max(1));
+    let output_len = (input.len() as u64 * u64::from(AUDIO_RATE)).div_ceil(rate) as usize;
+    let mut output = Vec::with_capacity(output_len);
+    for index in 0..output_len {
+        let position = index as u64 * rate;
+        let left = (position / u64::from(AUDIO_RATE)) as usize;
+        let remainder = (position % u64::from(AUDIO_RATE)) as i64;
+        let first = i64::from(input[left.min(input.len() - 1)]);
+        let second = i64::from(input[(left + 1).min(input.len() - 1)]);
+        let sample = first + (second - first) * remainder / i64::from(AUDIO_RATE);
+        output.push(sample.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+    }
+    Ok(output)
+}
+
+fn pcm16le(samples: &[i16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+fn append_audio_events(
+    sound: &Sound,
+    check: &mut dyn FnMut() -> Result<(), ModelError>,
+    mut send: impl FnMut(String) -> Result<(), ModelError>,
+) -> Result<(), ModelError> {
+    let pcm = pcm_at_24khz(sound)?;
+    for chunk in pcm.chunks(AUDIO_CHUNK_SAMPLES) {
+        check()?;
+        let event = json!({
+            "type":"input_audio_buffer.append",
+            "audio":base64::engine::general_purpose::STANDARD.encode(pcm16le(chunk))
+        });
+        send(event.to_string())?;
+    }
+    Ok(())
 }
 
 fn check(stop: &mut dyn FnMut() -> bool, deadline: Instant) -> Result<(), ModelError> {
@@ -262,4 +387,71 @@ fn rejected(error: &Value) -> ModelError {
         .filter(|s| s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or("incomplete_response");
     ModelError::Unreadable(format!("OpenAI Realtime could not complete the response ({code})."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_audio_events, pcm_at_24khz};
+    use opendive_core::{ModelError, Sound};
+    use serde_json::Value;
+
+    #[test]
+    fn pcm_is_resampled_to_realtime_rate() {
+        let sound = Sound::new(16_000, vec![0, 1_500]);
+        let pcm = pcm_at_24khz(&sound).unwrap();
+        assert_eq!(pcm, [0, 1_000, 1_500]);
+    }
+
+    #[test]
+    fn audio_append_events_are_bounded_to_one_hundred_milliseconds() {
+        let sound = Sound::new(16_000, vec![7; 4_000]);
+        let mut events = Vec::new();
+        append_audio_events(&sound, &mut || Ok(()), |event| {
+            events.push(serde_json::from_str::<Value>(&event).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let sizes = events
+            .iter()
+            .map(|event| {
+                assert_eq!(event["type"], "input_audio_buffer.append");
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, event["audio"].as_str().unwrap())
+                    .unwrap()
+                    .len()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [4_800, 4_800, 2_400]);
+    }
+
+    #[test]
+    fn cancelled_audio_upload_stops_before_the_next_chunk() {
+        let sound = Sound::new(24_000, vec![1; 24_000]);
+        let checks = std::cell::Cell::new(0);
+        let sent = std::cell::Cell::new(0);
+        let result = append_audio_events(
+            &sound,
+            &mut || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 { Err(ModelError::Stopped) } else { Ok(()) }
+            },
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(ModelError::Stopped));
+        assert_eq!(sent.get(), 2);
+    }
+
+    #[test]
+    fn audio_over_thirty_seconds_is_rejected_before_upload() {
+        let sound = Sound::new(24_000, vec![0; 24_000 * 31]);
+        let mut sent = false;
+        let result = append_audio_events(&sound, &mut || Ok(()), |_| {
+            sent = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(ModelError::Unreadable(_))));
+        assert!(!sent);
+    }
 }

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Give Chrome bookmark moves and tab pin/group tasks a concrete identity-and-verify workflow, and state the limits of screenshot-only browser verification.
+- Add an opt-in OpenAI Realtime voice path that forwards finalized phrases as bounded PCM chunks while keeping local Whisper as the default.
 
 ## 0.1.30 - 2026-12-26
 

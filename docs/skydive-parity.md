@@ -6,8 +6,8 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 
 | Capability | OpenDive status | Notes / next work |
 | --- | --- | --- |
-| Ask by voice or text | Partial | Text goals and always-on phrase-segmented voice exist. Speech is transcribed locally or through a configured speech model. There is no audio-token stream into the action model. |
-| Start the first action while the request is still being spoken | Missing | Current voice flow waits for a phrase boundary and transcription before starting. Add a separate realtime speech path with explicit turn and interruption semantics. |
+| Ask by voice or text | Partial | Text goals and always-on phrase-segmented voice exist. When remote microphone use is explicitly enabled and OpenAI Realtime is selected, the finalized phrase is forwarded as bounded 24 kHz PCM chunks to the first action-model turn; other paths transcribe locally or through a configured speech model. The audio upload begins after local voice activity detection finalizes the phrase. |
+| Start the first action while the request is still being spoken | Missing | The current Realtime voice slice still waits for a local phrase boundary before uploading audio and starting the action. Concurrent microphone uplink and full-duplex interruption remain future work. |
 | Work across apps from a natural-language goal | Implemented, bounded | The model sees a fresh screen for each turn and can click, type, drag, scroll, open apps, and use UI Automation controls. It is not the continuous live-video loop Skydive describes. |
 | Focus an already-open app or note by its visible title | Partial | Windows can safely focus a unique, currently open matching window. It does not search every disk location for a closed note; macOS window activation is not implemented yet. |
 | Open an app, folder, or website by name | Implemented | `open` uses an installed-app inventory and safe address/folder matching. |
