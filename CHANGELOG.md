@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open the latest local OpenDive note by voice and append dictated text directly, without sending its existing contents to a model.
+
 ## 0.1.24 - 2026-12-26
 
 - Add a saved Fast screen detail option for OpenAI-compatible model servers, using 768px frames and low image detail to reduce vision latency. Detailed 1280px frames stay the default for clearer small text.

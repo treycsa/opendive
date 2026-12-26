@@ -40,6 +40,30 @@ fn cancelling_a_note_returns_to_normal_hands_free_commands() {
 }
 
 #[test]
+fn hands_free_note_append_is_sent_as_a_single_explicit_local_command() {
+    let mut window = open();
+
+    window.say("Add to my latest note: call Zoë at 3.");
+
+    assert_eq!(window.sent("send"), strings(&["send Add to my latest note: call Zoë at 3."]));
+    assert_eq!(window.panel.voice(), Voice::Listening);
+}
+
+#[test]
+fn hands_free_note_append_can_be_given_in_two_phrases() {
+    let mut window = open();
+
+    window.say("Add to my latest note.");
+    assert!(window.sent("send").is_empty());
+    assert_eq!(window.list().last().unwrap(), "What should I add to your latest note?");
+
+    window.say("Call Zoë at 3.");
+
+    assert_eq!(window.sent("send"), strings(&["send Add to my latest note: Call Zoë at 3."]));
+    assert_eq!(window.panel.voice(), Voice::Listening);
+}
+
+#[test]
 fn stop_cancels_once_even_before_the_first_model_turn() {
     let mut window = open();
     window.run("open settings");
