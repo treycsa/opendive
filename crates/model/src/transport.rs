@@ -40,6 +40,12 @@ pub struct Answer {
 impl Answer {
     /// The answer as JSON, when the server took the request.
     pub(crate) fn json(&self) -> Result<Value, ModelError> {
+        if matches!(self.status, 502..=504) && self.body.trim().is_empty() {
+            return Err(ModelError::Unreachable(format!(
+                "HTTP {} returned no details. Check that the model service is running and reachable through the gateway.",
+                self.status
+            )));
+        }
         let parsed: Option<Value> = serde_json::from_str(&self.body).ok();
         if !(200..300).contains(&self.status) {
             return Err(ModelError::Refused {
