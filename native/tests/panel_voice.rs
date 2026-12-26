@@ -267,6 +267,26 @@ fn explains_an_empty_transcript_and_keeps_hands_free_listening_open() {
         window.desktop.spoken.borrow().last().unwrap(),
         "I heard audio, but didn't catch any words. I'm still listening."
     );
+
+    window.press_talk();
+
+    assert_eq!(window.panel.voice(), Voice::Off);
+    assert!(window.note().starts_with("Microphone muted."));
+}
+
+#[test]
+fn recognized_words_clear_and_rearm_empty_transcript_feedback() {
+    let mut window = open();
+
+    window.say("");
+    assert!(window.note().contains("didn't catch any words"));
+
+    window.say("Mic check.");
+    assert!(!window.note().contains("didn't catch any words"));
+
+    window.say("");
+    assert!(window.note().contains("didn't catch any words"));
+    assert!(window.sent("send").is_empty());
 }
 
 #[test]

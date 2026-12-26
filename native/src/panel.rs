@@ -1239,6 +1239,9 @@ impl Panel {
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
             self.empty_transcript_reported = false;
+            if self.error == EMPTY_TRANSCRIPT {
+                self.error.clear();
+            }
             self.levels.clear();
             self.desktop.stop_listening();
             self.desktop.speak("Microphone muted.");
