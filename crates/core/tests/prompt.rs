@@ -13,6 +13,7 @@ fn chrome_companion_prompt_describes_typed_operations_and_approval() {
         "multiple ordinary tabs",
         "Never set pinned:true for a live grouped tab",
         "Grouped tabs are already unpinned",
+        "For `pinned:false`, include only exact tabs whose current inspection says `pinned:true` and `group_id:-1`",
         "separate UI-only saved-group flow",
         "set_pinned",
         "set_group",
@@ -32,6 +33,21 @@ fn chrome_companion_prompt_describes_typed_operations_and_approval() {
     ] {
         assert!(text.contains(requirement), "the Chrome instructions leave out: {requirement}");
     }
+}
+
+#[cfg(feature = "chrome-companion")]
+#[test]
+fn tab_unpin_conflicts_are_reinspected_and_not_sent_to_pairing_settings() {
+    let text = instructions(Size::new(1280, 720), Scale::Pixels);
+
+    assert!(text.contains("For an ordinary tab unpin, act only on an exact tab inspected as currently pinned and ungrouped"));
+    assert!(text.contains("If it is already unpinned or grouped, report that state and do not send an unpin command"));
+    assert!(text.contains("If the companion reports `unpin_target_conflict`, inspect the exact requested tab or tabs again"));
+    assert!(text.contains("If a tab is now pinned and ungrouped, retry only with its fresh exact expectation"));
+    assert!(text.contains("If it is already unpinned or grouped, explain that state and do not send an ordinary-tab unpin"));
+    assert!(text.contains("Never direct the person to pairing Settings for this error"));
+    assert!(text.contains("If the companion reports unpaired or disconnected"));
+    assert!(!text.contains("unpaired, disconnected, or conflicting state"));
 }
 
 #[cfg(feature = "chrome-companion")]

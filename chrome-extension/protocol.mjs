@@ -74,6 +74,15 @@ function validateTabExpectation(tab, label = "tab") {
   requireInteger(tab.group_id, `${label}.group_id`, { min: -1 });
 }
 
+function validatePinTarget(tab, pinned) {
+  if (pinned && tab.group_id !== -1) {
+    fail("conflict", "A grouped tab must be ungrouped before it can be pinned.");
+  }
+  if (!pinned && (!tab.pinned || tab.group_id !== -1)) {
+    fail("unpin_target_conflict", "Unpinning requires an exact currently pinned, ungrouped live tab. Saved tab-group chips use a separate visual flow.");
+  }
+}
+
 function validateFolderExpectation(folder, label = "folder") {
   exactKeys(folder, ["id", "title", "parent_id", "path"], label);
   requireString(folder.id, `${label}.id`);
@@ -158,9 +167,7 @@ function validateCommand(command) {
     exactKeys(command, ["op", "tab", "pinned"], "command");
     validateTabExpectation(command.tab);
     if (typeof command.pinned !== "boolean") fail("invalid_request", "pinned must be a boolean.");
-    if (command.pinned && command.tab.group_id !== -1) {
-      fail("conflict", "A grouped tab must be ungrouped before it can be pinned.");
-    }
+    validatePinTarget(command.tab, command.pinned);
     return;
   }
 
@@ -177,9 +184,7 @@ function validateCommand(command) {
       seen.add(tab.id);
     }
     if (typeof command.pinned !== "boolean") fail("invalid_request", "pinned must be a boolean.");
-    if (command.pinned && command.tabs.some((tab) => tab.group_id !== -1)) {
-      fail("conflict", "Grouped tabs must be ungrouped before they can be pinned.");
-    }
+    for (const tab of command.tabs) validatePinTarget(tab, command.pinned);
     return;
   }
 
@@ -646,9 +651,7 @@ async function setPinned(chromeApi, command) {
   const tabId = chromeTabId(command.tab.id, "tab.id");
   const current = await getSingleTab(chromeApi, tabId);
   requireCurrent(current, command.tab, "Tab");
-  if (command.pinned && command.tab.group_id !== -1) {
-    fail("conflict", "A grouped tab must be ungrouped before it can be pinned.");
-  }
+  validatePinTarget(command.tab, command.pinned);
 
   if (current.pinned !== command.pinned) await chromeApi.tabs.update(current.id, { pinned: command.pinned });
   const after = await getSingleTab(chromeApi, tabId);
@@ -670,9 +673,7 @@ async function setPinnedBatch(chromeApi, command) {
   for (const expected of expectations) {
     const current = await getSingleTab(chromeApi, chromeTabId(expected.id, "tab.id"));
     requireCurrent(current, expected, `Tab id ${expected.id}`);
-    if (pinned && expected.group_id !== -1) {
-      fail("conflict", `Grouped tab id ${expected.id} must be ungrouped before it can be pinned.`);
-    }
+    validatePinTarget(expected, pinned);
   }
 
   let writeAttempted = false;

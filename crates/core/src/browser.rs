@@ -149,12 +149,7 @@ impl BrowserCommand {
                 ensure_unique_ids(tabs.iter().map(|tab| tab.id.as_str()), "tab")?;
                 for tab in tabs {
                     tab.validate()?;
-                }
-                if *pinned && tabs.iter().any(|tab| tab.group_id != -1) {
-                    return Err(BrowserError::new(
-                        "grouped_tab_pin_conflict",
-                        "Pinning a live grouped tab would remove it from its group; inspect and ask before changing the requested state.",
-                    ));
+                    validate_pin_target(tab, *pinned)?;
                 }
                 Ok(())
             }
@@ -660,6 +655,12 @@ fn validate_pin_target(tab: &TabExpectation, pinned: bool) -> Result<(), Browser
             "Pinning a live grouped tab would remove it from its group; inspect and ask before changing the requested state.",
         ));
     }
+    if !pinned && (!tab.pinned || tab.group_id != -1) {
+        return Err(BrowserError::new(
+            "unpin_target_conflict",
+            "Unpinning requires an exact currently pinned, ungrouped live tab. Saved tab-group chips use a separate visual flow.",
+        ));
+    }
     Ok(())
 }
 
@@ -1001,23 +1002,50 @@ mod tests {
             url: "https://example.test/docs".into(),
             window_id: 1,
             pinned: true,
-            group_id: 2,
+            group_id: -1,
         };
+        let grouped_tab = |id: &str| TabExpectation { group_id: 2, ..tab(id) };
+        let unpinned_tab = |id: &str| TabExpectation { pinned: false, ..tab(id) };
         let valid = request(BrowserCommand::SetPinnedBatch {
             tabs: vec![tab("3"), tab("4")],
             pinned: false,
         });
         assert!(valid.validate().is_ok());
-        let grouped_single_pin = request(BrowserCommand::SetPinned {
+        let valid_single_unpin = request(BrowserCommand::SetPinned {
             tab: tab("3"),
+            pinned: false,
+        });
+        assert!(valid_single_unpin.validate().is_ok());
+        let grouped_single_pin = request(BrowserCommand::SetPinned {
+            tab: grouped_tab("3"),
             pinned: true,
         });
         assert_eq!(grouped_single_pin.validate().unwrap_err().code, "grouped_tab_pin_conflict");
         let grouped_batch_pin = request(BrowserCommand::SetPinnedBatch {
-            tabs: vec![tab("3"), tab("4")],
+            tabs: vec![grouped_tab("3"), tab("4")],
             pinned: true,
         });
         assert_eq!(grouped_batch_pin.validate().unwrap_err().code, "grouped_tab_pin_conflict");
+        let already_unpinned = request(BrowserCommand::SetPinned {
+            tab: unpinned_tab("3"),
+            pinned: false,
+        });
+        assert_eq!(already_unpinned.validate().unwrap_err().code, "unpin_target_conflict");
+        let grouped_unpin = request(BrowserCommand::SetPinned {
+            tab: grouped_tab("3"),
+            pinned: false,
+        });
+        assert_eq!(grouped_unpin.validate().unwrap_err().code, "unpin_target_conflict");
+        let already_unpinned_batch = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![tab("3"), unpinned_tab("4")],
+            pinned: false,
+        });
+        assert_eq!(already_unpinned_batch.validate().unwrap_err().code, "unpin_target_conflict");
+        let grouped_unpin_batch = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![tab("3"), grouped_tab("4")],
+            pinned: false,
+        });
+        assert_eq!(grouped_unpin_batch.validate().unwrap_err().code, "unpin_target_conflict");
         let empty = request(BrowserCommand::SetPinnedBatch {
             tabs: vec![],
             pinned: true,
