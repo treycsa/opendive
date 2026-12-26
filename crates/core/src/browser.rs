@@ -80,6 +80,10 @@ pub enum BrowserCommand {
         bookmark: BookmarkExpectation,
         destination: FolderExpectation,
     },
+    MoveBookmarks {
+        bookmarks: Vec<BookmarkExpectation>,
+        destination: FolderExpectation,
+    },
     CreateFolder {
         parent: FolderExpectation,
         title: String,
@@ -90,6 +94,10 @@ pub enum BrowserCommand {
     },
     SetPinned {
         tab: TabExpectation,
+        pinned: bool,
+    },
+    SetPinnedBatch {
+        tabs: Vec<TabExpectation>,
         pinned: bool,
     },
     SetGroup {
@@ -106,6 +114,19 @@ impl BrowserCommand {
                 bookmark.validate()?;
                 destination.validate()
             }
+            Self::MoveBookmarks { bookmarks, destination } => {
+                if bookmarks.is_empty() || bookmarks.len() > MAX_GROUP_TABS {
+                    return Err(BrowserError::new(
+                        "invalid_bookmarks",
+                        format!("A batch move needs 1 to {MAX_GROUP_TABS} bookmark expectations."),
+                    ));
+                }
+                ensure_unique_ids(bookmarks.iter().map(|bookmark| bookmark.id.as_str()), "bookmark")?;
+                for bookmark in bookmarks {
+                    bookmark.validate()?;
+                }
+                destination.validate()
+            }
             Self::CreateFolder { parent, title } => {
                 parent.validate()?;
                 validate_text(title, MAX_FIELD_LENGTH, "folder title", true)
@@ -114,7 +135,29 @@ impl BrowserCommand {
                 folder.validate()?;
                 validate_text(title, MAX_FIELD_LENGTH, "folder title", true)
             }
-            Self::SetPinned { tab, .. } => tab.validate(),
+            Self::SetPinned { tab, pinned } => {
+                tab.validate()?;
+                validate_pin_target(tab, *pinned)
+            }
+            Self::SetPinnedBatch { tabs, pinned } => {
+                if tabs.is_empty() || tabs.len() > MAX_GROUP_TABS {
+                    return Err(BrowserError::new(
+                        "invalid_tabs",
+                        format!("A batch pin operation needs 1 to {MAX_GROUP_TABS} tab expectations."),
+                    ));
+                }
+                ensure_unique_ids(tabs.iter().map(|tab| tab.id.as_str()), "tab")?;
+                for tab in tabs {
+                    tab.validate()?;
+                }
+                if *pinned && tabs.iter().any(|tab| tab.group_id != -1) {
+                    return Err(BrowserError::new(
+                        "grouped_tab_pin_conflict",
+                        "Pinning a live grouped tab would remove it from its group; inspect and ask before changing the requested state.",
+                    ));
+                }
+                Ok(())
+            }
             Self::SetGroup { tabs, target } => {
                 if tabs.is_empty() || tabs.len() > MAX_GROUP_TABS {
                     return Err(BrowserError::new(
@@ -129,7 +172,18 @@ impl BrowserCommand {
                         return Err(BrowserError::new("duplicate_tab", "Tab IDs in a group operation must be unique."));
                     }
                 }
-                target.validate()
+                target.validate()?;
+                let expected_window = match target {
+                    GroupTarget::Existing { window_id, .. } => *window_id,
+                    GroupTarget::Create { .. } | GroupTarget::Ungroup => tabs[0].window_id,
+                };
+                if tabs.iter().any(|tab| tab.window_id != expected_window) {
+                    return Err(BrowserError::new(
+                        "incompatible_windows",
+                        "A group operation can only include tabs from its target window.",
+                    ));
+                }
+                Ok(())
             }
         }
     }
@@ -406,6 +460,7 @@ pub struct BrowserSnapshot {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserEntity {
     Bookmark { bookmark: BookmarkExpectation },
+    Bookmarks { bookmarks: Vec<BookmarkExpectation> },
     Folder { folder: FolderRecord },
     Tab { tab: TabExpectation },
     Group { group: GroupExpectation },
@@ -458,12 +513,25 @@ impl BrowserData {
             }
             Self::Mutation { entity } => match entity {
                 BrowserEntity::Bookmark { bookmark } => bookmark.validate(),
+                BrowserEntity::Bookmarks { bookmarks } => {
+                    if bookmarks.is_empty() || bookmarks.len() > MAX_GROUP_TABS {
+                        return Err(BrowserError::new(
+                            "invalid_reply",
+                            "Batch bookmark move returned an invalid record count.",
+                        ));
+                    }
+                    ensure_unique_ids(bookmarks.iter().map(|bookmark| bookmark.id.as_str()), "bookmark")?;
+                    for bookmark in bookmarks {
+                        bookmark.validate()?;
+                    }
+                    Ok(())
+                }
                 BrowserEntity::Folder { folder } => folder.validate(),
                 BrowserEntity::Tab { tab } => tab.validate(),
                 BrowserEntity::Group { group } => group.validate(),
                 BrowserEntity::Tabs { tabs } => {
                     if tabs.len() > MAX_GROUP_TABS {
-                        return Err(BrowserError::new("invalid_reply", "Ungroup returned too many tabs."));
+                        return Err(BrowserError::new("invalid_reply", "Batch tab mutation returned too many tabs."));
                     }
                     for tab in tabs {
                         tab.validate()?;
@@ -580,6 +648,16 @@ fn validate_group_color(color: &str) -> Result<(), BrowserError> {
         return Err(BrowserError::new(
             "invalid_group_color",
             "The group color is not supported by Chrome.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pin_target(tab: &TabExpectation, pinned: bool) -> Result<(), BrowserError> {
+    if pinned && tab.group_id != -1 {
+        return Err(BrowserError::new(
+            "grouped_tab_pin_conflict",
+            "Pinning a live grouped tab would remove it from its group; inspect and ask before changing the requested state.",
         ));
     }
     Ok(())
@@ -860,6 +938,146 @@ mod tests {
         };
         let encoded = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<BrowserReply>(&encoded).unwrap(), reply);
+    }
+
+    #[test]
+    fn batch_bookmark_moves_require_one_to_fifty_distinct_exact_expectations() {
+        let destination = FolderExpectation {
+            id: "1".into(),
+            title: "Work".into(),
+            parent_id: None,
+            path: "Work".into(),
+        };
+        let bookmark = |id: &str| BookmarkExpectation {
+            id: id.into(),
+            title: "Guide".into(),
+            url: "https://example.test/guide".into(),
+            parent_id: "2".into(),
+        };
+        let valid = request(BrowserCommand::MoveBookmarks {
+            bookmarks: vec![bookmark("3"), bookmark("4")],
+            destination: destination.clone(),
+        });
+        assert!(valid.validate().is_ok());
+
+        let empty = request(BrowserCommand::MoveBookmarks {
+            bookmarks: vec![],
+            destination: destination.clone(),
+        });
+        assert_eq!(empty.validate().unwrap_err().code, "invalid_bookmarks");
+        let duplicate = request(BrowserCommand::MoveBookmarks {
+            bookmarks: vec![bookmark("3"), bookmark("3")],
+            destination: destination.clone(),
+        });
+        assert_eq!(duplicate.validate().unwrap_err().code, "duplicate_bookmark");
+        let too_many = request(BrowserCommand::MoveBookmarks {
+            bookmarks: (0..=MAX_GROUP_TABS).map(|id| bookmark(&id.to_string())).collect(),
+            destination,
+        });
+        assert_eq!(too_many.validate().unwrap_err().code, "invalid_bookmarks");
+
+        let reply = BrowserReply {
+            version: BROWSER_PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            ok: true,
+            data: Some(BrowserData::Mutation {
+                entity: BrowserEntity::Bookmarks {
+                    bookmarks: vec![bookmark("3"), bookmark("4")],
+                },
+            }),
+            error: None,
+        };
+        assert_eq!(
+            serde_json::from_str::<BrowserReply>(&serde_json::to_string(&reply).unwrap()).unwrap(),
+            reply
+        );
+    }
+
+    #[test]
+    fn batch_pin_operations_require_one_to_fifty_distinct_exact_tabs() {
+        let tab = |id: &str| TabExpectation {
+            id: id.into(),
+            title: "Docs".into(),
+            url: "https://example.test/docs".into(),
+            window_id: 1,
+            pinned: true,
+            group_id: 2,
+        };
+        let valid = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![tab("3"), tab("4")],
+            pinned: false,
+        });
+        assert!(valid.validate().is_ok());
+        let grouped_single_pin = request(BrowserCommand::SetPinned {
+            tab: tab("3"),
+            pinned: true,
+        });
+        assert_eq!(grouped_single_pin.validate().unwrap_err().code, "grouped_tab_pin_conflict");
+        let grouped_batch_pin = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![tab("3"), tab("4")],
+            pinned: true,
+        });
+        assert_eq!(grouped_batch_pin.validate().unwrap_err().code, "grouped_tab_pin_conflict");
+        let empty = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![],
+            pinned: true,
+        });
+        assert_eq!(empty.validate().unwrap_err().code, "invalid_tabs");
+        let duplicate = request(BrowserCommand::SetPinnedBatch {
+            tabs: vec![tab("3"), tab("3")],
+            pinned: false,
+        });
+        assert_eq!(duplicate.validate().unwrap_err().code, "duplicate_tab");
+        let too_many = request(BrowserCommand::SetPinnedBatch {
+            tabs: (0..=MAX_GROUP_TABS).map(|id| tab(&id.to_string())).collect(),
+            pinned: false,
+        });
+        assert_eq!(too_many.validate().unwrap_err().code, "invalid_tabs");
+    }
+
+    #[test]
+    fn group_operations_reject_tabs_from_incompatible_windows_before_transport() {
+        let tabs = vec![
+            TabExpectation {
+                id: "3".into(),
+                title: "Docs".into(),
+                url: "https://example.test/docs".into(),
+                window_id: 1,
+                pinned: false,
+                group_id: -1,
+            },
+            TabExpectation {
+                id: "4".into(),
+                title: "Guide".into(),
+                url: "https://example.test/guide".into(),
+                window_id: 2,
+                pinned: false,
+                group_id: -1,
+            },
+        ];
+        let create = request(BrowserCommand::SetGroup {
+            tabs: tabs.clone(),
+            target: GroupTarget::Create {
+                title: "Work".into(),
+                color: "blue".into(),
+            },
+        });
+        assert_eq!(create.validate().unwrap_err().code, "incompatible_windows");
+        let ungroup = request(BrowserCommand::SetGroup {
+            tabs: tabs.clone(),
+            target: GroupTarget::Ungroup,
+        });
+        assert_eq!(ungroup.validate().unwrap_err().code, "incompatible_windows");
+        let existing = request(BrowserCommand::SetGroup {
+            tabs,
+            target: GroupTarget::Existing {
+                id: 7,
+                title: "Work".into(),
+                window_id: 1,
+                color: "blue".into(),
+            },
+        });
+        assert_eq!(existing.validate().unwrap_err().code, "incompatible_windows");
     }
 
     #[test]

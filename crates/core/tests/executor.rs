@@ -129,6 +129,31 @@ fn chrome_mutations_are_approved_and_oversized_replies_become_clear_errors() {
     ] {
         assert!(executor.weigh(&command, None).unwrap().is_some());
     }
+    let batch_pin = Command::Chrome {
+        command: BrowserCommand::SetPinnedBatch {
+            tabs: vec![
+                opendive_core::TabExpectation {
+                    id: "3".into(),
+                    title: "Docs".into(),
+                    url: "https://example.test/docs".into(),
+                    window_id: 1,
+                    pinned: true,
+                    group_id: 2,
+                },
+                opendive_core::TabExpectation {
+                    id: "4".into(),
+                    title: "Guide".into(),
+                    url: "https://example.test/guide".into(),
+                    window_id: 1,
+                    pinned: true,
+                    group_id: 2,
+                },
+            ],
+            pinned: false,
+        },
+    };
+    let approval = executor.weigh(&batch_pin, None).unwrap().unwrap();
+    assert!(approval.question.contains("2 Chrome tabs"));
 
     let long_title = "x".repeat(8_000);
     let large = BrowserReply {

@@ -191,6 +191,10 @@ impl<I: Input> Executor<I> {
                     crate::gate::Risk::Run,
                     format!("Move Chrome bookmark “{}” into “{}”?", bookmark.title, destination.title),
                 )),
+                BrowserCommand::MoveBookmarks { bookmarks, destination } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("Move {} Chrome bookmarks into “{}”?", bookmarks.len(), destination.title),
+                )),
                 BrowserCommand::CreateFolder { parent, title } => Some(Danger::explicit(
                     crate::gate::Risk::Run,
                     format!("Create Chrome bookmark folder “{title}” inside “{}”?", parent.title),
@@ -202,6 +206,10 @@ impl<I: Input> Executor<I> {
                 BrowserCommand::SetPinned { tab, pinned } => Some(Danger::explicit(
                     crate::gate::Risk::Run,
                     format!("{} pin for Chrome tab “{}”?", if *pinned { "Set" } else { "Remove" }, tab.title),
+                )),
+                BrowserCommand::SetPinnedBatch { tabs, pinned } => Some(Danger::explicit(
+                    crate::gate::Risk::Run,
+                    format!("{} pin for {} Chrome tabs?", if *pinned { "Set" } else { "Remove" }, tabs.len()),
                 )),
                 BrowserCommand::SetGroup { tabs, target } => Some(Danger::explicit(
                     crate::gate::Risk::Run,

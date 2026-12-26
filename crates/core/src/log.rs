@@ -67,9 +67,15 @@ fn command(command: &Command, opens: Option<&str>) -> String {
         Command::Chrome { command } => match command {
             crate::browser::BrowserCommand::Inspect { .. } => "inspect Chrome".to_owned(),
             crate::browser::BrowserCommand::MoveBookmark { .. } => "move Chrome bookmark".to_owned(),
+            crate::browser::BrowserCommand::MoveBookmarks { bookmarks, .. } => {
+                format!("move {} Chrome bookmarks", bookmarks.len())
+            }
             crate::browser::BrowserCommand::CreateFolder { .. } => "create Chrome bookmark folder".to_owned(),
             crate::browser::BrowserCommand::RenameFolder { .. } => "rename Chrome bookmark folder".to_owned(),
             crate::browser::BrowserCommand::SetPinned { .. } => "change Chrome pin".to_owned(),
+            crate::browser::BrowserCommand::SetPinnedBatch { tabs, pinned } => {
+                format!("{} pin on {} Chrome tabs", if *pinned { "set" } else { "remove" }, tabs.len())
+            }
             crate::browser::BrowserCommand::SetGroup { .. } => "change Chrome group".to_owned(),
         },
     }
