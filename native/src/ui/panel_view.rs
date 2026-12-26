@@ -1396,17 +1396,45 @@ impl PanelView {
                 self.handle("refresh-chrome-companion", cx).as_ref(),
             )
             .on_click(self.on(cx, Panel::refresh_chrome_companion_status));
-            let reset_pairing = companion.available.then(|| {
+            let reset_pairing = if companion.available && settings.chrome_companion_reset_pending {
+                Some(
+                    push_button(
+                        "confirm-chrome-companion-pairing-reset",
+                        "Confirm reset",
+                        Kind::Plain,
+                        true,
+                        s,
+                        self.handle("confirm-chrome-companion-pairing-reset", cx).as_ref(),
+                    )
+                    .aria_description("Revoke the current Chrome session and create a fresh one-time pairing code.")
+                    .on_click(self.on(cx, Panel::reset_chrome_companion_pairing)),
+                )
+            } else if companion.available {
+                Some(
+                    push_button(
+                        "reset-chrome-companion-pairing",
+                        "Reset pairing",
+                        Kind::Plain,
+                        true,
+                        s,
+                        self.handle("reset-chrome-companion-pairing", cx).as_ref(),
+                    )
+                    .aria_description("Review the effect of disconnecting the current Chrome extension before reset.")
+                    .on_click(self.on(cx, Panel::request_chrome_companion_pairing_reset)),
+                )
+            } else {
+                None
+            };
+            let cancel_pairing_reset = (companion.available && settings.chrome_companion_reset_pending).then(|| {
                 push_button(
-                    "reset-chrome-companion-pairing",
-                    "Reset pairing",
+                    "cancel-chrome-companion-pairing-reset",
+                    "Cancel",
                     Kind::Plain,
                     true,
                     s,
-                    self.handle("reset-chrome-companion-pairing", cx).as_ref(),
+                    self.handle("cancel-chrome-companion-pairing-reset", cx).as_ref(),
                 )
-                .aria_description("Disconnect the current Chrome extension session and create a fresh one-time pairing code.")
-                .on_click(self.on(cx, Panel::reset_chrome_companion_pairing))
+                .on_click(self.on(cx, Panel::cancel_chrome_companion_pairing_reset))
             });
             let connection = if companion.connected {
                 "Connected to Chrome"
@@ -1422,7 +1450,17 @@ impl PanelView {
             if let Some(reset_pairing) = reset_pairing {
                 chrome_row = chrome_row.child(reset_pairing);
             }
+            if let Some(cancel_pairing_reset) = cancel_pairing_reset {
+                chrome_row = chrome_row.child(cancel_pairing_reset);
+            }
             card = card.child(rule(s)).child(chrome_row.child(refresh));
+            if settings.chrome_companion_reset_pending {
+                card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                    "Resetting revokes the current Chrome session. A browser action already sent may still finish; inspect Chrome before retrying it.",
+                    c.danger,
+                    s,
+                )));
+            }
             let details = if let Some(code) = companion.pairing_code.as_deref() {
                 format!(
                     "Pairing code: {code}. In Chrome, open chrome://extensions, enable Developer mode, choose Load unpacked for the OpenDive chrome-extension folder, then open its Options and enter this code."

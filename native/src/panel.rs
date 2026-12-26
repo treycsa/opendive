@@ -194,6 +194,8 @@ pub struct SettingsView {
     pub cursor_speed: CursorSpeedSetting,
     /// Local Chrome companion pairing state, when available on this desktop.
     pub chrome_companion: Option<crate::desktop::ChromeCompanionStatus>,
+    /// Whether the person is reviewing the effect of resetting the Chrome pairing.
+    pub chrome_companion_reset_pending: bool,
     /// Displays that can be selected for screen pictures.
     pub displays: Vec<crate::desktop::Display>,
     /// Tailscale desktop candidates. Discovery does not imply pairing or authorization.
@@ -563,9 +565,25 @@ impl Panel {
         }
     }
 
+    /// Shows the effect of revoking the current Chrome extension session before it happens.
+    pub fn request_chrome_companion_pairing_reset(&mut self) {
+        if let Some(settings) = self.settings_mut()
+            && settings.chrome_companion.as_ref().is_some_and(|companion| companion.available)
+        {
+            settings.chrome_companion_reset_pending = true;
+        }
+    }
+
+    /// Cancels the pending Chrome pairing reset.
+    pub fn cancel_chrome_companion_pairing_reset(&mut self) {
+        if let Some(settings) = self.settings_mut() {
+            settings.chrome_companion_reset_pending = false;
+        }
+    }
+
     /// Revokes an outdated Chrome extension session and issues a fresh one-time pairing code.
     pub fn reset_chrome_companion_pairing(&mut self) {
-        if self.settings().is_none() {
+        if !self.settings().is_some_and(|settings| settings.chrome_companion_reset_pending) {
             return;
         }
         let result = self.desktop.reset_chrome_companion_pairing();
@@ -577,6 +595,7 @@ impl Panel {
         }
         if let Some(settings) = self.settings_mut() {
             settings.chrome_companion = status;
+            settings.chrome_companion_reset_pending = false;
         }
     }
 
@@ -1474,6 +1493,7 @@ impl Panel {
                 voice_preferences_problem: String::new(),
                 push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
                 chrome_companion: self.desktop.chrome_companion_status(),
+                chrome_companion_reset_pending: false,
                 displays,
                 mesh_candidates: None,
                 mesh_request_id: None,
