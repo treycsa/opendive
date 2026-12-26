@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.37 - 2026-12-26
 
 - Explain when speech is captured but no words are recognized, and keep hands-free listening open.
 
