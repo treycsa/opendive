@@ -182,7 +182,7 @@ pub enum Progress {
     /// How loud the open microphone was, from 0 to 1, for each twentieth of a second since it was
     /// last told.
     Level(Vec<f32>),
-    /// The open microphone has received no sound for ten seconds. It stays open for hands-free use.
+    /// The open microphone has received no sound for five seconds. It stays open for hands-free use.
     NoSound,
     /// The microphone has received sound after a no-input warning.
     SoundDetected,

@@ -1553,10 +1553,7 @@ impl PanelView {
             if let Some(hint) = settings.model_hint() {
                 form = form.child(hint_under(hint, s));
             }
-            if !matches!(
-                settings.provider(),
-                crate::desktop::Provider::ChatGpt | crate::desktop::Provider::Ollama
-            ) {
+            if settings.provider() != crate::desktop::Provider::ChatGpt {
                 let mode = settings.vision_mode();
                 let shown = match mode {
                     VisionMode::Fast => "Fast · 768 px",
