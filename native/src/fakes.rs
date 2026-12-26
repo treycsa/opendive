@@ -84,6 +84,8 @@ pub struct FakeDesktop {
     /// Every request, in order: "look", "send click 1 2", "steer use the menu", "setMode drive",
     /// "stop", "listen", "stopListening", "close".
     pub requests: RefCell<Vec<String>>,
+    /// Spoken phrases, kept separately from request tracking for voice-feedback assertions.
+    pub spoken: RefCell<Vec<String>>,
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
@@ -132,6 +134,7 @@ impl Default for FakeDesktop {
         let display = shot().display;
         Self {
             requests: RefCell::default(),
+            spoken: RefCell::default(),
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
             selected_microphone: RefCell::default(),
@@ -563,6 +566,10 @@ impl Desktop for FakeDesktop {
 
     fn stop_listening(&self) {
         self.request("stopListening");
+    }
+
+    fn speak(&self, text: &str) {
+        self.spoken.borrow_mut().push(text.to_owned());
     }
 
     fn open_logs(&self) -> Result<(), String> {

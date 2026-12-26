@@ -252,16 +252,41 @@ fn writes_the_words_in_the_box_while_the_settings_are_open() {
 }
 
 #[test]
-fn does_nothing_with_a_sound_that_had_no_words_in_it() {
+fn explains_an_empty_transcript_and_keeps_hands_free_listening_open() {
     let mut window = open();
+    let spoken_before = window.desktop.spoken.borrow().len();
 
+    window.say("");
     window.say("");
 
     assert!(window.sent("send").is_empty());
+    assert_eq!(window.note(), "I heard audio, but didn't catch any words. I'm still listening.");
+    assert_eq!(window.panel.voice(), Voice::Listening);
+    assert_eq!(window.desktop.spoken.borrow().len(), spoken_before + 1);
     assert_eq!(
-        window.note(),
-        format!("Listening for speech. In OpenDive, press M when you are not typing to mute. {DRY_RUN}")
+        window.desktop.spoken.borrow().last().unwrap(),
+        "I heard audio, but didn't catch any words. I'm still listening."
     );
+
+    window.press_talk();
+
+    assert_eq!(window.panel.voice(), Voice::Off);
+    assert!(window.note().starts_with("Microphone muted."));
+}
+
+#[test]
+fn recognized_words_clear_and_rearm_empty_transcript_feedback() {
+    let mut window = open();
+
+    window.say("");
+    assert!(window.note().contains("didn't catch any words"));
+
+    window.say("Mic check.");
+    assert!(!window.note().contains("didn't catch any words"));
+
+    window.say("");
+    assert!(window.note().contains("didn't catch any words"));
+    assert!(window.sent("send").is_empty());
 }
 
 #[test]

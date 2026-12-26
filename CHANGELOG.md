@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Explain when speech is captured but no words are recognized, and keep hands-free listening open.
+
 ## 0.1.36 - 2026-12-26
 
 - Reject ordinary tab unpin requests unless the exact tab is currently pinned and ungrouped; keep saved-group chip unpinning on its separate visual flow.
