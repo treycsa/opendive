@@ -7,6 +7,8 @@
 //! authenticate the socket. [`Candidate`] is only discovery metadata; its contents are never
 //! treated as authenticated capabilities.
 
+pub mod framing;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
