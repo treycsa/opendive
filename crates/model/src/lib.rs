@@ -30,7 +30,7 @@ pub use codex::CodexModel;
 pub use config::{Config, Provider};
 pub use ollama::OllamaModel;
 pub use realtime::RealtimeModel;
-pub use settings::Settings;
+pub use settings::{Settings, VisionMode};
 pub use speech::SpeechModel;
 pub use spent::{OnSpent, Spent};
 pub use transport::{Answer, HttpTransport, Transport};

@@ -94,6 +94,11 @@ pub trait Model {
     fn scale(&self) -> Scale {
         Scale::Pixels
     }
+
+    /// Maximum width of screen pictures this model should receive.
+    fn frame_width(&self) -> u32 {
+        crate::session::FRAME_WIDTH
+    }
 }
 
 /// Lets an agent be given whichever model was chosen while the app runs.
@@ -104,6 +109,10 @@ impl<M: Model + ?Sized> Model for Box<M> {
 
     fn scale(&self) -> Scale {
         (**self).scale()
+    }
+
+    fn frame_width(&self) -> u32 {
+        (**self).frame_width()
     }
 
     fn needs_completed_reply(&self) -> bool {

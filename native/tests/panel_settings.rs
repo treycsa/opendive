@@ -2,7 +2,7 @@ mod common;
 
 use common::{open, start, strings};
 use opendive_core::Ending;
-use opendive_native::desktop::{CodexState, Offered, OllamaState, Provider, Saved, Spent};
+use opendive_native::desktop::{CodexState, Offered, OllamaState, Provider, Saved, Spent, VisionMode};
 use opendive_native::fakes::FakeDesktop;
 use opendive_native::model_settings::{CUSTOM, Said};
 use opendive_native::panel::Page;
@@ -15,7 +15,23 @@ fn saved(provider: Provider, model: &str, key_end: &str, address: &str) -> Saved
         model: model.to_owned(),
         key_end: key_end.to_owned(),
         address: address.to_owned(),
+        vision_mode: VisionMode::Detailed,
     }
+}
+
+#[test]
+fn the_fast_screen_mode_is_saved_with_the_model_setup() {
+    let existing = saved(Provider::Other, "Qwen4-35B-A3B-MLX-4bit", "", "https://macbook.example/v1");
+    let mut window = start(with_saved(existing, ""));
+
+    window.press_model();
+    window.on_model_page(|page| page.choose_vision_mode(VisionMode::Fast));
+    window.save_model();
+
+    assert_eq!(
+        window.desktop.saved.borrow().as_ref().map(|saved| saved.vision_mode),
+        Some(VisionMode::Fast)
+    );
 }
 
 fn with_saved(saved: Saved, key: &str) -> FakeDesktop {

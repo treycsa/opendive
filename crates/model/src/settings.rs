@@ -18,6 +18,37 @@ const SHOWN_FROM: usize = 12;
 /// How much of a key's end is shown.
 const SHOWN: usize = 4;
 
+/// The size of screen picture sent with each model turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisionMode {
+    /// Preserve the current readable 1280-pixel picture.
+    #[default]
+    Detailed,
+    /// Reduce image work on slower vision servers, at the cost of small text detail.
+    Fast,
+}
+
+impl VisionMode {
+    pub const fn frame_width(self) -> u32 {
+        match self {
+            Self::Detailed => 1280,
+            Self::Fast => 768,
+        }
+    }
+
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Detailed => "high",
+            Self::Fast => "low",
+        }
+    }
+
+    fn is_detailed(&self) -> bool {
+        matches!(self, Self::Detailed)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub provider: Provider,
@@ -29,6 +60,9 @@ pub struct Settings {
     /// Where the person's own server is. Only a setup for one has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Image size/detail used for model turns. Old settings retain today's detailed behavior.
+    #[serde(default, skip_serializing_if = "VisionMode::is_detailed")]
+    pub vision_mode: VisionMode,
 }
 
 impl Settings {
@@ -40,6 +74,7 @@ impl Settings {
             key: key.trim().to_owned(),
             model: (!model.is_empty()).then(|| model.to_owned()),
             address: None,
+            vision_mode: VisionMode::Detailed,
         }
     }
 
