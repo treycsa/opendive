@@ -22,6 +22,17 @@ fn without_voice() -> FakeDesktop {
 }
 
 #[test]
+fn microphone_check_keeps_listening_and_does_not_swallow_commands() {
+    let mut window = open();
+    window.say("Testing, testing, can you hear me?");
+    assert!(window.sent("send").is_empty());
+    assert_eq!(window.list()[1], "I heard you. Your microphone is working.");
+    assert_eq!(window.panel.voice(), Voice::Listening);
+    window.say("Can you hear me? Open notes.");
+    assert_eq!(window.sent("send"), strings(&["send Can you hear me? Open notes."]));
+}
+
+#[test]
 fn listens_as_soon_as_it_opens_with_nothing_held() {
     let window = open();
 
