@@ -45,19 +45,28 @@ pub fn is_yes(words: &str) -> bool {
 fn is_no(words: &str) -> bool {
     let words = words.trim().to_lowercase();
     let words = words.strip_suffix(['.', '!']).unwrap_or(&words);
-    matches!(words, "no" | "nope" | "cancel" | "stop")
+    matches!(words, "no" | "nope")
 }
 
-/// Only standalone microphone checks bypass screen capture and model inference.
-fn microphone_check(words: &str) -> bool {
-    let normalized = words
+fn spoken_command(words: &str) -> String {
+    words
         .split(|c: char| c.is_whitespace() || ",.!?".contains(c))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn voice_stop(words: &str) -> bool {
     matches!(
-        normalized.as_str(),
+        spoken_command(words).as_str(),
+        "stop" | "stop now" | "please stop" | "stop please" | "stop stop" | "cancel" | "cancel task" | "stop the task"
+    )
+}
+
+fn microphone_check(words: &str) -> bool {
+    matches!(
+        spoken_command(words).as_str(),
         "mic check" | "microphone check" | "can you hear me" | "testing can you hear me" | "testing testing can you hear me"
     )
 }
@@ -439,7 +448,7 @@ impl Panel {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.held_up() && !self.line.trim().is_empty()
+        !self.stopping && !self.held_up() && !self.line.trim().is_empty()
     }
 
     /// The quick answers, while the goal waits on the person.
@@ -709,7 +718,7 @@ impl Panel {
                 if turn == 1 {
                     // The goal is with the model now. The box is free for what the person says next.
                     self.entries.push(Entry::Said(self.goal.clone()));
-                    if self.voice != Voice::Off {
+                    if self.voice != Voice::Off && !self.stopping {
                         self.desktop.speak("Okay, I'm on it.");
                     }
                     // A goal that was said left the box alone, and what is being written there stays.
@@ -751,6 +760,9 @@ impl Panel {
                 self.waiting = true;
             }
             Progress::Approval { id, question } => {
+                if self.stopping {
+                    return;
+                }
                 self.asking = false;
                 self.approval = Some(id);
                 if self.voice != Voice::Off {
@@ -764,7 +776,7 @@ impl Panel {
                 self.cost_total = total;
                 self.spent = self.cost_goal;
             }
-            Progress::Stopping => self.stopping = true,
+            Progress::Stopping => self.stopping = self.busy,
             Progress::Writing => {
                 if self.voice != Voice::Off {
                     self.voice = Voice::Writing;
@@ -776,6 +788,12 @@ impl Panel {
                     self.voice = Voice::Listening;
                 }
                 self.hear(open, &words);
+            }
+            Progress::VoiceStop => {
+                if self.voice != Voice::Off {
+                    self.desktop.stop_speaking();
+                    self.stop_by_voice();
+                }
             }
             Progress::PushToTalkHeard(words) => self.write(&words),
             Progress::Unheard(message) => {
@@ -823,6 +841,13 @@ impl Panel {
         }
     }
 
+    fn stop_by_voice(&mut self) {
+        if self.busy && !self.stopping {
+            self.stopping = true;
+            self.desktop.stop();
+        }
+    }
+
     /// What was said goes where the same words would go from the box, with nothing pressed: to the
     /// goal being worked on, or else as a new goal. Where neither can take them, they are written down.
     fn hear(&mut self, open: bool, words: &str) {
@@ -830,6 +855,13 @@ impl Panel {
             return;
         }
         self.desktop.stop_speaking();
+        if self.stopping {
+            return;
+        }
+        if voice_stop(words) && (self.busy || (!self.review_transcript && self.pages.is_empty())) {
+            self.stop_by_voice();
+            return;
+        }
         // Hands-free approvals use a clear yes/no utterance. Other phrases cannot approve the
         // pending step, and the mute shortcut stays separate from voice approval.
         if let Some(id) = self.approval {
@@ -1024,6 +1056,7 @@ impl Panel {
 
     pub fn press_stop(&mut self) {
         if self.stop_button() == Some(true) {
+            self.stopping = true;
             self.desktop.stop();
             self.desktop.stop_speaking();
         }

@@ -198,6 +198,90 @@ fn a_server_that_is_not_running_is_named_by_its_address() {
     assert_eq!(reason, format!("nothing is running at {server}."));
 }
 
+/// The server only closes after the caller returns. A blocked client cannot accidentally
+/// pass because of an EOF, a timeout or the arrival of another token.
+fn cancel_stalled_http(send_delta: bool) {
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = config();
+    config.url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let (sent, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut input = BufReader::new(&socket);
+        let mut length = None;
+        for line in input.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        input.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+        if send_delta {
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"click 10\"}}]}\n\n")
+                .unwrap();
+        }
+        sent.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+
+    let ask = Ask {
+        goal: "open settings",
+        picture: &picture(),
+        controls: "",
+        past: &[],
+    };
+    let mut model = ChatModel::over_http(config);
+    let caller = std::thread::current().id();
+    let saw_delta = Cell::new(false);
+    let mut stalled = false;
+    let mut polls = 0;
+    let result = model.next_stream_until(
+        &ask,
+        &mut |text| {
+            assert_eq!(std::thread::current().id(), caller);
+            assert_eq!(text, "click 10");
+            saw_delta.set(true);
+        },
+        &mut || {
+            assert_eq!(std::thread::current().id(), caller);
+            stalled |= waiting.try_recv().is_ok();
+            if stalled && saw_delta.get() == send_delta {
+                polls += 1;
+            }
+            polls == 3
+        },
+    );
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(result, Err(ModelError::Stopped));
+    assert_eq!(saw_delta.get(), send_delta);
+}
+
+#[test]
+fn cancels_while_waiting_for_http_headers() {
+    cancel_stalled_http(false);
+}
+
+#[test]
+fn cancels_between_http_chunks_without_returning_a_partial_command() {
+    cancel_stalled_http(true);
+}
+
 #[test]
 fn gemini_is_asked_for_places_from_0_to_1000_whoever_serves_it() {
     let asked = |name: &str| {

@@ -94,15 +94,23 @@ impl<T: Transport> Model for ChatModel<T> {
         let mut parse_error = None;
         let answer = self
             .transport
-            .post_stream(&self.config.url, self.config.key(), JSON, bytes.as_bytes(), &mut |chunk| {
-                if parse_error.is_none() {
-                    if let Err(error) = stream.push(chunk, on_delta) {
+            .post_stream_until(
+                &self.config.url,
+                self.config.key(),
+                JSON,
+                bytes.as_bytes(),
+                &mut |chunk| {
+                    if parse_error.is_none()
+                        && let Err(error) = stream.push(chunk, on_delta)
+                    {
                         parse_error = Some(error);
                     }
-                }
-                parse_error.is_none() && !stream.done && !should_stop()
-            })
-            .map_err(ModelError::Unreachable)?;
+                    parse_error.is_none() && !stream.done
+                },
+                should_stop,
+            )
+            .map_err(ModelError::Unreachable)?
+            .ok_or(ModelError::Stopped)?;
 
         if let Some(error) = parse_error {
             return Err(error);

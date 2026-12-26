@@ -22,6 +22,49 @@ fn without_voice() -> FakeDesktop {
 }
 
 #[test]
+fn stop_cancels_once_even_before_the_first_model_turn() {
+    let mut window = open();
+    window.run("open settings");
+    window.say("Please, stop!");
+    window.say("Stop.");
+    assert_eq!(window.sent("stop"), strings(&["stop"]));
+    assert!(window.sent("steer").is_empty());
+    window.finish(Ending::Stopped);
+    window.say("Stop.");
+    assert_eq!(window.sent("send"), strings(&["send open settings"]));
+    assert_eq!(window.panel.voice(), Voice::Listening);
+}
+
+#[test]
+fn spoken_stop_during_approval_cannot_be_followed_by_consent() {
+    let mut window = open();
+    window.run("send message");
+    window.asking(1);
+    window.tell(Progress::Approval { id: 9, question: "Send?".to_owned() });
+    window.say("Cancel!");
+    window.say("Yes");
+    window.type_line("yes");
+    window.panel.submit();
+    assert!(!window.panel.can_send());
+    assert_eq!(window.sent("stop"), strings(&["stop"]));
+    assert!(window.sent("approve").is_empty());
+    assert!(window.sent("steer").is_empty());
+    assert_eq!(window.panel.answer(), None);
+}
+
+#[test]
+fn playback_interrupt_can_only_stop_and_longer_directions_still_steer() {
+    let mut window = open();
+    window.run("open settings");
+    window.asking(1);
+    window.say("stop scrolling and read the title");
+    assert_eq!(window.sent("steer"), strings(&["steer stop scrolling and read the title"]));
+    window.tell(Progress::VoiceStop);
+    assert_eq!(window.sent("stop"), strings(&["stop"]));
+    assert_eq!(window.panel.stop_button(), Some(false));
+}
+
+#[test]
 fn microphone_check_keeps_listening_and_does_not_swallow_commands() {
     let mut window = open();
     window.say("Testing, testing, can you hear me?");

@@ -14,7 +14,7 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Drag and drop on the desktop | Implemented, limited | Agent drag commands are supported and release the mouse button after the move, including on errors. User file-drop into OpenDive is not implemented. |
 | Type into a document immediately after opening/focusing it | Partial | One goal can open or focus a window, then type after a fresh screen check. Arbitrary named-document lookup and reliable target confirmation still need work. |
 | Change direction while the agent works | Partial | Text or voice can steer a running goal; risky steps pause for approval. Voice steering still waits for phrase transcription, and direct user pointer/keyboard takeover is not consistently detected. |
-| Stop a task immediately | Partial | OpenDive has Stop and Escape controls. Global cancellation and a consistent “user input wins” pause/resume behavior need a focused implementation pass. |
+| Stop a task immediately | Partial | Stop, Escape and standalone spoken stop commands cancel the task. HTTP chat checks for cancellation during stalls. A cancelled network read can outlive the task until the next response or timeout. Voice cancellation waits for the phrase boundary and recognition. During playback, only local Whisper can recognize cancellation. |
 | User-selectable action speed | Implemented, limited | Pointer speed is configurable. It does not yet expose separate model speed and action speed controls. |
 
 ## Feedback and voice

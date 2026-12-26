@@ -1,6 +1,8 @@
 //! The network: one request out, one answer back. Tests use [`crate::fakes::FakeTransport`].
 
 use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 use opendive_core::ModelError;
@@ -110,6 +112,25 @@ pub trait Transport {
         Ok(answer)
     }
 
+    /// None means cancellation. Custom transports can poll on each chunk. HTTP also polls
+    /// while waiting for headers or more bytes, always on the caller's thread.
+    fn post_stream_until(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        let mut stopped = false;
+        let result = self.post_stream(url, key, content_type, body, &mut |chunk| {
+            stopped |= should_stop();
+            !stopped && on_chunk(chunk)
+        });
+        if stopped || should_stop() { Ok(None) } else { result.map(Some) }
+    }
+
     /// Asks for what is at `url`, which should be there at once.
     fn get(&self, url: &str) -> Result<Answer, String>;
 }
@@ -157,6 +178,36 @@ fn reason(error: &Error, url: &str) -> String {
         Error::Timeout(_) => format!("{server} took too long to answer."),
         error => error.to_string(),
     }
+}
+
+/// A cancelled blocking read can outlive the turn until network activity or the HTTP timeout.
+/// Bound these workers across all clients, including clients recreated for the next voice goal.
+static ACTIVE_STREAMS: AtomicUsize = AtomicUsize::new(0);
+const MAX_STREAMS: usize = 4;
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+struct StreamPermit;
+
+impl StreamPermit {
+    fn acquire() -> Result<Self, String> {
+        let previous = ACTIVE_STREAMS.fetch_add(1, Ordering::Relaxed);
+        let permit = Self;
+        if previous >= MAX_STREAMS {
+            return Err("Previous model requests are still closing. Please try again shortly.".to_owned());
+        }
+        Ok(permit)
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum StreamEvent {
+    Chunk(Vec<u8>),
+    Finished(Result<Answer, String>),
 }
 
 impl Transport for HttpTransport {
@@ -208,6 +259,55 @@ impl Transport for HttpTransport {
             status,
             body: String::from_utf8_lossy(&captured).into_owned(),
         })
+    }
+
+    fn post_stream_until(
+        &self,
+        url: &str,
+        key: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Answer>, String> {
+        if should_stop() {
+            return Ok(None);
+        }
+        let permit = StreamPermit::acquire()?;
+        let transport = self.clone();
+        let (url, key, content_type, body) = (url.to_owned(), key.map(str::to_owned), content_type.to_owned(), body.to_owned());
+        // Rendezvous in both directions. The worker cannot start another read until the caller
+        // accepts the chunk. Dropping the channels on cancellation discards all late output.
+        let (events, incoming) = sync_channel(0);
+        let (resume, decision) = sync_channel(0);
+        std::thread::Builder::new()
+            .name("opendive-chat-http".into())
+            .spawn(move || {
+                let _permit = permit;
+                let result = transport.post_stream(&url, key.as_deref(), &content_type, &body, &mut |chunk| {
+                    events.send(StreamEvent::Chunk(chunk.to_vec())).is_ok() && decision.recv().unwrap_or(false)
+                });
+                let _ = events.send(StreamEvent::Finished(result));
+            })
+            .map_err(|error| error.to_string())?;
+        loop {
+            let event = incoming.recv_timeout(STOP_POLL);
+            if should_stop() {
+                return Ok(None);
+            }
+            match event {
+                Ok(StreamEvent::Chunk(chunk)) => {
+                    let more = on_chunk(&chunk);
+                    if should_stop() {
+                        return Ok(None);
+                    }
+                    let _ = resume.send(more);
+                }
+                Ok(StreamEvent::Finished(result)) => return result.map(Some),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("The model response worker exited unexpectedly.".into()),
+            }
+        }
     }
 
     fn get(&self, url: &str) -> Result<Answer, String> {
