@@ -868,8 +868,18 @@ impl Desk {
         if self.stop.asked() {
             return Ok(Some(Ending::Stopped));
         }
+        let folder = self.folders.local.join("Notes");
+        if crate::notes::opens_latest(line) {
+            let (ending, message) = crate::notes::open_latest(&folder, session.mode(), |path| open::that_detached(path))?;
+            self.signals.tell(Progress::LocalNote(message));
+            return Ok(Some(ending));
+        }
+        if let Some(text) = crate::notes::append_latest_body(line) {
+            let (ending, message) = crate::notes::append_latest(&folder, text, session.mode(), |path| open::that_detached(path))?;
+            self.signals.tell(Progress::LocalNote(message));
+            return Ok(Some(ending));
+        }
         if let Some(text) = crate::notes::body(line) {
-            let folder = self.folders.local.join("Notes");
             let (ending, message) = crate::notes::create(&folder, text, session.mode(), |path| open::that_detached(path))?;
             self.signals.tell(Progress::LocalNote(message));
             return Ok(Some(ending));
