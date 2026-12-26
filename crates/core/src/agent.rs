@@ -152,6 +152,8 @@ impl Consent {
 pub enum Event<'a> {
     /// The screen is being looked at and the model asked. Turns count from 1.
     Asking { turn: usize },
+    /// Stage durations for one request. Contains no user or model text.
+    Timing { turn: usize, wait_ms: u128, capture_ms: u128, controls_ms: u128, model_ms: u128, mouse_moved: bool },
     /// The provisional reply ended, successfully or after its stream was interrupted.
     Replied,
     /// The mouse or desktop changed while the model answered, so a fresh screen will be asked about.
@@ -373,11 +375,14 @@ impl<M: Model> Agent<M> {
                 },
                 &mut should_stop,
             );
-            eprintln!(
-                "opendive timing turn={turn} wait={}ms capture={capture_ms}ms controls={controls_ms}ms model={}ms mouse_moved={mouse_moved}",
-                person_wait_ms,
-                model_started.elapsed().as_millis()
-            );
+            on(Event::Timing {
+                turn,
+                wait_ms: person_wait_ms,
+                capture_ms,
+                controls_ms,
+                model_ms: model_started.elapsed().as_millis(),
+                mouse_moved,
+            });
             // A direction can arrive between the transport's last poll and its return, or while
             // it is reporting a transport error. Let it supersede that response too — but only
             // when the reply was actually under way; earlier words are the command loop's.
