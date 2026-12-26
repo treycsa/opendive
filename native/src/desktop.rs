@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::agentbus::AgentBusStatus;
 pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_mesh::Candidate as MeshCandidate;
 pub use opendive_model::codex::{Offered, State as CodexState};
@@ -208,6 +209,11 @@ pub enum Message {
         request_id: u64,
         result: Result<Vec<MeshCandidate>, String>,
     },
+    /// Read-only health from the local AgentBus gateway.
+    AgentBusStatus {
+        request_id: u64,
+        result: Result<AgentBusStatus, String>,
+    },
     /// The answer to [`Desktop::get_voice`]: whether the voice file came, false when it was cancelled.
     Voice(Result<bool, String>),
     /// The answer to [`Desktop::listen`]: whether the microphone is open, false when the voice file
@@ -270,6 +276,8 @@ pub trait Desktop {
     fn displays(&self) -> Result<Vec<Display>, String>;
     /// Reads potential desktop peers from local Tailscale status. Candidates are never paired here.
     fn discover_mesh_candidates(&self, request_id: u64);
+    /// Reads only the local AgentBus gateway's health fields. It does not claim or submit tasks.
+    fn discover_agent_bus_status(&self, request_id: u64);
     /// The explicitly selected display, or the primary display by default.
     fn selected_display(&self) -> Option<u32>;
     /// Selects a display and invalidates any picture of the previous display.

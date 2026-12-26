@@ -28,6 +28,7 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Custom instructions and persistent agent memory | Partial | User preferences and settings persist. A configurable custom-instructions and task-memory surface is not present. |
 | Camera/live visual context | Missing | There is no camera capture or remote-node video path. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
 | Multi-node control and same-goal fanout | Missing | No authenticated companion protocol or remote desktop session exists. A tailnet peer list alone would not authorize control. |
+| AgentBus coordination | Partial | Settings can show local gateway health. Native OpenDive does not yet submit or receive AgentBus goals; queue work still needs a versioned adapter and node-bound session policy. |
 
 ## Safety, setup, and platform coverage
 
