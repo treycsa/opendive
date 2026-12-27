@@ -23,6 +23,12 @@ pub struct RoomStore {
     root: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessagePage {
+    pub messages: Vec<RoundtableMessage>,
+    pub cursor: Option<String>,
+}
+
 impl RoomStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -62,7 +68,8 @@ impl RoomStore {
         if active != session {
             return Err("The OpenDive agent room changed before the message was posted.".to_owned());
         }
-        if read_messages(&self.root, &session)?.len() >= usize::from(session.max_messages) {
+        let existing = read_messages(&self.root, &session)?;
+        if existing.len() >= usize::from(session.max_messages) {
             return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
         }
 
@@ -74,7 +81,7 @@ impl RoomStore {
             source_node,
             speaker,
             text,
-            created_at_ms: now_ms(),
+            created_at_ms: next_timestamp(&existing),
         };
         write_message(&folder, &message)?;
 
@@ -84,6 +91,83 @@ impl RoomStore {
             return Err("The OpenDive agent room closed before the message was delivered.".to_owned());
         }
         Ok(message)
+    }
+
+    /// Returns a bounded page in timestamp order. The cursor must belong to this active room.
+    pub fn read_after(&self, session_id: &str, after_id: Option<&str>, limit: usize) -> Result<MessagePage, String> {
+        let session = self.require_session(session_id)?;
+        let messages = read_messages(&self.root, &session)?;
+        let start = match after_id {
+            Some(id) => messages
+                .iter()
+                .position(|message| message.id == id)
+                .map(|index| index + 1)
+                .ok_or_else(|| "The roundtable cursor is not in the active room.".to_owned())?,
+            None => 0,
+        };
+        let limit = limit.clamp(1, usize::from(session.max_messages));
+        let messages = messages.into_iter().skip(start).take(limit).collect::<Vec<_>>();
+        let cursor = messages
+            .last()
+            .map(|message| message.id.clone())
+            .or_else(|| after_id.map(str::to_owned));
+        Ok(MessagePage { messages, cursor })
+    }
+
+    /// Imports a message through an authenticated transport, replacing any supplied node label
+    /// with the transport-authenticated node name. Duplicate ids are idempotent.
+    pub fn ingest_authenticated(&self, session_id: &str, authenticated_node: &str, message: &RoundtableMessage) -> Result<bool, String> {
+        self.ingest(session_id, authenticated_node, message, false)
+    }
+
+    /// Imports owner-attributed messages over the authenticated owner's Fleet connection.
+    pub fn ingest_owner_relay(&self, session_id: &str, authenticated_owner: &str, message: &RoundtableMessage) -> Result<bool, String> {
+        self.ingest(session_id, authenticated_owner, message, true)
+    }
+
+    fn ingest(
+        &self,
+        session_id: &str,
+        authenticated_node: &str,
+        message: &RoundtableMessage,
+        preserve_owner_attribution: bool,
+    ) -> Result<bool, String> {
+        let session = self.require_session(session_id)?;
+        if message.session_id != session_id || !valid_message(message, &session) {
+            return Err("The remote agent message is invalid for this OpenDive room.".to_owned());
+        }
+        let authenticated_node = bounded_identity(authenticated_node, "")?;
+        let folder = message_folder(&self.root, session_id);
+        fs::create_dir_all(&folder).map_err(|_| "The local agent room could not be opened.".to_owned())?;
+        protect_directory(&self.root);
+        protect_directory(&self.root.join("sessions"));
+        protect_directory(&self.root.join("sessions").join(session_id));
+        protect_directory(&folder);
+        let lock = RoomLock::acquire(&folder)?;
+        let active = self.require_session(session_id)?;
+        if active != session {
+            return Err("The OpenDive agent room changed before the remote message was posted.".to_owned());
+        }
+        let path = folder.join(format!("{}.json", message.id));
+        if path.exists() {
+            return Ok(false);
+        }
+        let existing = read_messages(&self.root, &session)?;
+        if existing.len() >= usize::from(session.max_messages) {
+            return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
+        }
+        let mut canonical = message.clone();
+        if !preserve_owner_attribution || canonical.source_node.is_none() {
+            canonical.source_node = Some(authenticated_node);
+        }
+        canonical.created_at_ms = next_timestamp(&existing);
+        write_message(&folder, &canonical)?;
+        if !self.active_session()?.is_some_and(|current| current.id == session.id) {
+            drop(lock);
+            let _ = fs::remove_dir_all(self.root.join("sessions").join(&session.id));
+            return Err("The OpenDive agent room closed before the remote message was delivered.".to_owned());
+        }
+        Ok(true)
     }
 
     fn require_session(&self, session_id: &str) -> Result<RoundtableSession, String> {
@@ -128,6 +212,12 @@ impl RoomStore {
             .is_some_and(|age| age <= HEARTBEAT_TIMEOUT);
         Ok(fresh.then_some(session))
     }
+}
+
+fn next_timestamp(messages: &[RoundtableMessage]) -> u64 {
+    messages
+        .last()
+        .map_or_else(now_ms, |message| now_ms().max(message.created_at_ms.saturating_add(1)))
 }
 
 fn read_messages(root: &Path, session: &RoundtableSession) -> Result<Vec<RoundtableMessage>, String> {
@@ -354,6 +444,43 @@ mod tests {
         let store = RoomStore::new(&root);
 
         assert!(store.post(&session.id, "Codex", None, None, "Too late.").is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_imports_are_node_attributed_idempotent_and_readable_in_pages() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let message = RoundtableMessage {
+            version: ROUNDTABLE_VERSION,
+            id: "00000000000000000000000000000001".to_owned(),
+            session_id: session.id.clone(),
+            client: "Muse Code".to_owned(),
+            source_node: Some("spoofed-node".to_owned()),
+            speaker: Some("Reviewer".to_owned()),
+            text: "Keep each voice visibly identified.".to_owned(),
+            created_at_ms: now_ms(),
+        };
+        assert!(store.ingest_authenticated(&session.id, "rjs-air", &message).unwrap());
+        assert!(!store.ingest_authenticated(&session.id, "rjs-air", &message).unwrap());
+        let first = store.read_after(&session.id, None, 1).unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+        assert_eq!(first.cursor.as_deref(), Some(message.id.as_str()));
+        assert!(store.read_after(&session.id, Some("not-a-room-message"), 1).is_err());
+
+        let relayed = RoundtableMessage {
+            id: "00000000000000000000000000000002".to_owned(),
+            source_node: Some("origin-node".to_owned()),
+            text: "Relay keeps the original node attribution.".to_owned(),
+            ..message
+        };
+        assert!(store.ingest_owner_relay(&session.id, "room-owner", &relayed).unwrap());
+        let second = store.read_after(&session.id, first.cursor.as_deref(), 1).unwrap();
+        assert_eq!(second.messages[0].identity(), "origin-node · Muse Code / Reviewer");
+        assert_eq!(second.cursor.as_deref(), Some(relayed.id.as_str()));
 
         let _ = fs::remove_dir_all(root);
     }

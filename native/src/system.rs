@@ -558,7 +558,8 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
-        crate::fleet::start(&folders.local, signals.clone());
+        let roundtable = Arc::new(AgentRoundtable::new(&folders.local));
+        crate::fleet::start(&folders.local, signals.clone(), roundtable.clone());
         schedule_local_model_warmup(&folders);
         let remote_audio_allowed = Arc::new(AtomicBool::new(folders.read_voice_preferences().allow_remote_audio));
         let pointer_speed = Arc::new(AtomicU8::new(
@@ -583,7 +584,6 @@ impl SystemDesktop {
         let speaking_active = Arc::new(Playback::default());
         let listen_in_speech = ListenInSpeechQueue::default();
         start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
-        let roundtable = Arc::new(AgentRoundtable::new(&folders.local));
         let roundtable_feed_stop = Arc::new(AtomicBool::default());
         start_roundtable_feed(roundtable.clone(), signals.clone(), roundtable_feed_stop.clone());
         Self {
@@ -1139,10 +1139,15 @@ impl Desktop for SystemDesktop {
     }
 
     fn start_roundtable(&self, topic: &str) -> Result<(), String> {
-        self.roundtable.start(topic).map(|_| ())
+        let session = self.roundtable.start(topic)?;
+        crate::fleet::start_listen_in(session, self.roundtable.clone());
+        Ok(())
     }
 
     fn stop_roundtable(&self) {
+        if let Some(session_id) = self.roundtable.active_session_id() {
+            crate::fleet::stop_listen_in(&session_id, &self.roundtable);
+        }
         self.roundtable.stop();
     }
 

@@ -737,7 +737,7 @@ impl Panel {
         self.listen_in_muted = false;
         let speed = self.desktop.voice_preferences().speech_speed;
         self.desktop.speak_at_speed(
-            "Listen-in is on. The temporary OpenDive agent room is open. Connected MCP agents can check the room and post public messages. Press M to mute, or say stop listen-in.",
+            "Listen-in is on. Public room messages are shared with enrolled same-version OpenDive nodes and connected MCP agents. Microphone audio and camera frames stay local. Press M to mute, or say stop listen-in.",
             speed,
         );
         self.entries.push(Entry::Note {

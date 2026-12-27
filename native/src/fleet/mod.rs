@@ -11,12 +11,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use opendive_core::roundtable::{RoundtableMessage, RoundtableSession};
 use opendive_core::{Ending, Mode, Stop, Written};
 use opendive_mesh::RunId;
 use serde::{Deserialize, Serialize};
 use transport::{Fleet, Node, PORT, read, send};
 
 use crate::desktop::{Message, Progress};
+use crate::roundtable::AgentRoundtable;
 use crate::system::{Signal, Signals};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,16 +26,58 @@ const REVIEW: Duration = Duration::from_secs(90);
 const LIMIT: Duration = Duration::from_secs(900);
 static ACTIVE: OnceLock<Arc<Fleet>> = OnceLock::new();
 static STARTUP: Mutex<&str> = Mutex::new("Checking desktop enrollment. Try again in a moment.");
+static REMOTE_ROOMS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Status,
     StatusV2,
-    OpenWall { version: String },
-    CameraPreview { version: String, session: RunId },
-    CameraStop { version: String, session: RunId },
-    Invite { version: String, goal: String },
+    OpenWall {
+        version: String,
+    },
+    CameraPreview {
+        version: String,
+        session: RunId,
+    },
+    CameraStop {
+        version: String,
+        session: RunId,
+    },
+    Invite {
+        version: String,
+        goal: String,
+    },
+    RoundtableStart {
+        version: String,
+        session: RoundtableSession,
+        grant: String,
+    },
+    RoundtableStop {
+        version: String,
+        session_id: String,
+        grant: String,
+    },
+    RoundtableBridge {
+        version: String,
+        session_id: String,
+        grant: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundtableSyncFrame {
+    after_id: Option<String>,
+    messages: Vec<RoundtableMessage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundtableSyncReply {
+    active: bool,
+    cursor: Option<String>,
+    messages: Vec<RoundtableMessage>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +137,7 @@ enum Capability {
     CctvWall,
     AgentBusHealth,
     CameraCapture,
+    ListenInRoom,
 }
 
 impl Capability {
@@ -102,6 +147,7 @@ impl Capability {
             Self::CctvWall => "CCTV wall",
             Self::AgentBusHealth => "AgentBus health",
             Self::CameraCapture => "camera preview (local approval required)",
+            Self::ListenInRoom => "live Listen In room",
         }
     }
 }
@@ -216,7 +262,7 @@ impl Invitation {
     }
 }
 
-pub(crate) fn start(local: &Path, signals: Signals) {
+pub(crate) fn start(local: &Path, signals: Signals, roundtable: Arc<AgentRoundtable>) {
     let folder = local.to_path_buf();
     thread::spawn(move || {
         let connect = || -> Result<_, &'static str> {
@@ -235,7 +281,7 @@ pub(crate) fn start(local: &Path, signals: Signals) {
                 Ok((listener, fleet)) => {
                     if ACTIVE.set(fleet.clone()).is_ok() {
                         crate::log::write(&format!("OpenDive fleet ready · {} enrolled peers · {VERSION}", fleet.peers.len()));
-                        listen(listener, fleet, signals);
+                        listen(listener, fleet, signals, roundtable);
                     }
                     return;
                 }
@@ -260,7 +306,7 @@ fn fleet() -> Result<&'static Fleet, String> {
         .ok_or_else(|| STARTUP.lock().unwrap_or_else(|e| e.into_inner()).to_string())
 }
 
-fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals) {
+fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals, roundtable: Arc<AgentRoundtable>) {
     let slots = Arc::new(Mutex::new(std::collections::HashMap::new()));
     for incoming in listener.incoming() {
         let Ok(socket) = incoming else {
@@ -277,9 +323,9 @@ fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals) {
             continue;
         }
         drop(active);
-        let (fleet, signals, slots) = (fleet.clone(), signals.clone(), slots.clone());
+        let (fleet, signals, slots, roundtable) = (fleet.clone(), signals.clone(), slots.clone(), roundtable.clone());
         thread::spawn(move || {
-            let _ = handle(&fleet, socket, &signals);
+            let _ = handle(&fleet, socket, &signals, &roundtable);
             release_connection(&mut slots.lock().unwrap_or_else(|e| e.into_inner()), ip);
         });
     }
@@ -305,7 +351,7 @@ fn release_connection(slots: &mut std::collections::HashMap<IpAddr, usize>, ip: 
     }
 }
 
-fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result<()> {
+fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals, roundtable: &Arc<AgentRoundtable>) -> anyhow::Result<()> {
     let (node, mut stream) = fleet.accept(socket)?;
     match read(&mut stream)? {
         Request::Status => {
@@ -333,6 +379,7 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
             if cfg!(target_os = "macos") {
                 capabilities.push(Capability::CameraCapture);
             }
+            capabilities.push(Capability::ListenInRoom);
             let report = Report {
                 version: VERSION.to_owned(),
                 platform: Platform::current(),
@@ -382,8 +429,264 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
             }
             review(&node.name, goal, &mut stream, signals)?;
         }
+        Request::RoundtableStart { version, session, grant } => {
+            if version != VERSION {
+                send(&mut stream, &State::Incompatible)?;
+                return Ok(());
+            }
+            let owner_id = node.id.as_str().to_owned();
+            if roundtable.join_remote(&session, &owner_id, &grant).is_err() {
+                send(&mut stream, &State::Busy)?;
+                return Ok(());
+            }
+            let owner = fleet.peers.iter().find(|peer| peer.id == node.id).cloned();
+            let Some(owner) = owner else {
+                roundtable.leave_remote(&session.id, &owner_id, &grant);
+                send(&mut stream, &State::Failed)?;
+                return Ok(());
+            };
+            send(&mut stream, &State::Running)?;
+            start_remote_room(fleet.clone(), owner, session, grant, roundtable.clone());
+        }
+        Request::RoundtableStop {
+            version,
+            session_id,
+            grant,
+        } => {
+            if version == VERSION {
+                roundtable.leave_remote(&session_id, node.id.as_str(), &grant);
+                send(&mut stream, &State::Stopped)?;
+            } else {
+                send(&mut stream, &State::Incompatible)?;
+            }
+        }
+        Request::RoundtableBridge {
+            version,
+            session_id,
+            grant,
+        } => {
+            if version != VERSION {
+                send(&mut stream, &State::Incompatible)?;
+                return Ok(());
+            }
+            if !roundtable.has_node_grant(&session_id, node.id.as_str(), &grant) {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            }
+            send(&mut stream, &State::Running)?;
+            loop {
+                let frame: RoundtableSyncFrame = read(&mut stream)?;
+                match roundtable.sync_from_node(
+                    &session_id,
+                    node.id.as_str(),
+                    &node.name,
+                    &grant,
+                    frame.after_id.as_deref(),
+                    &frame.messages,
+                ) {
+                    Ok(page) => send(
+                        &mut stream,
+                        &RoundtableSyncReply {
+                            active: true,
+                            cursor: page.cursor,
+                            messages: page.messages,
+                        },
+                    )?,
+                    Err(_) => {
+                        send(
+                            &mut stream,
+                            &RoundtableSyncReply {
+                                active: false,
+                                cursor: None,
+                                messages: Vec::new(),
+                            },
+                        )?;
+                        break;
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn start_listen_in(session: RoundtableSession, roundtable: Arc<AgentRoundtable>) {
+    thread::spawn(move || {
+        let fleet = loop {
+            if !roundtable.is_active(&session.id) {
+                return;
+            }
+            if let Some(fleet) = ACTIVE.get().cloned() {
+                break fleet;
+            }
+            thread::sleep(Duration::from_millis(500));
+        };
+        thread::scope(|scope| {
+            for node in &fleet.peers {
+                let node = node.clone();
+                let fleet = fleet.clone();
+                let session = session.clone();
+                let roundtable = roundtable.clone();
+                scope.spawn(move || start_listen_in_on(&fleet, &node, &session, &roundtable));
+            }
+        });
+    });
+}
+
+fn start_listen_in_on(fleet: &Fleet, node: &Node, session: &RoundtableSession, roundtable: &AgentRoundtable) {
+    if !roundtable.is_active(&session.id) {
+        return;
+    }
+    let Ok(mut status_stream) = fleet.connect(node) else { return };
+    if send(&mut status_stream, &Request::StatusV2).is_err() {
+        return;
+    }
+    let Ok(report) = read::<Report>(&mut status_stream) else { return };
+    drop(status_stream);
+    if report.version != VERSION || !report.capabilities.contains(&Capability::ListenInRoom) {
+        return;
+    }
+    let Ok(grant) = roundtable.grant_to_node(&session.id, node.id.as_str()) else {
+        return;
+    };
+    let Ok(mut stream) = fleet.connect(node) else { return };
+    if send(
+        &mut stream,
+        &Request::RoundtableStart {
+            version: VERSION.to_owned(),
+            session: session.clone(),
+            grant,
+        },
+    )
+    .is_ok()
+    {
+        let _ = read::<State>(&mut stream);
+    }
+}
+
+pub(crate) fn stop_listen_in(session_id: &str, roundtable: &AgentRoundtable) {
+    let Some(fleet) = ACTIVE.get().cloned() else { return };
+    let stops = fleet
+        .peers
+        .iter()
+        .filter_map(|node| {
+            roundtable
+                .grant_for_node(session_id, node.id.as_str())
+                .map(|grant| (node.clone(), grant))
+        })
+        .collect::<Vec<_>>();
+    let session_id = session_id.to_owned();
+    thread::spawn(move || {
+        thread::scope(|scope| {
+            for (node, grant) in stops {
+                let fleet = fleet.clone();
+                let session_id = session_id.clone();
+                scope.spawn(move || {
+                    if let Ok(mut stream) = fleet.connect(&node) {
+                        let _ = send(
+                            &mut stream,
+                            &Request::RoundtableStop {
+                                version: VERSION.to_owned(),
+                                session_id,
+                                grant,
+                            },
+                        );
+                        let _ = read::<State>(&mut stream);
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn start_remote_room(fleet: Fleet, owner: Node, session: RoundtableSession, grant: String, roundtable: Arc<AgentRoundtable>) {
+    let worker_key = format!("{}:{}", session.id, owner.id.as_str());
+    let workers = REMOTE_ROOMS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if !workers.lock().unwrap_or_else(|error| error.into_inner()).insert(worker_key.clone()) {
+        return;
+    }
+    thread::spawn(move || {
+        let owner_id = owner.id.as_str().to_owned();
+        let mut sent_cursor = None;
+        let mut received_cursor = None;
+        let mut disconnected_at = None;
+        while roundtable.is_remote_owner(&session.id, &owner_id, &grant) {
+            match sync_remote_room(
+                &fleet,
+                &owner,
+                &session,
+                &grant,
+                &owner_id,
+                &roundtable,
+                &mut sent_cursor,
+                &mut received_cursor,
+                &mut disconnected_at,
+            ) {
+                Ok(active) if active => {}
+                Ok(_) => break,
+                Err(_) => {
+                    let since = disconnected_at.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(5) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+        roundtable.leave_remote(&session.id, &owner_id, &grant);
+        workers.lock().unwrap_or_else(|error| error.into_inner()).remove(&worker_key);
+    });
+}
+
+fn sync_remote_room(
+    fleet: &Fleet,
+    owner: &Node,
+    session: &RoundtableSession,
+    grant: &str,
+    owner_id: &str,
+    roundtable: &AgentRoundtable,
+    sent_cursor: &mut Option<String>,
+    received_cursor: &mut Option<String>,
+    disconnected_at: &mut Option<Instant>,
+) -> anyhow::Result<bool> {
+    let mut stream = fleet.connect_with_timeout(owner, Duration::from_secs(2))?;
+    send(
+        &mut stream,
+        &Request::RoundtableBridge {
+            version: VERSION.to_owned(),
+            session_id: session.id.clone(),
+            grant: grant.to_owned(),
+        },
+    )?;
+    if read::<State>(&mut stream)? != State::Running {
+        return Ok(false);
+    }
+    *disconnected_at = None;
+    loop {
+        if !roundtable.is_remote_owner(&session.id, owner_id, grant) {
+            return Ok(false);
+        }
+        let outbound = roundtable
+            .remote_page(&session.id, owner_id, grant, sent_cursor.as_deref())
+            .map_err(anyhow::Error::msg)?;
+        send(
+            &mut stream,
+            &RoundtableSyncFrame {
+                after_id: received_cursor.clone(),
+                messages: outbound.messages,
+            },
+        )?;
+        let reply: RoundtableSyncReply = read(&mut stream)?;
+        if !reply.active {
+            return Ok(false);
+        }
+        roundtable
+            .ingest_owner_messages(&session.id, owner_id, grant, &owner.name, &reply.messages)
+            .map_err(anyhow::Error::msg)?;
+        *sent_cursor = outbound.cursor;
+        *received_cursor = reply.cursor;
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &mut S, signals: &Signals) -> anyhow::Result<()> {
@@ -894,7 +1197,12 @@ mod tests {
         let report = Report {
             version: VERSION.to_owned(),
             platform: Platform::Macos,
-            capabilities: vec![Capability::FleetGoalReview, Capability::CctvWall, Capability::CameraCapture],
+            capabilities: vec![
+                Capability::FleetGoalReview,
+                Capability::CctvWall,
+                Capability::CameraCapture,
+                Capability::ListenInRoom,
+            ],
             feeds: vec!["Office: fresh · age 0.2s".into()],
             bus: Some(true),
         };
@@ -903,7 +1211,12 @@ mod tests {
         assert_eq!(decoded.platform, Platform::Macos);
         assert_eq!(
             decoded.capabilities,
-            vec![Capability::FleetGoalReview, Capability::CctvWall, Capability::CameraCapture]
+            vec![
+                Capability::FleetGoalReview,
+                Capability::CctvWall,
+                Capability::CameraCapture,
+                Capability::ListenInRoom
+            ]
         );
 
         let legacy = LegacyReport {

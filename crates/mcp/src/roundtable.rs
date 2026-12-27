@@ -81,7 +81,16 @@ fn read_at(root: &Path, session_id: &str, limit: usize, after_message_id: Option
         }
         if !pending.is_empty() || wait_ms == 0 || std::time::Instant::now() >= deadline {
             let next_cursor = pending.last().map(|message| message.id.clone()).or(cursor);
-            let messages = serde_json::to_value(pending).map_err(|_| "The agent messages could not be read.".to_owned())?;
+            let messages = pending
+                .into_iter()
+                .map(|message| {
+                    let mut value = serde_json::to_value(&message).map_err(|_| "The agent messages could not be read.".to_owned())?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.insert("identity".to_owned(), json!(message.identity()));
+                    }
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             return Ok(json!({ "session_id": session.id, "messages": messages, "cursor": next_cursor }));
         }
         thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(std::time::Instant::now())));
@@ -287,10 +296,12 @@ mod tests {
 
         let posted = post_at(&root, &session.id, "Muse Code", Some("Reviewer"), "Use the shorter playback queue.").unwrap();
         let messages = read_messages_at(&root, &session).unwrap();
+        let response = read_at(&root, &session.id, 24, None, 0).unwrap();
 
         assert_eq!(posted["accepted"], true);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].identity(), "Muse Code / Reviewer");
+        assert_eq!(response["messages"][0]["identity"], "Muse Code / Reviewer");
         assert_eq!(messages[0].text, "Use the shorter playback queue.");
         let _ = fs::remove_dir_all(root);
     }

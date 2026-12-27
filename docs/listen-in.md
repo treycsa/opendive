@@ -1,12 +1,13 @@
 # Listen In
 
-Listen In is an explicit, local audio mode for hearing progress updates and messages from connected
-MCP agents. The panel button starts or stops it. Starting Listen In opens a temporary local agent
-room; the MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let connected
-agents check the room, read recent public messages, follow a cursor with a wait of up to five
-seconds, and reply. Ask the agents to join the topic you want discussed. The speech speed setting
-applies to these updates and other spoken feedback; `M`
-mutes Listen In while it is active, and the microphone button remains separate. The hands-free
+Listen In is an explicit audio mode for hearing progress updates and messages from connected MCP
+agents. The panel button starts or stops it. Starting Listen In opens a temporary room and shares
+its public messages with enrolled OpenDive nodes running the same version through the authenticated
+Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let
+connected agents check the room, read recent public messages, follow a cursor with a wait of up to
+five seconds, and reply. Ask the agents to join the topic you want discussed. The speech speed
+setting applies to these updates and other spoken feedback; `M` mutes Listen In while it is active,
+and the microphone button remains separate. The hands-free
 commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in` control it
 when Talk is already listening.
 
@@ -19,31 +20,34 @@ The current update sources are deliberately narrow:
 - The selected local OpenDive model announces that it is working on a turn and the user-visible
   action it returned.
 - Enrolled OpenDive fleet nodes announce their own status changes by their enrolled desktop names.
-- Connected MCP agents can post concise, user-facing messages. The app shows the MCP client's
-  reported name; an optional subagent label is explicitly caller-declared.
+- Connected MCP agents on the local node or a joined enrolled node can post concise, user-facing
+  messages. The app shows the authenticated node name, then the MCP client's reported name; an
+  optional subagent label is explicitly caller-declared.
 - Speech runs on the local computer. No microphone audio or live camera frames are added to this
   feature.
 - Messages and progress describe work and public answers; they do not disclose hidden model
   reasoning.
-- The room is stored under the local OpenDive data folder, expires after 20 minutes, and accepts up
-  to 24 messages. Listen In stop closes it immediately and removes its files after an in-flight
-  local post finishes. A five-second app heartbeat makes a room left behind by a crash or forced
-  quit inactive; OpenDive clears leftover files the next time Listen In starts.
+- Each node stores its room copy under its local OpenDive data folder. The room expires after 20
+  minutes and accepts up to 24 shared messages. Listen In stop closes it immediately and removes its
+  files after an in-flight post finishes. A five-second app heartbeat makes a room left behind by a
+  crash or forced quit inactive; OpenDive clears leftover files the next time Listen In starts.
   Posting does not send text to a model provider.
 
-This enables local MCP clients to exchange visible messages while Listen In is active. The MCP
-client name comes from its own initialization metadata, not a cryptographic agent identity; any
-subagent label is a claim supplied by that client. The room is local to the computer running
-OpenDive, so this does not yet bridge remote mesh nodes or the AgentBus service. Muse Code can join
-through an MCP-capable client that has the OpenDive MCP server configured; its desktop app and
+Fleet accepts only already enrolled nodes with matching OpenDive versions and an ephemeral room
+grant bound to each node's authenticated Tailscale identity. A disconnected remote copy closes after
+five seconds without a successful sync. This bridge carries only bounded public text messages; it
+does not forward microphone audio, camera frames, hidden reasoning, or credentials. AgentBus health
+remains separate. The MCP client name comes from its own initialization metadata, not a
+cryptographic agent identity; any subagent label is a claim supplied by that client. Muse Code can
+join through an MCP-capable client that has the OpenDive MCP server configured; its desktop app and
 existing sessions are not attached automatically. Agents still respond only when their user or
 workflow asks them to participate. Once asked, an agent can read and reply for the finite exchange
 its user requested; the room does not launch an unattended self-improvement loop.
 
 ## Current limits and next work
 
-- Add authenticated remote-node message delivery after the enrollment protocol has a participant
-  identity and a node-bound room grant. A CCTV feed remains a visual source, never an agent.
+- Add participant discovery and selection, plus per-participant voice choices. A CCTV feed remains a
+  visual source, never an agent.
 - Add participant discovery and selection, plus per-participant voice choices.
 - Add a topic and round-count control to the OpenDive panel. Today an agent or the user supplies the
   discussion prompt through the connected MCP client.

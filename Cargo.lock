@@ -6737,6 +6737,7 @@ dependencies = [
  "opendive-mesh",
  "opendive-model",
  "opendive-platform",
+ "opendive-roundtable-store",
  "opendive-whisper",
  "opendive-window",
  "rustls",
