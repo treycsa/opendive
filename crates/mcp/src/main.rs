@@ -75,8 +75,8 @@ fn cli_action(args: &[String]) -> Result<CliAction, String> {
 /// The MCP client configuration entries for this server, as JSON, following the
 /// `--print-config` pattern documented for openSkydive (Apache-2.0,
 /// ThinkFlowLab): one entry per client, naming this binary as the command.
-/// Claude Code and Cursor read the `mcpServers` object; Codex reads the TOML
-/// snippet. Building this string has no side effects.
+/// Claude Desktop, Claude Code, and Cursor read the `mcpServers` object; Codex
+/// reads the TOML snippet. Building this string has no side effects.
 fn print_config(command: &str) -> String {
     let entry = json!({ "command": command, "args": [] });
     let servers = json!({ SERVER_NAME: entry });
@@ -91,6 +91,16 @@ fn print_config(command: &str) -> String {
         "args": [],
         "clients": {
             "claude-code": { "mcpServers": servers.clone() },
+            "claude-desktop": {
+                "claude_desktop_config.json": {
+                    "mcpServers": {
+                        "opendive": {
+                            "command": command,
+                            "args": ["--roundtable-only"]
+                        }
+                    }
+                }
+            },
             "cursor": { "mcpServers": servers },
             "codex": { "config.toml": codex_toml },
             "muse-code": {
@@ -588,6 +598,9 @@ mod tests {
             assert_eq!(entry["command"], "/opt/opendive/opendive-mcp", "{client} entry");
             assert_eq!(entry["args"], json!([]), "{client} entry");
         }
+        let claude_desktop = &parsed["clients"]["claude-desktop"]["claude_desktop_config.json"]["mcpServers"]["opendive"];
+        assert_eq!(claude_desktop["command"], "/opt/opendive/opendive-mcp");
+        assert_eq!(claude_desktop["args"], json!(["--roundtable-only"]));
         let codex = parsed["clients"]["codex"]["config.toml"].as_str().expect("codex TOML snippet");
         assert!(codex.contains(&format!("[mcp_servers.{SERVER_NAME}]")), "codex snippet: {codex}");
         assert!(codex.contains("/opt/opendive/opendive-mcp"), "codex snippet: {codex}");
