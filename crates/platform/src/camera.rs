@@ -124,8 +124,7 @@ impl SystemCamera {
             let _ = camera.stop_stream();
             return Err("Camera startup was cancelled.".to_owned());
         }
-        let format = camera.camera_format();
-        let resolution = format.resolution();
+        let resolution = camera.camera_format().resolution();
         if resolution.width() == 0
             || resolution.height() == 0
             || resolution.width() > MAX_SOURCE_WIDTH
@@ -133,13 +132,6 @@ impl SystemCamera {
         {
             return Err("The camera did not provide a supported input frame up to 1920×1080.".to_owned());
         }
-        crate::log::write(&format!(
-            "camera source opened: {}x{} {} at {} fps",
-            resolution.width(),
-            resolution.height(),
-            format.format(),
-            format.frame_rate()
-        ));
 
         Ok(Self { camera })
     }
