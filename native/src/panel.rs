@@ -92,6 +92,8 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         "have all agents and subagents debate about ",
         "let all agents and subagents debate about ",
         "have all ais and subagents debate about ",
+        "have all ais, agents, and subagents debate about ",
+        "let all ais, agents, and subagents debate about ",
         "let all ais and subagents debate about ",
         "have all ais and agents debate about ",
         "let all ais and agents debate about ",
@@ -100,18 +102,24 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         "have all models and agents talk to each other about ",
         "let all models and agents talk to each other about ",
         "have all ais and subagents talk to each other about ",
+        "have all ais, agents, and subagents talk to each other about ",
+        "let all ais, agents, and subagents talk to each other about ",
         "let all ais and subagents talk to each other about ",
         "have all agents discuss ",
         "let all agents discuss ",
         "have all models and agents discuss ",
         "let all models and agents discuss ",
         "have all ais and subagents discuss ",
+        "have all ais, agents, and subagents discuss ",
+        "let all ais, agents, and subagents discuss ",
         "let all ais and subagents discuss ",
         "have all agents argue about ",
         "let all agents argue about ",
         "have all models and agents argue about ",
         "let all models and agents argue about ",
         "have all ais and subagents argue about ",
+        "have all ais, agents, and subagents argue about ",
+        "let all ais, agents, and subagents argue about ",
         "let all ais and subagents argue about ",
         "start a live conversation between all agents about ",
         "start a live conversation between all ais and subagents about ",
@@ -996,6 +1004,68 @@ impl Panel {
             ),
             about: None,
         });
+    }
+
+    /// Handles typed Listen In requests before they reach the computer-control model.
+    fn handle_listen_in_command(&mut self, words: &str) -> bool {
+        if let Some(speed) = speech_speed_command(words) {
+            self.set_speech_speed(speed);
+            let label = speech_speed_label(speed);
+            self.desktop.speak_at_speed(&format!("Speech speed set to {label}."), speed);
+            self.entries.push(Entry::Note {
+                text: format!("Speech speed set to {label}."),
+                about: None,
+            });
+            return true;
+        }
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+            if let Some(max_agent_turns) = max_agent_turns {
+                if let Some(speed) = speed {
+                    self.set_speech_speed(speed);
+                }
+                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+            } else {
+                self.desktop.speak("Choose between one and six agent replies per participant.");
+            }
+            return true;
+        }
+        if listen_in_command(words) {
+            if !self.listen_in_active {
+                self.toggle_listen_in();
+            }
+            return true;
+        }
+        match spoken_command(words).as_str() {
+            "stop listen in" | "end listen in" | "stop agent listen in" => {
+                if self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                true
+            }
+            "mute listen in" | "mute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = true;
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in muted. Say “unmute listen-in” to resume.".into(),
+                        about: None,
+                    });
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            "unmute listen in" | "unmute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = false;
+                    self.speak_live_update("OpenDive", "listen-in audio resumed");
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn speak_live_update(&self, identity: &str, text: &str) {
@@ -2107,6 +2177,12 @@ impl Panel {
             }
             return;
         }
+        let words = self.line.trim().to_owned();
+        if self.handle_listen_in_command(&words) {
+            self.line.clear();
+            self.error.clear();
+            return;
+        }
         if spoken_command(&self.line) == "forget camera approvals" {
             self.line.clear();
             self.forget_camera_approvals();
@@ -2666,6 +2742,7 @@ mod listen_in_command_tests {
             "Have all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+
             "Let all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
@@ -2754,6 +2831,27 @@ mod listen_in_command_tests {
         assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 3, true)]);
     }
 
+    #[test]
+    fn typed_all_agent_discussion_routes_to_the_roundtable_confirmation_flow() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.type_line("Have all AIs, agents, and subagents discuss OpenDive parity for six rounds at 2x speed");
+        panel.submit();
+
+        assert!(!panel.busy());
+        assert!(!panel.listen_in_active());
+        assert!(panel.pending_model_invite.is_some());
+        assert!(desktop.sent("send ").is_empty());
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+
+        panel.type_line("Start with configured models");
+        panel.submit();
+
+        assert!(panel.listen_in_active());
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 6, true)]);
+        assert!(desktop.sent("send ").is_empty());
+    }
     #[test]
     fn spoken_confirmation_needs_the_specific_phrase_and_expires() {
         let desktop = Rc::new(FakeDesktop::default());

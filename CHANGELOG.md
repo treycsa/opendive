@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Route typed all-agent Listen In commands through the same bounded roundtable flow as hands-free speech, including topic, reply limit, and playback speed.
+- Recognize the natural all-AIs, agents, and subagents discussion phrase as a configured-model roundtable request.
+
 - Give each Listen In speaker a stable voice slot, using the configured default voice for the first identity and distinct ElevenLabs or installed system voices for later identities.
 
 ## 0.1.45 - 2026-12-27

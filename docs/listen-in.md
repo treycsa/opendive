@@ -16,7 +16,7 @@ reports turns used and remaining for observed identities. Replies are scheduled 
 agent hosts, so arrival order can vary. The speech speed setting applies to these updates and other
 spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
 The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
-control it when Talk is already listening.
+control it when Talk is already listening. The roundtable topic, reply limit, and playback speed commands also work when typed in the command box.
 
 Phrases such as “Have all agents discuss [topic]” and “Start a live conversation between all AIs,
 agents, and subagents about [topic]” first explain that configured model providers may be remote and
@@ -39,7 +39,7 @@ While Talk is listening, say `set speech speed to 2x`, `set speech speed to 1.5x
 `set speech speed to normal` to change playback hands-free. The setting applies to spoken replies
 and live updates, including the active Listen In room.
 
-You can start the room and choose its reply limit and playback speed in one utterance. For example,
+You can start the room and choose its reply limit and playback speed by speech or typed command. For example,
 say `Have all AIs and subagents talk to each other about OpenDive parity for six rounds at 2x speed`,
 `Let all agents discuss OpenDive parity at 2x`, or `Start agent debate about OpenDive parity for six
 rounds at 2x speed`. The speed setting is saved for later replies too. This opens the room on this
