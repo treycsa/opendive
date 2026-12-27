@@ -1138,8 +1138,8 @@ impl Desktop for SystemDesktop {
         self.listen_in_speech.message(id, identity, text, speed)
     }
 
-    fn start_roundtable(&self, topic: &str) -> Result<(), String> {
-        let session = self.roundtable.start(topic)?;
+    fn start_roundtable(&self, topic: &str, max_agent_turns: u8) -> Result<(), String> {
+        let session = self.roundtable.start(topic, max_agent_turns)?;
         crate::fleet::start_listen_in(session, self.roundtable.clone());
         Ok(())
     }

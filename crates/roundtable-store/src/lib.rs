@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opendive_core::roundtable::{
-    ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession,
+    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage,
+    RoundtableSession,
 };
 
 const MAX_SESSION_BYTES: u64 = 16 * 1024;
@@ -72,6 +73,13 @@ impl RoomStore {
         let existing = read_messages(&self.root, &session)?;
         if existing.len() >= usize::from(session.max_messages) {
             return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
+        }
+        let participant_turns = existing
+            .iter()
+            .filter(|message| same_participant(message, &client, speaker.as_deref()))
+            .count();
+        if participant_turns >= usize::from(session.max_agent_turns) {
+            return Err("Your participant reached the reply limit for this Listen In roundtable.".to_owned());
         }
 
         let message = RoundtableMessage {
@@ -170,6 +178,13 @@ impl RoomStore {
             return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
         }
         let mut canonical = message.clone();
+        let participant_turns = existing
+            .iter()
+            .filter(|existing| same_participant(existing, &canonical.client, canonical.speaker.as_deref()))
+            .count();
+        if participant_turns >= usize::from(session.max_agent_turns) {
+            return Err("This participant reached the reply limit for the active Listen In roundtable.".to_owned());
+        }
         if !preserve_owner_attribution || canonical.source_node.is_none() {
             canonical.source_node = Some(authenticated_node);
         }
@@ -211,6 +226,7 @@ impl RoomStore {
             || session.topic.chars().count() > 256
             || session.max_messages == 0
             || session.max_messages > ROUNDTABLE_MAX_MESSAGES
+            || !(1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(&session.max_agent_turns)
         {
             return Err("The OpenDive agent room status is invalid.".to_owned());
         }
@@ -225,6 +241,10 @@ impl RoomStore {
             .is_some_and(|age| age <= HEARTBEAT_TIMEOUT);
         Ok(fresh.then_some(session))
     }
+}
+
+fn same_participant(message: &RoundtableMessage, client: &str, speaker: Option<&str>) -> bool {
+    message.client == client && message.speaker.as_deref() == speaker
 }
 
 fn next_timestamp(messages: &[RoundtableMessage]) -> u64 {
@@ -427,6 +447,7 @@ mod tests {
             started_at_ms: now_ms(),
             expires_at_ms,
             max_messages,
+            max_agent_turns: 2,
         };
         fs::write(root.join("active.json"), serde_json::to_vec(&session).unwrap()).unwrap();
         let folder = root.join("sessions").join(&session.id);

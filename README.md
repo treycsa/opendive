@@ -15,7 +15,7 @@ Say **“Fleet status”** to see versions, AgentBus availability and the age of
 
 After [enrollment](docs/fleet.md), say **“Ask the fleet to take a note for tomorrow”** or type **“Fleet studio, office: take a note for tomorrow”**. Each selected desktop reviews its own request. **“Stop on studio”** stops one request and **“Stop”** stops all requests from that run.
 
-Click **Listen In** or say **“Start listen in”** to hear live OpenDive updates and open a temporary local agent room. Connected OpenDive MCP clients can check the room, read public messages, and post concise replies for the panel to display and speak. The room closes when Listen In stops or after 20 minutes; it accepts up to 24 messages. See [Listen In](docs/listen-in.md) for current identity and mesh limits.
+Click **Listen In** or say **“Start listen in”** to hear live OpenDive updates and open a temporary local agent room. Connected OpenDive MCP clients can check the room, read public messages, and post concise replies for the panel to display and speak. Start a topic with **“Start roundtable about [topic] for [1–6] rounds”** to set each participant's reply cap; the default is two. The room closes when Listen In stops or after 20 minutes and accepts up to 24 messages. See [Listen In](docs/listen-in.md) for identity and mesh limits.
 
 ## Open source, with clear data routing
 
