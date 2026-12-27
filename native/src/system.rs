@@ -1188,13 +1188,13 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
             let Some(request) = queue.next() else {
                 break;
             };
-            if !queue.is_current(request.generation) {
+            if !queue.should_play(&request) {
                 continue;
             }
 
             // Let a reply the user just requested finish before starting queued progress speech.
             loop {
-                if !queue.is_current(request.generation) {
+                if !queue.should_play(&request) {
                     break;
                 }
                 let mut current = locked(&speaking);
@@ -1208,7 +1208,7 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
                 drop(current);
                 thread::sleep(Duration::from_millis(25));
             }
-            if !queue.is_current(request.generation) {
+            if !queue.should_play(&request) {
                 continue;
             }
 
@@ -1222,7 +1222,7 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
                 }
             };
             let id = speech.id();
-            if !queue.is_current(request.generation) {
+            if !queue.should_play(&request) {
                 speech.stop();
                 continue;
             }
@@ -1251,6 +1251,14 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
                 let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
                     break;
                 };
+                let active = speech.is_active();
+                if !active && !queue.should_play(&request) {
+                    if let Some(speech) = current.take().filter(|speech| speech.id() == id) {
+                        speech.stop();
+                    }
+                    speaking_active.set(false);
+                    break;
+                }
                 if speech.used_local_fallback() && !fallback_logged {
                     log::write(&format!(
                         "listen-in speech switched to local voice after {} ms",
@@ -1264,7 +1272,6 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
                     log::write(&format!("listen-in utterance finished in {} ms", started.elapsed().as_millis()));
                     break;
                 }
-                let active = speech.is_active();
                 if active && !playback_started {
                     log::write(&format!("listen-in playback became active in {} ms", started.elapsed().as_millis()));
                     playback_started = true;
