@@ -11,6 +11,8 @@
 - Show heartbeat-backed MCP connections on the local desktop and capability-matched enrolled peers, separately from agents that have posted.
 - Show live Listen In MCP roster changes in the panel and speak newly connected clients, separately identifying connection presence from participants who have actually posted.
 - Direct each active MCP host to join a user-requested all-agent Listen In exchange immediately, using its host identity and distinct caller-declared labels for actual subagents.
+- Start an explicitly requested agent debate by voice, and have connected clients challenge and revise public conclusions within the room's reply limit; speak replies with their identities at the selected speed.
+- Keep spoken stop detection responsive with a short, single-pass Whisper check while preserving full-phrase transcription for user requests.
 - Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
 
 ## 0.1.43 - 2026-12-27

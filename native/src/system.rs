@@ -91,12 +91,20 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
         }
     };
     log::write(&format!("local Whisper loaded in {} ms", started.elapsed().as_millis()));
-    Some(Box::new(move |sound, _| {
+    Some(Box::new(move |sound, purpose| {
         let started = Instant::now();
-        match whisper.words(sound) {
+        let stop_only = purpose == SpeechPurpose::LocalStopOnly;
+        let words = if stop_only {
+            whisper.stop_words(sound)
+        } else {
+            whisper.words(sound)
+        };
+        match words {
             Ok(words) => {
+                let audio_ms = sound.duration().as_millis();
+                let purpose = if stop_only { "stop-only" } else { "transcript" };
                 log::write(&format!(
-                    "local speech transcription took {} ms ({} characters)",
+                    "local {purpose} speech recognition took {} ms for {audio_ms} ms audio ({} characters)",
                     started.elapsed().as_millis(),
                     words.chars().count()
                 ));
@@ -104,8 +112,9 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
             }
             Err(error) => {
                 let error = error.to_string();
+                let purpose = if stop_only { "stop-only" } else { "transcript" };
                 log::write(&format!(
-                    "local speech transcription failed after {} ms: {}",
+                    "local {purpose} speech recognition failed after {} ms: {}",
                     started.elapsed().as_millis(),
                     words::reason(&error)
                 ));

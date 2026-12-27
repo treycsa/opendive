@@ -8,14 +8,20 @@ connected agents check the room, read recent public messages, follow a cursor wi
 five seconds, and reply. Ask every active agent host to join the topic, or say “all available agents,
 join this Listen In room” in each active host. Active MCP clients should join immediately when the user
 requests all agents; each uses its initialized client name, and a real subagent may add its own
-caller-declared role label. Say “start roundtable about [topic] for [1–6] rounds” to allow each MCP
-participant that many public replies; omitting the
+caller-declared role label. Say “start debate about [topic] for [1–6] rounds” or “start roundtable about
+[topic] for [1–6] rounds” to allow each MCP participant that many public replies; omitting the
 count allows two. OpenDive enforces the cap across same-version enrolled nodes and `roundtable.status`
 reports turns used and remaining for observed identities. Replies are scheduled by the participating
 agent hosts, so arrival order can vary. The speech speed setting applies to these updates and other
 spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
 The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
 control it when Talk is already listening.
+
+For a debate, participants state a public position, read peers' new messages, challenge concrete
+assumptions with concise evidence, and use later replies to revise or defend their recommendation.
+The final allowed reply should synthesize the strongest agreement and any unresolved disagreement.
+Replies are spoken with the participant identity at the selected speed, including 2×. This is a
+finite public exchange; private model reasoning is never posted or spoken.
 
 Progress speech uses a bounded queue and waits for an already-playing reply to finish. When the same
 source reports progress repeatedly, only its newest waiting update is kept. Mute, stop, and a new
