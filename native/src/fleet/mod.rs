@@ -51,6 +51,7 @@ pub enum State {
     StopRequested,
     Failed,
     Incompatible,
+    NoLocalHub,
     Shown,
 }
 
@@ -67,6 +68,7 @@ impl State {
             Self::StopRequested => "stop requested",
             Self::Failed => "could not finish",
             Self::Incompatible => "update OpenDive to the same version",
+            Self::NoLocalHub => "no local CCTV hub",
             Self::Shown => "dry run only",
         }
     }
@@ -112,6 +114,13 @@ impl Invitation {
         }
         *state = next;
         true
+    }
+
+    fn fail_approved_action(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == State::Done {
+            *state = State::Failed;
+        }
     }
 
     pub fn finish(&self, result: &Result<Option<Ending>, String>) {
@@ -230,7 +239,12 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
                 send(&mut stream, &State::Incompatible)?;
                 return Ok(());
             }
-            review(&node.name, "open CCTV wall".into(), &mut stream, signals)?;
+            match crate::cctv::status() {
+                Ok(feeds) if !feeds.is_empty() => {
+                    review_with_action(&node.name, "open CCTV wall".into(), &mut stream, signals, crate::cctv::open_wall)?
+                }
+                _ => send(&mut stream, &State::NoLocalHub)?,
+            }
         }
         Request::Invite { version, goal } => {
             if version != VERSION {
@@ -248,6 +262,14 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
 }
 
 fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &mut S, signals: &Signals) -> anyhow::Result<()> {
+    review_with_action(node, goal, stream, signals, || Ok(()))
+}
+
+fn review_with_action<S, F>(node: &str, goal: String, stream: &mut S, signals: &Signals, on_approve: F) -> anyhow::Result<()>
+where
+    S: std::io::Read + std::io::Write,
+    F: FnOnce() -> Result<(), String>,
+{
     let invite = Invitation {
         id: RunId::random()?,
         from: node.to_owned(),
@@ -257,12 +279,16 @@ fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &
     };
     signals.send(Signal::Panel(Message::FleetInvite(invite.clone())));
     signals.send(Signal::Call);
+    let mut on_approve = Some(on_approve);
     let outcome = (|| -> anyhow::Result<()> {
         loop {
             if invite.received.elapsed() >= REVIEW && invite.state() == State::Review {
                 invite.decide(State::Expired);
             }
-            let state = invite.state();
+            let state = apply_approved_action(invite.state(), &mut on_approve);
+            if state == State::Failed {
+                invite.fail_approved_action();
+            }
             send(stream, &state)?;
             if !state.active() || invite.received.elapsed() >= LIMIT || !read::<bool>(stream)? {
                 break;
@@ -273,6 +299,25 @@ fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &
     })();
     invite.disconnect(signals);
     outcome
+}
+
+fn apply_approved_action<F>(state: State, action: &mut Option<F>) -> State
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if state != State::Done {
+        return state;
+    }
+    match action.take() {
+        Some(action) => {
+            if action().is_err() {
+                State::Failed
+            } else {
+                State::Done
+            }
+        }
+        None => State::Done,
+    }
 }
 
 fn valid_goal(goal: &str) -> bool {
@@ -667,5 +712,23 @@ mod tests {
         pending.received -= REVIEW;
         assert!(!pending.decide(State::Running));
         assert_eq!(pending.state(), State::Expired);
+    }
+
+    #[test]
+    fn approved_action_waits_for_approval_and_runs_once() {
+        let calls = std::cell::Cell::new(0);
+        let mut action = Some(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(apply_approved_action(State::Review, &mut action), State::Review);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(apply_approved_action(State::Done, &mut action), State::Done);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(apply_approved_action(State::Done, &mut action), State::Done);
+        assert_eq!(calls.get(), 1);
+
+        let mut failed = Some(|| Err("hub unavailable".to_owned()));
+        assert_eq!(apply_approved_action(State::Done, &mut failed), State::Failed);
     }
 }
