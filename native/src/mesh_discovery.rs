@@ -154,6 +154,9 @@ struct WhoisNode {
 /// The caller must pass `TcpStream::peer_addr()` from the connected socket. Request-body
 /// addresses and discovery candidates are never accepted here as socket evidence.
 pub fn whois_socket_peer(peer: SocketAddr) -> Result<TailnetNodeId, String> {
+    if !is_tailscale_address(peer.ip()) {
+        return Err("The connected socket address is outside Tailscale's node address ranges.".to_owned());
+    }
     let address = match peer.ip() {
         IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(address)),
         address => address,
@@ -190,7 +193,11 @@ fn address_matches_host_cidr(address: IpAddr, network: &str) -> bool {
     }
 }
 
-fn is_tailscale_address(address: IpAddr) -> bool {
+pub(crate) fn is_tailscale_address(address: IpAddr) -> bool {
+    let address = match address {
+        IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(address)),
+        address => address,
+    };
     match address {
         // Tailscale's default IPv4 node pool is within RFC 6598 shared space.
         IpAddr::V4(address) => {
@@ -275,7 +282,38 @@ fn tailscale_json(arguments: &[&str]) -> Result<Vec<u8>, String> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::local_identity_from_status;
+    use super::{is_tailscale_address, local_identity_from_status};
+
+    #[test]
+    fn tailscale_address_ranges_include_only_default_node_pools() {
+        let addresses = [
+            ("100.64.0.0", true),
+            ("100.127.255.255", true),
+            ("100.63.255.255", false),
+            ("100.128.0.0", false),
+            ("fd7a:115c:a1e0::", true),
+            ("fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", true),
+            ("fd7a:115c:a1df::", false),
+            ("fd7a:115c:a1e1::", false),
+            ("127.0.0.1", false),
+            ("192.168.1.2", false),
+            ("2001:db8::1", false),
+        ];
+
+        for (address, expected) in addresses {
+            let address = address.parse().expect("valid test address");
+            assert_eq!(is_tailscale_address(address), expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn tailscale_address_check_normalizes_ipv4_mapped_ipv6() {
+        let mapped_tailnet: IpAddr = "::ffff:100.64.0.1".parse().expect("mapped tailnet IPv4");
+        let mapped_private: IpAddr = "::ffff:192.168.1.2".parse().expect("mapped private IPv4");
+
+        assert!(is_tailscale_address(mapped_tailnet));
+        assert!(!is_tailscale_address(mapped_private));
+    }
 
     #[test]
     fn local_identity_keeps_only_unique_tailscale_addresses() {

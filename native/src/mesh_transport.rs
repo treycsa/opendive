@@ -2,14 +2,13 @@
 //!
 //! This module does not listen for peers, start a service, or establish OpenDive pairing. It
 //! verifies the Tailscale identity of the actual connected socket before sending one typed
-//! read-only request. Callers must also complete the signed OpenDive pairing/session handshake
-//! and check the ScreenRead grant before using this transport. Route hints are not yet checked
-//! against Tailscale address ranges, and the destination port is not pinned to a companion port;
-//! both checks are required before adding a production call site.
+//! read-only request. Route hints must be in Tailscale's node address ranges, and the destination
+//! port is pinned to [`MESH_COMPANION_PORT`]. Callers must also complete the signed OpenDive
+//! pairing/session handshake and check the ScreenRead grant before using this transport.
 
 use std::io;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -25,12 +24,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Fixed destination port reserved for the future OpenDive mesh companion listener.
+pub const MESH_COMPANION_PORT: u16 = 51234;
+
 /// Maximum simultaneous socket exchanges owned by one transport instance.
 ///
 /// `request_read_only` acquires a permit for the duration of its blocking socket exchange. The
 /// caller should still schedule calls through a bounded worker pool so excess calls do not create
 /// excess waiting threads.
 pub const MAX_CONCURRENT_REQUESTS: usize = 3;
+
+trait MeshSocketConnector: Send + Sync {
+    fn connect_timeout(&self, address: &SocketAddr, timeout: Duration) -> io::Result<TcpStream>;
+}
+
+struct TcpSocketConnector;
+
+impl MeshSocketConnector for TcpSocketConnector {
+    fn connect_timeout(&self, address: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        TcpStream::connect_timeout(address, timeout)
+    }
+}
 
 /// Verifies a Tailscale identity against the address returned by `TcpStream::peer_addr()`.
 ///
@@ -46,6 +60,9 @@ pub struct TailscalePeerVerifier;
 
 impl SocketPeerVerifier for TailscalePeerVerifier {
     fn verify_socket_peer(&self, actual_socket_peer: SocketAddr, expected_tailnet_id: &TailnetNodeId) -> Result<(), PeerVerificationError> {
+        if !crate::mesh_discovery::is_tailscale_address(actual_socket_peer.ip()) {
+            return Err(PeerVerificationError::AddressOutsideTailnet);
+        }
         let observed =
             crate::mesh_discovery::whois_socket_peer(actual_socket_peer).map_err(|_| PeerVerificationError::IdentityUnavailable)?;
         if &observed == expected_tailnet_id {
@@ -58,6 +75,8 @@ impl SocketPeerVerifier for TailscalePeerVerifier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PeerVerificationError {
+    #[error("the connected socket address is outside Tailscale's node address ranges")]
+    AddressOutsideTailnet,
     #[error("Tailscale could not verify the connected peer identity")]
     IdentityUnavailable,
     #[error("the connected Tailscale peer does not match the selected node")]
@@ -68,6 +87,8 @@ pub enum PeerVerificationError {
 pub enum MeshTransportError {
     #[error("the mesh request worker limit has been reached")]
     WorkerLimit,
+    #[error("the mesh route hint is outside Tailscale's node address ranges")]
+    InvalidRouteHint,
     #[error("the mesh peer could not be reached")]
     Connect(#[source] io::Error),
     #[error("the mesh socket could not be inspected or configured")]
@@ -86,6 +107,7 @@ pub enum MeshTransportError {
 #[derive(Clone)]
 pub struct MeshTransport {
     verifier: Arc<dyn SocketPeerVerifier>,
+    connector: Arc<dyn MeshSocketConnector>,
     active_requests: Arc<AtomicUsize>,
 }
 
@@ -97,21 +119,39 @@ impl Default for MeshTransport {
 
 impl MeshTransport {
     pub fn with_verifier(verifier: Arc<dyn SocketPeerVerifier>) -> Self {
+        Self::with_components(verifier, Arc::new(TcpSocketConnector))
+    }
+
+    fn with_components(verifier: Arc<dyn SocketPeerVerifier>, connector: Arc<dyn MeshSocketConnector>) -> Self {
         Self {
             verifier,
+            connector,
             active_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Opens one connection to a discovery-provided address hint, verifies the actual connected
-    /// Tailscale peer, and exchanges exactly one node/run-bound read-only request and reply.
+    /// Opens one connection to a discovery-provided Tailscale IP hint on the fixed companion
+    /// port, verifies the actual connected peer, and exchanges exactly one node/run-bound
+    /// read-only request and reply.
     ///
     /// The discovery address is only a route hint. No request bytes are sent until the verifier
     /// accepts the `TcpStream::peer_addr()` identity. The caller must separately ensure that an
     /// authenticated OpenDive pairing and a ScreenRead grant are active.
     pub fn request_read_only(
         &self,
-        address_hint: SocketAddr,
+        address_hint: IpAddr,
+        expected_tailnet_id: &TailnetNodeId,
+        expected_node_id: NodeId,
+        run_id: RunId,
+        payload: ReadOnlyDesktopRequest,
+    ) -> Result<ReplyEnvelope<ReadOnlyDesktopReply>, MeshTransportError> {
+        let address = route_address(address_hint)?;
+        self.exchange(address, expected_tailnet_id, expected_node_id, run_id, payload)
+    }
+
+    fn exchange(
+        &self,
+        address: SocketAddr,
         expected_tailnet_id: &TailnetNodeId,
         expected_node_id: NodeId,
         run_id: RunId,
@@ -120,7 +160,10 @@ impl MeshTransport {
         let _worker = self.try_reserve_worker()?;
         payload.validate()?;
 
-        let mut stream = TcpStream::connect_timeout(&address_hint, CONNECT_TIMEOUT).map_err(MeshTransportError::Connect)?;
+        let mut stream = self
+            .connector
+            .connect_timeout(&address, CONNECT_TIMEOUT)
+            .map_err(MeshTransportError::Connect)?;
 
         // Always verify the actual connected socket. Never pass the discovery hint or a claimed
         // address from a mesh message to the identity verifier.
@@ -160,6 +203,17 @@ impl MeshTransport {
             }
         }
     }
+}
+
+fn route_address(address_hint: IpAddr) -> Result<SocketAddr, MeshTransportError> {
+    if !crate::mesh_discovery::is_tailscale_address(address_hint) {
+        return Err(MeshTransportError::InvalidRouteHint);
+    }
+    let address_hint = match address_hint {
+        IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(address)),
+        address => address,
+    };
+    Ok(SocketAddr::new(address_hint, MESH_COMPANION_PORT))
 }
 
 struct WorkerPermit(Arc<AtomicUsize>);
@@ -226,6 +280,29 @@ mod tests {
         peers: Mutex<Vec<SocketAddr>>,
     }
 
+    struct RecordingConnector {
+        attempts: Mutex<Vec<SocketAddr>>,
+    }
+
+    impl RecordingConnector {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                attempts: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn attempts(&self) -> Vec<SocketAddr> {
+            self.attempts.lock().expect("connector mutex poisoned").clone()
+        }
+    }
+
+    impl MeshSocketConnector for RecordingConnector {
+        fn connect_timeout(&self, address: &SocketAddr, _timeout: Duration) -> io::Result<TcpStream> {
+            self.attempts.lock().expect("connector mutex poisoned").push(*address);
+            Err(io::Error::other("recording connector must not be reached"))
+        }
+    }
+
     impl RecordingVerifier {
         fn accepting(identity: TailnetNodeId) -> Arc<Self> {
             Arc::new(Self {
@@ -279,6 +356,60 @@ mod tests {
     }
 
     #[test]
+    fn route_hints_are_tailnet_only_and_the_companion_port_is_fixed() {
+        let tailnet_ip: IpAddr = "100.89.114.31".parse().expect("valid tailnet IPv4");
+        let address = route_address(tailnet_ip).expect("valid tailnet route");
+        assert_eq!(address, SocketAddr::new(tailnet_ip, MESH_COMPANION_PORT));
+
+        let tailnet_ipv6: IpAddr = "fd7a:115c:a1e0::31".parse().expect("valid tailnet IPv6");
+        assert_eq!(
+            route_address(tailnet_ipv6).expect("valid tailnet IPv6 route"),
+            SocketAddr::new(tailnet_ipv6, MESH_COMPANION_PORT)
+        );
+
+        let mapped_ip: IpAddr = "::ffff:100.89.114.31".parse().expect("valid mapped tailnet IPv4");
+        assert_eq!(route_address(mapped_ip).expect("mapped route"), address);
+        assert!(matches!(
+            route_address("127.0.0.1".parse().expect("loopback")),
+            Err(MeshTransportError::InvalidRouteHint)
+        ));
+        assert!(matches!(
+            route_address("192.168.1.2".parse().expect("LAN address")),
+            Err(MeshTransportError::InvalidRouteHint)
+        ));
+    }
+
+    #[test]
+    fn invalid_route_hint_is_rejected_before_connect_or_peer_verification() {
+        let expected_identity = identity("route-node");
+        let verifier = RecordingVerifier::accepting(expected_identity.clone());
+        let connector = RecordingConnector::new();
+        let transport = MeshTransport::with_components(verifier.clone(), connector.clone());
+
+        let result = transport.request_read_only(
+            "127.0.0.1".parse().expect("loopback"),
+            &expected_identity,
+            node_id(10),
+            run_id(11),
+            ReadOnlyDesktopRequest::ListDisplays,
+        );
+
+        assert!(matches!(result, Err(MeshTransportError::InvalidRouteHint)));
+        assert!(connector.attempts().is_empty(), "invalid routes must not reach the connector");
+        assert!(verifier.peers().is_empty(), "invalid routes must not reach the socket verifier");
+    }
+
+    #[test]
+    fn production_verifier_rejects_non_tailnet_peer_before_invoking_whois() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
+
+        assert_eq!(
+            TailscalePeerVerifier.verify_socket_peer(peer, &identity("unreachable-node")),
+            Err(PeerVerificationError::AddressOutsideTailnet)
+        );
+    }
+
+    #[test]
     fn exchanges_one_read_only_envelope_and_verifies_actual_socket_peer() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
         let address_hint = listener.local_addr().expect("listener address");
@@ -298,7 +429,7 @@ mod tests {
         let expected_node = node_id(1);
         let expected_run = run_id(2);
         let reply = transport
-            .request_read_only(
+            .exchange(
                 address_hint,
                 &expected_identity,
                 expected_node,
@@ -331,7 +462,7 @@ mod tests {
         let expected_identity = identity("expected-node");
         let verifier = RecordingVerifier::rejecting(expected_identity.clone());
         let transport = MeshTransport::with_verifier(verifier.clone());
-        let result = transport.request_read_only(
+        let result = transport.exchange(
             address_hint,
             &expected_identity,
             node_id(3),
@@ -362,7 +493,7 @@ mod tests {
 
         let expected_identity = identity("reply-node");
         let transport = MeshTransport::with_verifier(RecordingVerifier::accepting(expected_identity.clone()));
-        let result = transport.request_read_only(
+        let result = transport.exchange(
             address_hint,
             &expected_identity,
             node_id(5),
