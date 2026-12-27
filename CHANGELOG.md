@@ -3,6 +3,8 @@
 ## 0.1.40 - 2026-12-26
 
 - Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
+- Keep controller-side completion receipts replayable while a node remains paired, and retain a signed companion acknowledgement for receipt recovery if delivery outlasts the ten-minute controller acceptance window.
+- Add strict, versioned pairing messages for the signed two-sided handshake, with the one-time code present only in the companion's locally approved response.
 
 ## 0.1.39 - 2026-12-26
 
