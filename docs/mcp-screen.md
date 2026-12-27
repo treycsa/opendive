@@ -20,6 +20,10 @@ The Windows portable ZIP includes `opendive-mcp.exe` beside `opendive.exe`. The 
 cargo build --offline -p opendive-mcp
 ```
 
+After a source build, run the resulting executable with `--print-config` (for example,
+`target\debug\opendive-mcp.exe --print-config` on Windows) to print the client-specific command and
+arguments for that build.
+
 Add this entry to `%USERPROFILE%\.codex\config.toml`, replacing the command path with the absolute path to the built executable:
 
 ```toml
