@@ -1426,6 +1426,12 @@ impl Panel {
                 self.voice = Voice::Off;
                 self.camera_command_listening = false;
                 self.levels.clear();
+                if self.pending_model_invite.take().is_some() {
+                    self.entries.push(Entry::Note {
+                        text: "Configured model confirmation cancelled because microphone input failed.".into(),
+                        about: None,
+                    });
+                }
                 self.desktop.stop_speaking();
                 self.error = message.clone();
                 self.desktop.speak(&message);
@@ -2635,7 +2641,7 @@ mod listen_in_command_tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use super::{Panel, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, listen_in_command, roundtable_topic};
+    use super::{Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, listen_in_command, roundtable_topic};
     use crate::fakes::FakeDesktop;
 
     #[test]
@@ -2813,5 +2819,22 @@ mod listen_in_command_tests {
         panel.hear(true, "start with configured models");
         assert!(desktop.roundtables.borrow().is_empty());
         assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn microphone_failure_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.progress(Progress::MicrophoneFailed("Input failed.".into()));
+
+        assert!(panel.pending_model_invite.is_none());
+        assert!(panel.entries.iter().any(|entry| matches!(
+            entry,
+            super::Entry::Note { text, .. } if text.contains("microphone input failed")
+        )));
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
     }
 }
