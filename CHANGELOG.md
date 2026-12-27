@@ -3,6 +3,7 @@
 ## 0.1.40 - 2026-12-26
 
 - Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
+- Keep an approved mesh pairing's signed completion receipt replayable until its paired node is revoked, so a delayed socket retry cannot leave the controller and companion in different states.
 
 ## 0.1.39 - 2026-12-26
 
