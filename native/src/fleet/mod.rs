@@ -53,6 +53,11 @@ enum Request {
         session: RoundtableSession,
         grant: String,
     },
+    RoundtableGrantCheck {
+        version: String,
+        session_id: String,
+        grant: String,
+    },
     RoundtableStop {
         version: String,
         session_id: String,
@@ -435,18 +440,30 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals, roundtable: &Arc<
                 return Ok(());
             }
             let owner_id = node.id.as_str().to_owned();
+            let owner = fleet.peers.iter().find(|peer| peer.id == node.id).cloned();
+            let Some(owner) = owner else {
+                send(&mut stream, &State::Failed)?;
+                return Ok(());
+            };
+            if !confirm_grant_at_owner(fleet, &owner, &session.id, &grant) {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            }
             if roundtable.join_remote(&session, &owner_id, &grant).is_err() {
                 send(&mut stream, &State::Busy)?;
                 return Ok(());
             }
-            let owner = fleet.peers.iter().find(|peer| peer.id == node.id).cloned();
-            let Some(owner) = owner else {
-                roundtable.leave_remote(&session.id, &owner_id, &grant);
-                send(&mut stream, &State::Failed)?;
-                return Ok(());
-            };
             send(&mut stream, &State::Running)?;
             start_remote_room(fleet.clone(), owner, session, grant, roundtable.clone());
+        }
+        Request::RoundtableGrantCheck {
+            version,
+            session_id,
+            grant,
+        } => {
+            let valid =
+                version == VERSION && roundtable.is_active(&session_id) && roundtable.has_node_grant(&session_id, node.id.as_str(), &grant);
+            send(&mut stream, &if valid { State::Running } else { State::Declined })?;
         }
         Request::RoundtableStop {
             version,
@@ -562,6 +579,22 @@ fn start_listen_in_on(fleet: &Fleet, node: &Node, session: &RoundtableSession, r
     {
         let _ = read::<State>(&mut stream);
     }
+}
+
+fn confirm_grant_at_owner(fleet: &Fleet, owner: &Node, session_id: &str, grant: &str) -> bool {
+    let Ok(mut stream) = fleet.connect_with_timeout(owner, Duration::from_secs(2)) else {
+        return false;
+    };
+    send(
+        &mut stream,
+        &Request::RoundtableGrantCheck {
+            version: VERSION.to_owned(),
+            session_id: session_id.to_owned(),
+            grant: grant.to_owned(),
+        },
+    )
+    .is_ok()
+        && read::<State>(&mut stream).is_ok_and(|state| state == State::Running)
 }
 
 pub(crate) fn stop_listen_in(session_id: &str, roundtable: &AgentRoundtable) {
