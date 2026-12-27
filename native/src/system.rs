@@ -410,6 +410,7 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
+        crate::fleet::start(&folders.local, signals.clone());
         schedule_local_model_warmup(&folders);
         let remote_audio_allowed = Arc::new(AtomicBool::new(folders.read_voice_preferences().allow_remote_audio));
         let pointer_speed = Arc::new(AtomicU8::new(
@@ -749,6 +750,19 @@ impl Desktop for SystemDesktop {
         );
     }
 
+    fn discover_fleet(&self, request_id: u64) {
+        self.on_a_thread(
+            move |_| Message::FleetOverview {
+                request_id,
+                rows: crate::fleet::overview(),
+            },
+            move |_| Message::FleetOverview {
+                request_id,
+                rows: vec!["Fleet status unavailable.".to_owned()],
+            },
+        );
+    }
+
     fn discover_agent_bus_status(&self, request_id: u64) {
         self.on_a_thread(
             move |_| Message::AgentBusStatus {
@@ -817,6 +831,10 @@ impl Desktop for SystemDesktop {
 
     fn stop(&self) {
         self.ask_to_stop();
+    }
+
+    fn start_muted(&self) -> bool {
+        self.desk.folders.local.join("fleet/start-muted").is_file()
     }
 
     /// Each thing said is written down as soon as the person pauses, and told to the panel: nothing
@@ -982,6 +1000,9 @@ impl Desk {
         if self.stop.asked() {
             return Ok(Some(Ending::Stopped));
         }
+        if let Some(result) = crate::fleet::command(line, session.mode(), &self.stop, &self.signals) {
+            return result.map(Some);
+        }
         let folder = self.folders.local.join("Notes");
         if crate::notes::opens_latest(line) {
             let (ending, message) = crate::notes::open_latest(&folder, session.mode(), |path| open::that_detached(path))?;
@@ -1038,9 +1059,9 @@ impl Desk {
             Some(settings) if settings.provider == Provider::ChatGpt => {
                 Box::new(CodexModel::installed(settings.model).with_stop(self.stop.clone()))
             }
-            Some(settings) if settings.provider == Provider::Ollama => Box::new(
-                OllamaModel::installed(settings.model.unwrap_or_default()).with_vision_mode(settings.vision_mode),
-            ),
+            Some(settings) if settings.provider == Provider::Ollama => {
+                Box::new(OllamaModel::installed(settings.model.unwrap_or_default()).with_vision_mode(settings.vision_mode))
+            }
             saved => {
                 let config = config(saved.as_ref()).map_err(|missing| {
                     log::write(&format!("no goal was started: {}", words::reason(&missing)));
@@ -1080,8 +1101,17 @@ impl Desk {
                     model_turn_started = Some(now);
                     model_first_delta = false;
                 }
-                Event::Timing { turn, wait_ms, capture_ms, controls_ms, model_ms, mouse_moved } => {
-                    log::write(&format!("turn {turn} timing: wait {wait_ms} ms, capture {capture_ms} ms, controls {controls_ms} ms, model {model_ms} ms, mouse moved {mouse_moved}"));
+                Event::Timing {
+                    turn,
+                    wait_ms,
+                    capture_ms,
+                    controls_ms,
+                    model_ms,
+                    mouse_moved,
+                } => {
+                    log::write(&format!(
+                        "turn {turn} timing: wait {wait_ms} ms, capture {capture_ms} ms, controls {controls_ms} ms, model {model_ms} ms, mouse moved {mouse_moved}"
+                    ));
                 }
                 Event::TextDelta(text) if !model_first_delta && !text.trim().is_empty() => {
                     if let Some(started) = model_turn_started {
@@ -1318,18 +1348,14 @@ impl Desk {
                 let remote_audio_allowed = remote_audio_allowed.clone();
                 Ok(Some(Box::new(move |sound, purpose| {
                     let mut local = || {
-                        fallback.get_or_init(|| {
-                            local_writer(fallback_path.clone(), fallback_languages.clone(), fallback_language.clone())
-                        });
+                        fallback.get_or_init(|| local_writer(fallback_path.clone(), fallback_languages.clone(), fallback_language.clone()));
                         fallback.get_mut().and_then(Option::as_mut).map(|writer| writer(sound, purpose))
                     };
                     if purpose == SpeechPurpose::LocalStopOnly {
                         return local().unwrap_or_else(|| Ok(String::new()));
                     }
                     if !remote_audio_allowed.load(Ordering::Acquire) {
-                        return local().unwrap_or_else(|| {
-                            Err("Remote speech is disabled and local Whisper is unavailable.".to_owned())
-                        });
+                        return local().unwrap_or_else(|| Err("Remote speech is disabled and local Whisper is unavailable.".to_owned()));
                     }
                     let started = Instant::now();
                     match model.words(sound) {

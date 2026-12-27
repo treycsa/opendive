@@ -35,6 +35,7 @@ struct BusStatus {
 pub fn status() -> Result<AgentBusStatus, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(1500)))
+        .max_redirects(0)
         .proxy(None)
         .build()
         .into();

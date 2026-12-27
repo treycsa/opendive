@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 pub use crate::agentbus::AgentBusStatus;
 pub use crate::chrome_companion::ChromeCompanionStatus;
 pub use crate::mesh_discovery::DiscoveredPeer as MeshCandidate;
-pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_core::Sound;
+pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
 pub use opendive_model::{Provider, Spent, VisionMode};
@@ -145,7 +145,10 @@ pub enum Opening {
 pub enum Progress {
     /// The screen is being looked at and the model asked. Turns count from 1. `esc`: the Esc key
     /// will stop the run, as another program may hold it.
-    Asking { turn: usize, esc: bool },
+    Asking {
+        turn: usize,
+        esc: bool,
+    },
     /// Provisional text from the model, shown while its answer is still being generated.
     TextDelta(String),
     /// The provisional reply is over; its draft can be removed before the answer is handled.
@@ -163,14 +166,23 @@ pub enum Progress {
     /// A command, carried out or in dry-run only shown.
     Step(Step),
     /// A line the model wrote that could not be carried out.
-    Problem { line: String, message: String },
+    Problem {
+        line: String,
+        message: String,
+    },
     /// The person has taken the mouse. Nothing is done until they have let go of it.
     Waiting,
     /// The next step is risky. It is left until it is approved by this number, or something else
     /// is said, which is a no.
-    Approval { id: u64, question: String },
+    Approval {
+        id: u64,
+        question: String,
+    },
     /// An answer was paid for: what it cost, and everything spent so far.
-    Spent { spent: Spent, total: Spent },
+    Spent {
+        spent: Spent,
+        total: Spent,
+    },
     /// Someone asked the run to stop, with the button or the Esc key. It ends before its next command.
     Stopping,
     /// The open microphone heard something said, which is being written down.
@@ -194,7 +206,10 @@ pub enum Progress {
     /// last told.
     Level(Vec<f32>),
     /// The open microphone has received no sound for five seconds. It stays open for hands-free use.
-    NoSound { callbacks: u64, nonzero_values: u64 },
+    NoSound {
+        callbacks: u64,
+        nonzero_values: u64,
+    },
     /// The microphone has received sound after a no-input warning.
     SoundDetected,
     /// The microphone stream failed after it was opened.
@@ -207,6 +222,13 @@ pub enum Progress {
 /// that happened on the way.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
+    FleetInvite(crate::fleet::Invitation),
+    FleetClosed(opendive_mesh::RunId),
+    FleetTargets(Vec<crate::fleet::Target>),
+    FleetOverview {
+        request_id: u64,
+        rows: Vec<String>,
+    },
     Progress(Progress),
     /// The shortcut or the tray showed the panel.
     Opened(Opening),
@@ -304,6 +326,7 @@ pub trait Desktop {
     fn discover_mesh_candidates(&self, request_id: u64);
     /// Reads only the local AgentBus gateway's health fields. It does not claim or submit tasks.
     fn discover_agent_bus_status(&self, request_id: u64);
+    fn discover_fleet(&self, _request_id: u64) {}
     /// The explicitly selected display, or the primary display by default.
     fn selected_display(&self) -> Option<u32>;
     /// Selects a display and invalidates any picture of the previous display.
@@ -328,6 +351,10 @@ pub trait Desktop {
     /// [`Message::Listened`]: false, and it stays closed, when the voice file must be downloaded
     /// first. Reading the speech model off the disk takes a moment, so the window does not wait.
     fn listen(&self);
+    /// Companion desktops may start muted to avoid responding to the same room.
+    fn start_muted(&self) -> bool {
+        false
+    }
     /// Begins a recording tied to the configured global push-to-talk key.
     fn push_to_talk_down(&self);
     /// Ends a push-to-talk recording and starts transcription.

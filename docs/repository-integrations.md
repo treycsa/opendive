@@ -30,7 +30,7 @@ OpenDive's first MCP slice is a local stdio server with read-only display listin
 
 1. Add local read-only MCP discovery, display listing, and bounded screen capture.
 2. Add a streaming speech provider interface; show provisional words without routing them until the final turn boundary.
-3. Add authenticated node pairing and independent goal sessions with per-node approvals and stop.
+3. [Managed fleet invitations](fleet.md) now support independent requests with local review and per-node stop. Connecting the separate ScreenRead pairing protocol to native screen sharing remains open.
 4. Add visible, permission-gated camera sharing on a paired node.
 5. Validate OpenAI-compatible external server vision and streaming before adding any `llm.asm`-specific configuration.
 

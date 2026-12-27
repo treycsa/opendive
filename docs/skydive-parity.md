@@ -29,8 +29,8 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | On-screen pointer and action captions | Implemented, limited | The overlay marks action locations and shows a short caption. |
 | Arbitrary on-screen text, drawings, and annotations | Missing | The overlay does not yet support model-authored persistent notes, drawing primitives, or annotation clearing. |
 | Custom instructions and persistent agent memory | Partial | User preferences and settings persist. A configurable custom-instructions and task-memory surface is not present. |
-| Camera/live visual context | Missing | There is no camera capture or remote-node video path. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
-| Multi-node control and same-goal fanout | Partial | The local pairing core authenticates the transcript, controller capability grant, and exact companion acknowledgement. No companion listener, live desktop control, same-goal fanout, or camera capture runtime is wired yet. A tailnet peer list alone does not authorize control. |
+| Camera/live visual context | Missing | Existing CCTV desktop feeds have status and a local wall shortcut. Live webcam capture and delivery to agents are unavailable. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
+| Multi-node control and same-goal fanout | Partial | Managed desktops exchange version and feed health over mutually authenticated TLS. One goal can reach multiple enrolled desktops with local review, independent execution and individual or group stop. The separate ScreenRead protocol is still a library. |
 | AgentBus coordination | Partial | Settings can show local gateway health. Native OpenDive does not yet submit or receive AgentBus goals; queue work still needs a versioned adapter and node-bound session policy. |
 
 ## Safety, setup, and platform coverage
@@ -40,8 +40,8 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | Permission prompts and visible capture state | Partial | Mic access, selected display, voice status, and action approvals exist. Screen/camera sharing state and per-agent data recipients need a single explicit session surface. |
 | Microphone stream diagnostics | Implemented, limited | A quiet stream logs the selected input name and format plus aggregate callback and nonzero-sample counts. It never logs audio; the counts can distinguish a silent endpoint from a capture stream that is not delivering frames. |
 | Approval before consequential actions | Implemented, bounded | The existing safety gate asks before sending, deleting, paying, installing, or changing security settings. It is not a separately trained real-time safety stack. |
-| Windows/macOS desktop support | Partial | Local screen, pointer, keyboard, launch, and speech paths exist on both platforms, with Windows-only named-window activation in this slice. Remote Mac camera and fleet interoperability remain unbuilt. |
-| Usage and cost visibility | Partial | Model spending is tracked for supported providers. ElevenLabs TTS character usage and mesh-node activity are not surfaced yet. |
+| Windows/macOS desktop support | Partial | Local screen, pointer, keyboard, launch, and speech paths exist on both platforms, with Windows-only named-window activation in this slice. See [fleet enrollment](fleet.md) for cross-platform requests. Webcam streaming remains separate. |
+| Usage and cost visibility | Partial | Model spending is tracked for supported providers. Fleet requests show per-node progress. ElevenLabs character usage is not surfaced yet. |
 | Agent/model choice | Implemented, bounded | OpenDive supports configured hosted and local model providers. There is no OpenAI Skydive model parity guarantee. |
 
 ## Performance snapshot
