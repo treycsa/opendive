@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechThreshold, Spot, VisionMode};
+use crate::desktop::{
+    Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechSpeed, SpeechThreshold, Spot, VisionMode,
+};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -1016,13 +1018,21 @@ impl PanelView {
         let c = s.c;
         let panel = &self.panel;
         // The microphone: pressed once to say things instead of writing them, and again to stop.
-        let (words, kind) = match panel.voice() {
-            Voice::Off if panel.mute_available() => ("Unmute (M)", Kind::Plain),
-            Voice::Listening if panel.mute_available() => ("Listening · M mutes", Kind::Live),
-            Voice::Writing if panel.mute_available() => ("Writing… · M mutes", Kind::Live),
-            Voice::Off => ("Unmute · M unavailable", Kind::Plain),
-            Voice::Listening => ("Listening · M unavailable", Kind::Live),
-            Voice::Writing => ("Writing… · M unavailable", Kind::Live),
+        let (words, kind) = if panel.listen_in_active() {
+            match panel.voice() {
+                Voice::Off => ("Mic off", Kind::Plain),
+                Voice::Listening => ("Listening", Kind::Live),
+                Voice::Writing => ("Writing…", Kind::Live),
+            }
+        } else {
+            match panel.voice() {
+                Voice::Off if panel.mute_available() => ("Unmute (M)", Kind::Plain),
+                Voice::Listening if panel.mute_available() => ("Listening · M mutes", Kind::Live),
+                Voice::Writing if panel.mute_available() => ("Writing… · M mutes", Kind::Live),
+                Voice::Off => ("Unmute · M unavailable", Kind::Plain),
+                Voice::Listening => ("Listening · M unavailable", Kind::Live),
+                Voice::Writing => ("Writing… · M unavailable", Kind::Live),
+            }
         };
         let talk = icon_button("talk", words, IconName::Mic, kind, true, s, self.handle("talk", cx).as_ref())
             .aria_keyshortcuts(if panel.mute_available() {
@@ -1030,7 +1040,7 @@ impl PanelView {
             } else {
                 "Control+Space"
             })
-            .aria_description("M toggles microphone mute while the OpenDive panel is focused and no text field is active. M remains typeable in the goal and settings fields.")
+            .aria_description("This button toggles microphone input. M mutes live Listen-in audio while Listen In is active; otherwise M toggles microphone input. M remains typeable in text fields.")
             .on_click(self.on(cx, Panel::press_talk));
         let modes = [(Mode::DryRun, "Dry-run"), (Mode::Drive, "Drive")];
         let focus = (0..modes.len()).map(|index| self.handle(format!("mode-{index}"), cx)).collect();
@@ -1045,6 +1055,20 @@ impl PanelView {
         } else {
             link("model", "Add a model", s, self.handle("model", cx).as_ref())
         };
+        let listen_in = quiet_button(
+            "listen-in",
+            if !panel.listen_in_active() {
+                "Listen in"
+            } else if panel.listen_in_muted() {
+                "Audio muted"
+            } else {
+                "Live updates"
+            },
+            s,
+            self.handle("listen-in", cx).as_ref(),
+        )
+        .aria_description("Starts or stops spoken updates from active OpenDive agent runs. While active, press M to mute or resume audio, or say stop listen-in.")
+        .on_click(self.on(cx, Panel::toggle_listen_in));
         let model = if panel.model_locked() {
             model.opacity(0.5)
         } else {
@@ -1056,6 +1080,7 @@ impl PanelView {
             .gap(px(6.))
             .child(mode)
             .child(div().flex_1().min_w_0().flex().justify_end().child(model))
+            .child(listen_in)
             .child(talk);
         if let Some(can_stop) = panel.stop_button() {
             let stop = icon_button(
@@ -1507,6 +1532,30 @@ impl PanelView {
                 })
                 .collect(),
         );
+        let speed_options = [
+            (SpeechSpeed::Normal, "1×"),
+            (SpeechSpeed::Fast, "1.5×"),
+            (SpeechSpeed::Double, "2×"),
+        ];
+        let speed = segmented(
+            "speech-speed",
+            "Spoken playback speed",
+            &speed_options,
+            settings.voice_preferences.speech_speed,
+            true,
+            160.,
+            s,
+            (0..speed_options.len())
+                .map(|index| self.handle(format!("speech-speed-{index}"), cx))
+                .collect(),
+            speed_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_speech_speed(value))
+                })
+                .collect(),
+        );
         card = card
             .child(rule(s))
             .child(controls::row("Voice activity", Some("Applies next time you open Talk.".into()), s))
@@ -1518,7 +1567,14 @@ impl PanelView {
                 "Remote microphone use",
                 Some("Local only keeps transcription on this computer. Allow remote sends speech to the selected provider and may use paid API calls.".into()),
                 s,
-            ).child(remote_audio));
+            ).child(remote_audio))
+            .child(rule(s))
+            .child(controls::row(
+                "Speech speed",
+                Some("Applies to spoken replies and live Listen-in updates.".into()),
+                s,
+            )
+            .child(speed));
         if !settings.voice_preferences_problem.is_empty() {
             card = card.child(
                 div()

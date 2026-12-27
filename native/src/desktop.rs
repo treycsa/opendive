@@ -48,6 +48,29 @@ pub struct VoicePreferences {
     /// Explicit permission to send microphone audio or transcripts to a remote speech service.
     /// False keeps transcription on this computer and never sends the raw phrase to Realtime.
     pub allow_remote_audio: bool,
+    /// Playback speed for spoken replies and live agent updates.
+    pub speech_speed: SpeechSpeed,
+}
+
+/// The rate used for spoken feedback. The fastest setting is useful for listening to frequent
+/// updates without making the audio queue grow faster than it can play.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeechSpeed {
+    #[default]
+    Normal,
+    Fast,
+    Double,
+}
+
+impl SpeechSpeed {
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Fast => 1.5,
+            Self::Double => 2.0,
+        }
+    }
 }
 
 /// The setup saved in the app. The key itself never comes back: only how it ends, or nothing for
@@ -198,6 +221,12 @@ pub enum Progress {
     /// A local-only cancellation recognized while speech output was playing.
     VoiceStop,
     LocalNote(String),
+    /// A short update from an actual OpenDive agent session. Identity is the enrolled desktop name
+    /// for a remote fleet member or the selected model label for the local run.
+    AgentUpdate {
+        identity: String,
+        text: String,
+    },
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.
@@ -388,6 +417,11 @@ pub trait Desktop {
     fn stop_listening(&self);
     /// Speaks a completed response with ElevenLabs when configured, or the computer's speech engine.
     fn speak(&self, _text: &str) {}
+    /// Speaks at a selected rate. Implementations that do not support rate control keep normal
+    /// speech behavior.
+    fn speak_at_speed(&self, text: &str, _speed: SpeechSpeed) {
+        self.speak(text);
+    }
     /// Stops any current spoken response.
     fn stop_speaking(&self) {}
     /// Opens the folder the log is in.

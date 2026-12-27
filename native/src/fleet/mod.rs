@@ -568,11 +568,10 @@ fn task(f: &Fleet, node: &Node, goal: &str, stop: &Stop, individual: &Stop, sign
         }
         if last != Some(state) {
             last = Some(state);
-            signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(format!(
-                "{} · {}",
-                node.name,
-                state.label()
-            )))));
+            signals.send(Signal::Panel(Message::Progress(Progress::AgentUpdate {
+                identity: node.name.clone(),
+                text: state.label().to_owned(),
+            })));
         }
         let keep = !stop.asked() && !individual.asked() && began.elapsed() < LIMIT;
         send(&mut stream, &keep)?;
@@ -594,11 +593,10 @@ fn open_wall_on(f: &Fleet, node: &Node, stop: &Stop, individual: &Stop, signals:
         }
         if last != Some(state) {
             last = Some(state);
-            signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(format!(
-                "{} · CCTV wall · {}",
-                node.name,
-                state.label()
-            )))));
+            signals.send(Signal::Panel(Message::Progress(Progress::AgentUpdate {
+                identity: node.name.clone(),
+                text: format!("CCTV wall · {}", state.label()),
+            })));
         }
         let keep = !stop.asked() && !individual.asked() && began.elapsed() < LIMIT;
         send(&mut stream, &keep)?;
@@ -698,6 +696,7 @@ fn select<'a>(f: &'a Fleet, selector: &str) -> Result<Vec<&'a Node>, String> {
 pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) -> Option<Result<Ending, String>> {
     let action = parse(line)?;
     let note = |text: String| signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(text))));
+    let update = |identity: String, text: String| signals.send(Signal::Panel(Message::Progress(Progress::AgentUpdate { identity, text })));
     Some((|| {
         let summary = match action {
             Action::Wall => {
@@ -731,7 +730,7 @@ pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) ->
                         .map(|(node, target)| {
                             scope.spawn(move || {
                                 let state = open_wall_on(f, node, stop, &target.stop, signals).unwrap_or(State::Failed);
-                                note(format!("{} · {}", node.name, state.label()));
+                                update(node.name.clone(), format!("CCTV wall · {}", state.label()));
                                 state
                             })
                         })
@@ -812,7 +811,7 @@ pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) ->
                             s.spawn(move || {
                                 let status = task(f, node, goal, stop, &target.stop, signals)
                                     .map_or("connection unavailable · check that desktop", State::label);
-                                note(format!("{} · {status}", node.name));
+                                update(node.name.clone(), status.to_owned());
                                 status
                             })
                         })

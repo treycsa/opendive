@@ -9,7 +9,7 @@ use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
 use crate::cursor_speed::CursorSpeedSetting;
 use crate::desktop::{
-    Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
+    Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechSpeed, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
 use crate::microphone::MicrophoneSetting;
 use crate::model_settings::{Done, ModelSettings};
@@ -305,6 +305,10 @@ pub struct Panel {
     camera: Option<crate::fleet::CameraSession>,
     fleet_request: u64,
     fleet_checking: bool,
+    /// Live, user-started audio for updates emitted by actual OpenDive runs.
+    listen_in_active: bool,
+    /// Pauses live update audio without ending an active fleet or desktop run.
+    listen_in_muted: bool,
 }
 
 impl Panel {
@@ -375,6 +379,8 @@ impl Panel {
             camera: None,
             fleet_request: 0,
             fleet_checking: false,
+            listen_in_active: false,
+            listen_in_muted: false,
         }
     }
 
@@ -671,6 +677,55 @@ impl Panel {
         self.save_voice_preferences(settings);
     }
 
+    pub fn set_speech_speed(&mut self, value: SpeechSpeed) {
+        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
+            return;
+        };
+        settings.speech_speed = value;
+        self.save_voice_preferences(settings);
+    }
+
+    pub fn listen_in_active(&self) -> bool {
+        self.listen_in_active
+    }
+
+    pub fn listen_in_muted(&self) -> bool {
+        self.listen_in_muted
+    }
+
+    pub fn toggle_listen_in(&mut self) {
+        if self.listen_in_active {
+            self.listen_in_active = false;
+            self.listen_in_muted = false;
+            self.desktop.stop_speaking();
+            self.entries.push(Entry::Note {
+                text: "Listen-in stopped.".into(),
+                about: None,
+            });
+            return;
+        }
+
+        self.listen_in_active = true;
+        self.listen_in_muted = false;
+        let speed = self.desktop.voice_preferences().speech_speed;
+        self.desktop.speak_at_speed(
+            "Listen-in is on. I will read live updates from OpenDive runs. Press M to mute, or say stop listen-in.",
+            speed,
+        );
+        self.entries.push(Entry::Note {
+            text: "Listen-in on · live OpenDive updates".into(),
+            about: None,
+        });
+    }
+
+    fn speak_live_update(&self, identity: &str, text: &str) {
+        if !self.listen_in_active || self.listen_in_muted {
+            return;
+        }
+        let update = format!("{identity}: {text}");
+        self.desktop.speak_at_speed(&update, self.desktop.voice_preferences().speech_speed);
+    }
+
     fn save_voice_preferences(&mut self, settings: VoicePreferences) {
         let result = self.desktop.save_voice_preferences(settings);
         if let Some(view) = self.settings_mut() {
@@ -943,6 +998,9 @@ impl Panel {
                         self.line.clear();
                     }
                 }
+                if self.listen_in_active {
+                    self.speak_live_update(&format!("OpenDive ({})", self.model), &format!("working on turn {turn}"));
+                }
                 self.working = true;
                 self.asking = true;
                 self.waiting = false;
@@ -953,6 +1011,7 @@ impl Panel {
             Progress::Step(step) => {
                 self.asking = false;
                 let spot = step.spot;
+                let live_update = (!is_spoken(&step.command)).then(|| step_title(&step.command));
                 if let Command::Ask { .. } = step.command {
                     // In dry-run the question is only shown: nothing waits for an answer.
                     self.asked = step.performed;
@@ -960,6 +1019,9 @@ impl Panel {
                     return;
                 }
                 self.entries.push(Entry::Step(step));
+                if let Some(text) = live_update {
+                    self.speak_live_update(&format!("OpenDive ({})", self.model), &text);
+                }
                 if let Some(spot) = spot {
                     self.last_spot = Some(spot);
                     self.aim = Some(spot);
@@ -1014,6 +1076,13 @@ impl Panel {
                 self.hear_audio(open, &words, Some(audio));
             }
             Progress::LocalNote(text) => self.entries.push(Entry::Note { text, about: None }),
+            Progress::AgentUpdate { identity, text } => {
+                self.speak_live_update(&identity, &text);
+                self.entries.push(Entry::Note {
+                    text: format!("{identity} · {text}"),
+                    about: None,
+                });
+            }
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {
                     self.desktop.stop_speaking();
@@ -1144,6 +1213,43 @@ impl Panel {
                     .speak("Camera sharing is active. Say stop camera to end it, or press M to mute.");
             }
             return;
+        }
+        match spoken_command(words).as_str() {
+            "listen in" | "start listen in" | "start agent listen in" => {
+                if !self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                return;
+            }
+            "stop listen in" | "end listen in" | "stop agent listen in" => {
+                if self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                return;
+            }
+            "mute listen in" | "mute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = true;
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in muted. Say “unmute listen-in” to resume.".into(),
+                        about: None,
+                    });
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                return;
+            }
+            "unmute listen in" | "unmute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = false;
+                    self.speak_live_update("OpenDive", "listen-in audio resumed");
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                return;
+            }
+            _ => {}
         }
         if self.camera.is_some()
             && matches!(
@@ -1685,11 +1791,29 @@ impl Panel {
         if !self.pages.is_empty() || matches!(self.offer, Some(Offer::Fetching(_))) {
             return;
         }
-        self.toggle_mute();
+        self.toggle_microphone();
     }
 
-    /// Toggles hands-free listening from the panel-scoped M shortcut.
+    /// M mutes live agent audio while Listen In is active. Otherwise it toggles the microphone.
     pub fn toggle_mute(&mut self) {
+        if self.listen_in_active {
+            self.listen_in_muted = !self.listen_in_muted;
+            self.desktop.stop_speaking();
+            if !self.listen_in_muted {
+                self.speak_live_update("OpenDive", "listen-in audio resumed");
+            } else {
+                self.entries.push(Entry::Note {
+                    text: "Listen-in muted. Press M to resume.".into(),
+                    about: None,
+                });
+            }
+            return;
+        }
+        self.toggle_microphone();
+    }
+
+    /// Opens or closes the microphone from its button, independent of Listen In playback.
+    fn toggle_microphone(&mut self) {
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         self.desktop.stop_speaking();
