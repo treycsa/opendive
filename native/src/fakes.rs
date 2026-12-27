@@ -103,6 +103,8 @@ pub struct FakeDesktop {
     /// The setup saved in the app, and the key that goes with it.
     pub saved: RefCell<Option<Saved>>,
     pub voice_preferences: RefCell<VoicePreferences>,
+    /// Controller identities this test desktop will auto-approve for camera previews.
+    pub camera_auto_approvals: RefCell<Vec<String>>,
     pub saved_key: RefCell<String>,
     /// What Codex says of itself. Nothing while it has not answered: then it never does.
     pub codex: RefCell<Option<CodexState>>,
@@ -152,6 +154,7 @@ impl Default for FakeDesktop {
             refusal: RefCell::default(),
             saved: RefCell::default(),
             voice_preferences: RefCell::default(),
+            camera_auto_approvals: RefCell::default(),
             saved_key: RefCell::default(),
             codex: RefCell::new(Some(CodexState::Missing)),
             ollama: RefCell::new(OllamaState::Missing),
@@ -340,6 +343,37 @@ impl Desktop for FakeDesktop {
     fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
         self.request("saveVoicePreferences");
         *self.voice_preferences.borrow_mut() = settings;
+        Ok(())
+    }
+
+    fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        self.camera_auto_approvals.borrow().iter().any(|saved| saved == controller_id)
+    }
+
+    fn camera_auto_approval_count(&self) -> usize {
+        self.camera_auto_approvals.borrow().len()
+    }
+
+    fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        self.request("rememberCameraController");
+        let refusal = self.no_saving.borrow().clone();
+        if !refusal.is_empty() {
+            return Err(refusal);
+        }
+        let mut saved = self.camera_auto_approvals.borrow_mut();
+        if !saved.iter().any(|current| current == controller_id) {
+            saved.push(controller_id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        self.request("clearCameraApprovals");
+        let refusal = self.no_saving.borrow().clone();
+        if !refusal.is_empty() {
+            return Err(refusal);
+        }
+        self.camera_auto_approvals.borrow_mut().clear();
         Ok(())
     }
 

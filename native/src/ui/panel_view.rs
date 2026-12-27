@@ -1712,8 +1712,38 @@ impl PanelView {
                 card = card.child(controls::row("Local CCTV", Some("Opens in your browser".into()), s).child(wall));
             }
         }
+        let camera_approval_count = settings.camera_auto_approval_count;
+        let camera_approval_summary = match camera_approval_count {
+            0 => "No controllers remembered · previews ask first".to_owned(),
+            1 => "One enrolled controller remembered · previews start automatically".to_owned(),
+            count => format!("{count} enrolled controllers remembered · previews start automatically"),
+        };
+        let camera_approval_row = controls::row("Camera auto-approval", Some(camera_approval_summary.into()), s);
+        let camera_approval_row = if camera_approval_count > 0 {
+            camera_approval_row.child(
+                push_button(
+                    "forget-camera-approvals",
+                    "Forget saved approvals",
+                    Kind::Plain,
+                    true,
+                    s,
+                    self.handle("forget-camera-approvals", cx).as_ref(),
+                )
+                .on_click(self.on(cx, Panel::forget_camera_approvals)),
+            )
+        } else {
+            camera_approval_row
+        };
+        card = card
+            .child(rule(s))
+            .child(camera_approval_row)
+            .child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+                "Only the exact enrolled controller identity is remembered. Say “always allow camera” during its request to save it, or forget saved approvals here. macOS still controls camera permission.",
+                c.secondary,
+                s,
+            )));
         card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
-            "Say “Ask the fleet to…” for separate desktop goals. Say “Open camera preview on a Mac name” for a private preview here; that Mac must allow it. Say “stop camera” anytime. Camera frames are not sent to models yet.",
+            "Say “Ask the fleet to…” for separate desktop goals. Say “Open camera preview on a Mac name” for a private preview here; that Mac must have camera permission. Say “stop camera” anytime. Camera frames are not sent to models yet.",
             c.secondary,s)));
         let discovering_peers = settings.mesh_request_id.is_some();
         let refresh_peers = push_button(

@@ -966,7 +966,12 @@ mod tests {
         while let Some(message) = desktop.next_message() {
             panel.receive(message);
         }
-        let invite = CameraInvite::new(RunId::from_bytes([9; 16]), "windows-controller".into(), "rj-macbook-air".into());
+        let invite = CameraInvite::new(
+            RunId::from_bytes([9; 16]),
+            "windows-controller".into(),
+            "windows-controller-id".into(),
+            "rj-macbook-air".into(),
+        );
         panel.receive(Message::CameraInvite(invite.clone()));
         panel.receive(Message::Progress(Progress::Heard("yes".into())));
         assert_eq!(invite.state(), State::Review);
@@ -992,7 +997,12 @@ mod tests {
         }
         assert!(desktop.sent("listen").is_empty());
 
-        let invite = CameraInvite::new(RunId::from_bytes([10; 16]), "controller".into(), "air".into());
+        let invite = CameraInvite::new(
+            RunId::from_bytes([10; 16]),
+            "controller".into(),
+            "controller-id".into(),
+            "air".into(),
+        );
         panel.receive(Message::CameraInvite(invite.clone()));
         while let Some(message) = desktop.next_message() {
             panel.receive(message);
@@ -1016,6 +1026,106 @@ mod tests {
             state: State::Stopped,
         });
         assert!(panel.camera().is_none());
+    }
+
+    #[test]
+    fn camera_auto_approval_is_scoped_to_one_controller_and_can_be_revoked_by_voice() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        let mut panel = crate::panel::Panel::new(desktop.clone(), true);
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+
+        let approved = CameraInvite::new(
+            RunId::from_bytes([11; 16]),
+            "teespc".into(),
+            "controller-node-id".into(),
+            "rj-macbook-air".into(),
+        );
+        panel.receive(Message::CameraInvite(approved.clone()));
+        panel.receive(Message::Progress(Progress::Heard("always allow camera".into())));
+        assert_eq!(approved.state(), State::Running);
+        assert_eq!(&*desktop.camera_auto_approvals.borrow(), &["controller-node-id"]);
+
+        panel.receive(Message::CameraEnded {
+            id: approved.id,
+            state: State::Stopped,
+        });
+        let other_controller = CameraInvite::new(
+            RunId::from_bytes([12; 16]),
+            "other-desktop".into(),
+            "other-controller-id".into(),
+            "rj-macbook-air".into(),
+        );
+        panel.receive(Message::CameraInvite(other_controller.clone()));
+        assert_eq!(other_controller.state(), State::Review);
+        panel.receive(Message::Progress(Progress::Heard("decline camera".into())));
+        assert_eq!(other_controller.state(), State::Declined);
+
+        let next_from_approved = CameraInvite::new(
+            RunId::from_bytes([13; 16]),
+            "teespc".into(),
+            "controller-node-id".into(),
+            "rj-macbook-air".into(),
+        );
+        panel.receive(Message::CameraInvite(next_from_approved.clone()));
+        assert_eq!(next_from_approved.state(), State::Running);
+        panel.receive(Message::Progress(Progress::Heard("forget camera approvals".into())));
+        assert!(next_from_approved.session.stop_requested());
+        assert!(desktop.camera_auto_approvals.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_camera_invite_does_not_create_a_saved_auto_approval() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        let mut panel = crate::panel::Panel::new(desktop.clone(), true);
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+
+        let stale = CameraInvite::new(
+            RunId::from_bytes([14; 16]),
+            "teespc".into(),
+            "controller-node-id".into(),
+            "rj-macbook-air".into(),
+        );
+        assert!(stale.decide(false));
+        panel.receive(Message::CameraInvite(stale.clone()));
+        panel.receive(Message::Progress(Progress::Heard("always allow camera".into())));
+
+        assert_eq!(stale.state(), State::Declined);
+        assert!(panel.camera().is_none());
+        assert!(desktop.camera_auto_approvals.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_camera_auto_approval_save_keeps_only_the_current_preview_running() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        desktop.no_saving.replace("settings unavailable".into());
+        let mut panel = crate::panel::Panel::new(desktop.clone(), true);
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+
+        let invite = CameraInvite::new(
+            RunId::from_bytes([15; 16]),
+            "teespc".into(),
+            "controller-node-id".into(),
+            "rj-macbook-air".into(),
+        );
+        panel.receive(Message::CameraInvite(invite.clone()));
+        panel.receive(Message::Progress(Progress::Heard("always allow camera".into())));
+
+        assert_eq!(invite.state(), State::Running);
+        assert_eq!(panel.camera().map(|session| session.id), Some(invite.id));
+        assert!(desktop.camera_auto_approvals.borrow().is_empty());
+        assert!(
+            desktop
+                .spoken
+                .borrow()
+                .iter()
+                .any(|line| line.contains("preview is running for this request"))
+        );
     }
 
     #[test]
