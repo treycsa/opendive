@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -600,7 +600,7 @@ pub struct SystemDesktop {
     keys: Keys,
     speaking: Arc<Mutex<Option<Speaking>>>,
     speaking_active: Arc<Playback>,
-    speech_completed: Arc<AtomicU64>,
+    speech_completion: Arc<Mutex<Option<(u64, Instant)>>>,
     listen_in_speech: ListenInSpeechQueue,
     roundtable: Arc<AgentRoundtable>,
     roundtable_feed_stop: Arc<AtomicBool>,
@@ -640,7 +640,7 @@ impl SystemDesktop {
         });
         let speaking = Arc::new(Mutex::new(None));
         let speaking_active = Arc::new(Playback::default());
-        let speech_completed = Arc::new(AtomicU64::default());
+        let speech_completion = Arc::new(Mutex::new(None));
         let listen_in_speech = ListenInSpeechQueue::default();
         start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
         let roundtable_feed_stop = Arc::new(AtomicBool::default());
@@ -671,7 +671,7 @@ impl SystemDesktop {
             keys,
             speaking,
             speaking_active,
-            speech_completed,
+            speech_completion,
             listen_in_speech,
             roundtable,
             roundtable_feed_stop,
@@ -697,7 +697,7 @@ impl SystemDesktop {
                 *locked(&self.speaking) = Some(speech);
                 let speaking = self.speaking.clone();
                 let speaking_active = self.speaking_active.clone();
-                let speech_completed = self.speech_completed.clone();
+                let speech_completion = self.speech_completion.clone();
                 thread::spawn(move || {
                     let mut fallback_logged = false;
                     let mut playback_started = false;
@@ -719,7 +719,7 @@ impl SystemDesktop {
                             let completed_naturally = speech.completed();
                             current.take();
                             if track_completion && completed_naturally {
-                                speech_completed.store(id, Ordering::Release);
+                                *locked(&speech_completion) = Some((id, Instant::now()));
                             }
                             speaking_active.set(false);
                             return;
@@ -1215,8 +1215,11 @@ impl Desktop for SystemDesktop {
         self.start_speech(text, speed, true)
     }
 
-    fn speech_completed(&self, ticket: u64) -> bool {
-        self.speech_completed.load(Ordering::Acquire) == ticket
+    fn speech_completed_at(&self, ticket: u64) -> Option<Instant> {
+        locked(&self.speech_completion)
+            .as_ref()
+            .filter(|(completed_ticket, _)| *completed_ticket == ticket)
+            .map(|(_, finished_at)| *finished_at)
     }
 
     fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {

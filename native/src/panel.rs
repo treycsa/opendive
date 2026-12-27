@@ -1501,7 +1501,7 @@ impl Panel {
             pending.expires_at,
         );
         let now = Instant::now();
-        let finished_at = known_finished_at.or_else(|| speech_ticket.filter(|ticket| self.desktop.speech_completed(*ticket)).map(|_| now));
+        let finished_at = known_finished_at.or_else(|| speech_ticket.and_then(|ticket| self.desktop.speech_completed_at(ticket)));
         if known_finished_at.is_none()
             && finished_at.is_some()
             && let Some(pending) = self.pending_model_invite.as_mut()
@@ -2771,6 +2771,17 @@ mod listen_in_command_tests {
         if let Some(pending) = panel.pending_model_invite.as_mut() {
             pending.expires_at = Instant::now() - Duration::from_secs(1);
         }
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn spoken_consent_expires_thirty_seconds_after_playback_completion() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finish_time.set(Some(Instant::now() - Duration::from_secs(31)));
         panel.hear(true, "start with configured models");
         assert!(desktop.roundtables.borrow().is_empty());
         assert!(panel.pending_model_invite.is_none());

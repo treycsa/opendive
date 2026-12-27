@@ -6,6 +6,7 @@
 //! never waits, and a test can tell it exactly what happened in exactly that order.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -440,9 +441,9 @@ pub trait Desktop {
         self.speak_at_speed(text, speed);
         None
     }
-    /// Whether a tracked disclosure finished playing on this computer.
-    fn speech_completed(&self, _ticket: u64) -> bool {
-        false
+    /// When a tracked disclosure finished playing on this computer. Cancelled and failed speech has none.
+    fn speech_completed_at(&self, _ticket: u64) -> Option<Instant> {
+        None
     }
     /// Queues a short Listen In progress update without interrupting an utterance already playing.
     fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
