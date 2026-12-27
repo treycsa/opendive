@@ -110,7 +110,7 @@ impl SystemCamera {
             return Err("Camera startup was cancelled.".to_owned());
         }
 
-        let requested = RequestedFormat::<RgbFormat>::new(RequestedFormatType::Closest(CameraFormat::new_from(
+        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(CameraFormat::new_from(
             MAX_WIDTH,
             MAX_HEIGHT,
             FrameFormat::MJPEG,
