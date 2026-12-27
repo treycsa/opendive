@@ -2024,6 +2024,8 @@ pub enum PairingError {
     SelfPairing,
     #[error("pairing code was already verified")]
     AlreadyVerified,
+    #[error("pairing completion was already recorded with a different acknowledgement")]
+    CompletionAcknowledgementMismatch,
     #[error("pairing offer has no verified peer awaiting approval")]
     NotAwaitingApproval,
     #[error("the peer is already paired")]
@@ -2293,20 +2295,6 @@ impl PairingManager {
         Ok(grant)
     }
 
-    /// Legacy controller-only completion. The companion cannot enter `Paired` from this method
-    /// because it does not return the final controller receipt; use
-    /// [`Self::acknowledge_grant_with_receipt`] for a complete two-sided handshake.
-    #[deprecated(note = "Use acknowledge_grant_with_receipt for a complete two-sided handshake.")]
-    pub fn acknowledge_grant(
-        &mut self,
-        offer_id: PairingId,
-        acknowledgement: PairingSignature,
-        now: Instant,
-    ) -> Result<PairedNode, PairingError> {
-        self.acknowledge_grant_with_receipt(offer_id, acknowledgement, now)
-            .map(|(paired, _receipt)| paired)
-    }
-
     /// Verifies the companion's exact grant acknowledgement, records the paired node, and returns
     /// a controller-signed receipt. Repeating this call with the same offer and acknowledgement
     /// replays the same receipt until the original offer deadline, so a lost socket write can be
@@ -2323,7 +2311,7 @@ impl PairingManager {
                 return Err(PairingError::Expired);
             }
             if acknowledgement != completed.acknowledgement {
-                return Err(PairingError::AlreadyVerified);
+                return Err(PairingError::CompletionAcknowledgementMismatch);
             }
             return Ok((completed.paired.clone(), completed.receipt.clone()));
         }
@@ -2565,6 +2553,14 @@ mod pairing_grant_tests {
             .expect("a lost completion receipt can be replayed");
         assert_eq!(replayed_pair, paired);
         assert_eq!(replayed_receipt, receipt);
+        let different_acknowledgement = PairingSignature {
+            role: PairingRole::Companion,
+            signature: vec![0; 64],
+        };
+        assert_eq!(
+            manager.acknowledge_grant_with_receipt(offer.id, different_acknowledgement, now),
+            Err(PairingError::CompletionAcknowledgementMismatch)
+        );
     }
 
     #[test]
