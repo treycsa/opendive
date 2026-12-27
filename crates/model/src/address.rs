@@ -36,6 +36,18 @@ pub(crate) fn is_local(address: &str) -> bool {
     Url::parse(address).is_ok_and(|url| on_this_computer(&url))
 }
 
+/// Whether `address` names a literal loopback IP, written as numbers: `127.0.0.1`, `::1` and
+/// their kin. A host name never counts, not even `localhost`: a name can be made to point
+/// elsewhere, and an address written as numbers cannot. What must never leave this computer
+/// is checked with this, not with [`is_local`].
+pub(crate) fn is_literal_loopback(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|url| match url.host() {
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
+        _ => false,
+    })
+}
+
 fn on_this_computer(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => name == "localhost",
