@@ -561,13 +561,26 @@ impl PanelView {
                     panel.decline_camera();
                 }
             }));
+            let always = push_button(
+                "camera-always-allow",
+                "Always allow this controller",
+                Kind::Plain,
+                true,
+                s,
+                self.handle("camera-always-allow", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_camera() == Some(id) {
+                    panel.always_allow_camera();
+                }
+            }));
             body = body
                 .child(controls::note(
-                    "Review the named source and recipient. Say “Allow camera” or “Decline camera”.",
+                    "Review the named source and recipient. Allow camera starts one preview. Always allow this controller remembers this exact enrolled controller on this Mac. Say “allow camera”, “always allow camera”, or “decline camera”.",
                     s.c.secondary,
                     s,
                 ))
-                .child(div().flex().gap(px(8.)).child(decline).child(allow));
+                .child(div().flex().flex_wrap().gap(px(8.)).child(decline).child(allow).child(always));
         }
         if self.panel.camera().is_some() {
             body = body.child(self.camera_preview());
@@ -1738,7 +1751,7 @@ impl PanelView {
             .child(rule(s))
             .child(camera_approval_row)
             .child(div().px(px(12.)).pb(px(10.)).child(controls::note(
-                "Only the exact enrolled controller identity is remembered. Say “always allow camera” during its request to save it, or forget saved approvals here. macOS still controls camera permission.",
+            "Only the exact enrolled controller identity is remembered. Choose “Always allow this controller” or say “always allow camera” during its request. Forget saved approvals here. macOS still controls camera permission.",
                 c.secondary,
                 s,
             )));
