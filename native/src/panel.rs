@@ -86,8 +86,24 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
     [
         "have all agents debate about ",
         "let all agents debate about ",
+        "have all agents and subagents debate about ",
+        "let all agents and subagents debate about ",
         "have all ais and subagents debate about ",
         "let all ais and subagents debate about ",
+        "have all agents talk to each other about ",
+        "let all agents talk to each other about ",
+        "have all ais and subagents talk to each other about ",
+        "let all ais and subagents talk to each other about ",
+        "have all agents discuss ",
+        "let all agents discuss ",
+        "have all ais and subagents discuss ",
+        "let all ais and subagents discuss ",
+        "have all agents argue about ",
+        "let all agents argue about ",
+        "have all ais and subagents argue about ",
+        "let all ais and subagents argue about ",
+        "start a live conversation between all agents about ",
+        "start a live conversation between all ais and subagents about ",
         "start a live agent debate about ",
         "start agent debate about ",
         "start debate about ",
@@ -2448,13 +2464,58 @@ mod listen_in_command_tests {
 
     #[test]
     fn natural_all_agent_debate_phrases_keep_the_topic_and_two_times_speed() {
-        for prefix in ["Have all agents debate about ", "Let all AIs and subagents debate about "] {
-            let phrase = format!("{prefix}how to reduce OpenDive voice latency at 2x speed");
+        for phrase in [
+            "Have all agents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Start a live conversation between all agents about how to reduce OpenDive voice latency at 2x speed",
+            "Start a live conversation between all AIs and subagents about how to reduce OpenDive voice latency at 2x speed",
+        ] {
             assert_eq!(
-                roundtable_topic(&phrase),
+                roundtable_topic(phrase),
                 Some(("how to reduce OpenDive voice latency", Some(2), Some(SpeechSpeed::Double))),
                 "not recognized: {phrase}"
             );
         }
+    }
+
+    #[test]
+    fn natural_agent_discussion_phrase_keeps_the_requested_reply_limit() {
+        let phrase = "Have all AIs and subagents talk to each other about faster public review loops for six rounds at 2x speed";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("faster public review loops", Some(6), Some(SpeechSpeed::Double)))
+        );
+    }
+
+    #[test]
+    fn documented_agent_discussion_phrases_and_invalid_reply_limit_are_handled() {
+        assert_eq!(
+            roundtable_topic("Let all agents discuss OpenDive parity at 2x"),
+            Some(("OpenDive parity", Some(2), Some(SpeechSpeed::Double)))
+        );
+        assert_eq!(
+            roundtable_topic("Start agent debate about OpenDive parity for six rounds at 2x speed"),
+            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double)))
+        );
+        assert_eq!(
+            roundtable_topic("Have all agents discuss OpenDive parity for seven rounds"),
+            Some(("OpenDive parity", None, None))
+        );
     }
 }
