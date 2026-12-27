@@ -26,13 +26,19 @@ fn main() {
             println!("{}", print_config(&command));
         }
         Ok(CliAction::Serve) => {
-            if let Err(error) = serve(io::stdin().lock(), io::stdout().lock()) {
+            if let Err(error) = serve(io::stdin().lock(), io::stdout().lock(), false) {
+                eprintln!("OpenDive MCP stopped: {error}");
+                std::process::exit(1);
+            }
+        }
+        Ok(CliAction::ServeRoundtableOnly) => {
+            if let Err(error) = serve(io::stdin().lock(), io::stdout().lock(), true) {
                 eprintln!("OpenDive MCP stopped: {error}");
                 std::process::exit(1);
             }
         }
         Err(message) => {
-            eprintln!("{message}\n\nUsage: opendive-mcp [--mcp] [--print-config]");
+            eprintln!("{message}\n\nUsage: opendive-mcp [--mcp | --roundtable-only] [--print-config]");
             std::process::exit(2);
         }
     }
@@ -43,18 +49,22 @@ fn main() {
 enum CliAction {
     /// Run the stdio MCP server (the default, and what `--mcp` asks for).
     Serve,
+    /// Run only the user-started Listen In room tools, without screen capture tools.
+    ServeRoundtableOnly,
     /// Print MCP client configuration entries and exit without serving.
     PrintConfig,
 }
 
 /// Reads the command line. This binary is the MCP server itself, so `--mcp` is
 /// accepted for symmetry with the documented `opendive --mcp` shape and simply
-/// selects the server; `--print-config` selects the configuration printer.
+/// selects the full server; `--roundtable-only` exposes public room tools without
+/// screen capture; `--print-config` selects the configuration printer.
 fn cli_action(args: &[String]) -> Result<CliAction, String> {
     let mut action = CliAction::Serve;
     for arg in args {
         match arg.as_str() {
             "--mcp" => {}
+            "--roundtable-only" => action = CliAction::ServeRoundtableOnly,
             "--print-config" => action = CliAction::PrintConfig,
             other => return Err(format!("Unknown argument: {other}")),
         }
@@ -83,12 +93,24 @@ fn print_config(command: &str) -> String {
             "claude-code": { "mcpServers": servers.clone() },
             "cursor": { "mcpServers": servers },
             "codex": { "config.toml": codex_toml },
+            "muse-code": {
+                "settings.json": {
+                    "schema_version": 1,
+                    "mcpServers": {
+                        "opendive-listen-in": {
+                            "command": command,
+                            "args": ["--roundtable-only"],
+                            "framing": "line_delimited_json"
+                        }
+                    }
+                }
+            },
         },
     });
     serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
+fn serve<R: BufRead, W: Write>(mut input: R, mut output: W, roundtable_only: bool) -> io::Result<()> {
     let mut line = String::new();
     let mut legacy_initialized = false;
     let mut client_name = roundtable::client_identity(None);
@@ -109,7 +131,7 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                     .get("method")
                     .and_then(Value::as_str)
                     .is_some_and(|method| matches!(method, "initialize" | "server/discover"));
-                let response = handle(request, &mut legacy_initialized, &mut client_name);
+                let response = handle(request, &mut legacy_initialized, &mut client_name, roundtable_only);
                 if starts_mcp_session && response.as_ref().is_some_and(|value| value.get("result").is_some()) {
                     if let Some(reporter) = presence.as_ref() {
                         reporter.set_client_name(client_name.clone());
@@ -129,7 +151,7 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     }
 }
 
-fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut String) -> Option<Value> {
+fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut String, roundtable_only: bool) -> Option<Value> {
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error_response(request_id(&request), -32600, "Invalid JSON-RPC request", None));
     }
@@ -206,7 +228,7 @@ fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut Strin
                 Ok(modern) => modern,
                 Err(response) => return Some(error_response(id, response.0, &response.1, response.2)),
             };
-            let mut result = json!({ "tools": tools() });
+            let mut result = json!({ "tools": tools(roundtable_only) });
             if modern {
                 result["resultType"] = json!("complete");
                 result["ttlMs"] = json!(3_600_000);
@@ -219,7 +241,7 @@ fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut Strin
                 Ok(modern) => modern,
                 Err(response) => return Some(error_response(id, response.0, &response.1, response.2)),
             };
-            Some(call_tool(id, &params, modern, client_name))
+            Some(call_tool(id, &params, modern, client_name, roundtable_only))
         }
         _ => Some(error_response(id, -32601, "Method not found", None)),
     }
@@ -254,7 +276,7 @@ fn validate_modern_meta(params: &Value) -> Result<(), (i64, String, Option<Value
     request_era(params, false).map(|_| ())
 }
 
-fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str) -> Value {
+fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, roundtable_only: bool) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, -32602, "tools/call requires a tool name", None);
     };
@@ -265,8 +287,8 @@ fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str) -> Valu
     };
 
     let result = match name {
-        "desktop.list_displays" => list_displays(&arguments),
-        "desktop.capture_screen" => capture_screen(&arguments),
+        "desktop.list_displays" if !roundtable_only => list_displays(&arguments),
+        "desktop.capture_screen" if !roundtable_only => capture_screen(&arguments),
         "roundtable.status" => roundtable_status(&arguments),
         "roundtable.read" => roundtable_read(&arguments),
         "roundtable.post" => roundtable_post(&arguments, client_name),
@@ -423,8 +445,8 @@ fn capture_screen(arguments: &Value) -> Result<Value, String> {
     }))
 }
 
-fn tools() -> Vec<Value> {
-    vec![
+fn tools(roundtable_only: bool) -> Vec<Value> {
+    let available = vec![
         json!({
             "name": "desktop.list_displays",
             "title": "List local displays",
@@ -486,7 +508,15 @@ fn tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         }),
-    ]
+    ];
+    if roundtable_only {
+        available
+            .into_iter()
+            .filter(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("roundtable.")))
+            .collect()
+    } else {
+        available
+    }
 }
 
 fn instructions() -> &'static str {
@@ -541,6 +571,7 @@ mod tests {
     fn print_config_flag_prints_instead_of_serving() {
         assert_eq!(cli_action(&args(&["--mcp", "--print-config"])), Ok(CliAction::PrintConfig));
         assert_eq!(cli_action(&args(&["--print-config"])), Ok(CliAction::PrintConfig));
+        assert_eq!(cli_action(&args(&["--roundtable-only"])), Ok(CliAction::ServeRoundtableOnly));
         assert_eq!(cli_action(&args(&["--mcp"])), Ok(CliAction::Serve));
         assert_eq!(cli_action(&args(&[])), Ok(CliAction::Serve));
         assert!(cli_action(&args(&["--bogus"])).is_err());
@@ -560,11 +591,17 @@ mod tests {
         let codex = parsed["clients"]["codex"]["config.toml"].as_str().expect("codex TOML snippet");
         assert!(codex.contains(&format!("[mcp_servers.{SERVER_NAME}]")), "codex snippet: {codex}");
         assert!(codex.contains("/opt/opendive/opendive-mcp"), "codex snippet: {codex}");
+        let muse = &parsed["clients"]["muse-code"]["settings.json"];
+        assert_eq!(muse["schema_version"], 1);
+        let muse_server = &muse["mcpServers"]["opendive-listen-in"];
+        assert_eq!(muse_server["command"], "/opt/opendive/opendive-mcp");
+        assert_eq!(muse_server["args"], json!(["--roundtable-only"]));
+        assert_eq!(muse_server["framing"], "line_delimited_json");
     }
 
     #[test]
     fn tool_list_includes_the_user_started_agent_room_contract() {
-        let available = tools();
+        let available = tools(false);
         for name in ["roundtable.status", "roundtable.read", "roundtable.post"] {
             assert!(available.iter().any(|tool| tool["name"] == name), "missing {name}");
         }
@@ -575,6 +612,26 @@ mod tests {
         assert_eq!(post["annotations"]["destructiveHint"], false);
         assert_eq!(post["inputSchema"]["additionalProperties"], false);
         assert_eq!(post["inputSchema"]["properties"]["text"]["maxLength"], 600);
+    }
+
+    #[test]
+    fn roundtable_only_mode_hides_and_rejects_screen_capture_tools() {
+        let available = tools(true);
+        assert_eq!(available.len(), 3);
+        assert!(
+            available
+                .iter()
+                .all(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("roundtable.")))
+        );
+
+        let response = call_tool(
+            json!(7),
+            &json!({ "name": "desktop.capture_screen", "arguments": {} }),
+            false,
+            "Muse Code",
+            true,
+        );
+        assert_eq!(response["error"]["message"], "Unknown tool");
     }
 
     #[test]
@@ -594,7 +651,7 @@ mod tests {
         let mut legacy_initialized = false;
         let mut client_name = roundtable::client_identity(None);
 
-        let response = handle(request, &mut legacy_initialized, &mut client_name).unwrap();
+        let response = handle(request, &mut legacy_initialized, &mut client_name, false).unwrap();
 
         assert!(response.get("result").is_some());
         assert_eq!(client_name, "Muse Code");
