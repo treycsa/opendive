@@ -225,6 +225,13 @@ pub enum Message {
     FleetInvite(crate::fleet::Invitation),
     FleetClosed(opendive_mesh::RunId),
     FleetTargets(Vec<crate::fleet::Target>),
+    CameraInvite(crate::fleet::CameraInvite),
+    CameraStarted(crate::fleet::CameraSession),
+    CameraChanged(opendive_mesh::RunId),
+    CameraEnded {
+        id: opendive_mesh::RunId,
+        state: crate::fleet::State,
+    },
     FleetOverview {
         request_id: u64,
         rows: Vec<String>,

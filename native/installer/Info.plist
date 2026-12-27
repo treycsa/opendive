@@ -31,5 +31,8 @@
 	<!-- macOS shows this sentence when it asks whether opendive may use the microphone. -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>opendive uses the microphone to transcribe what you say.</string>
+	<!-- macOS shows this sentence when it asks whether opendive may use the camera. -->
+	<key>NSCameraUsageDescription</key>
+	<string>opendive uses the camera only during a camera session you start.</string>
 </dict>
 </plist>

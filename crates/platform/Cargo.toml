@@ -19,6 +19,9 @@ serde_json.workspace = true
 xcap = "0.10"
 ureq = "3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-avfoundation"] }
+
 [target.'cfg(windows)'.dependencies]
 # 0.26 moves to a newer `windows` crate than the one xcap and enigo already bring.
 uiautomation = { version = "0.25", default-features = false, features = ["input"] } # It does not build without "input".

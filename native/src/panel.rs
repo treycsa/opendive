@@ -257,6 +257,8 @@ pub struct Panel {
     spent: Spent,
     error: String,
     voice: Voice,
+    /// A normally muted companion listens locally only for this camera session's decision or stop.
+    camera_command_listening: bool,
     /// Avoid repeating the same spoken warning for every empty phrase in a noisy room.
     empty_transcript_reported: bool,
     mute_available: bool,
@@ -297,6 +299,8 @@ pub struct Panel {
     pending_invite: Option<crate::fleet::Invitation>,
     current_invite: Option<crate::fleet::Invitation>,
     pub fleet_targets: Vec<crate::fleet::Target>,
+    pending_camera: Option<crate::fleet::CameraInvite>,
+    camera: Option<crate::fleet::CameraSession>,
     fleet_request: u64,
     fleet_checking: bool,
 }
@@ -337,6 +341,7 @@ impl Panel {
             spent: Spent::default(),
             error: String::new(),
             voice: if start_muted { Voice::Off } else { Voice::Listening },
+            camera_command_listening: false,
             empty_transcript_reported: false,
             mute_available,
             announced_voice_ready: false,
@@ -364,6 +369,8 @@ impl Panel {
             pending_invite: None,
             current_invite: None,
             fleet_targets: Vec::new(),
+            pending_camera: None,
+            camera: None,
             fleet_request: 0,
             fleet_checking: false,
         }
@@ -704,6 +711,73 @@ impl Panel {
     /// Takes what came back from the computer, in the order it came.
     pub fn receive(&mut self, message: Message) {
         match message {
+            Message::CameraInvite(invite) => {
+                if !self.pages.is_empty() || self.pending_camera.is_some() || self.camera.is_some() || self.pending_invite.is_some() {
+                    invite.decide(false);
+                    return;
+                }
+                self.entries.push(Entry::Asked(format!(
+                    "{} asks to preview {}. Frames go only to {}.",
+                    invite.from, invite.session.source, invite.recipient
+                )));
+                self.pending_camera = Some(invite);
+                if self.voice == Voice::Off {
+                    self.start_camera_command_listening();
+                } else {
+                    self.desktop
+                        .speak("A camera preview request is waiting. Say allow camera or decline camera.");
+                }
+            }
+            Message::CameraStarted(session) => {
+                if self.camera.as_ref().is_some_and(|active| active.id != session.id) {
+                    if let Some(active) = &self.camera {
+                        active.request_stop();
+                    }
+                }
+                self.pending_camera = None;
+                self.camera = Some(session.clone());
+                self.entries.push(Entry::Note {
+                    text: format!("Camera preview starting: {} → {}.", session.source, session.recipient),
+                    about: None,
+                });
+            }
+            Message::CameraChanged(id) => {
+                if let Some(session) = self.camera.as_ref().filter(|session| session.id == id) {
+                    session.clear_notification();
+                }
+            }
+            Message::CameraEnded { id, state } => {
+                let was_pending = self.pending_camera.as_ref().is_some_and(|invite| invite.id == id);
+                let was_active = self.camera.as_ref().is_some_and(|session| session.id == id);
+                if was_pending {
+                    self.pending_camera = None;
+                }
+                if was_active {
+                    self.camera = None;
+                    self.entries.push(Entry::Note {
+                        text: match state {
+                            crate::fleet::State::Declined => "Camera preview declined.".into(),
+                            crate::fleet::State::Expired => "Camera preview request expired.".into(),
+                            crate::fleet::State::Failed => "Camera preview ended because capture or transport failed.".into(),
+                            _ => "Camera preview stopped.".into(),
+                        },
+                        about: None,
+                    });
+                } else if was_pending {
+                    self.entries.push(Entry::Note {
+                        text: match state {
+                            crate::fleet::State::Declined => "Camera preview declined.".into(),
+                            crate::fleet::State::Expired => "Camera preview request expired.".into(),
+                            crate::fleet::State::Failed => "Camera preview could not start.".into(),
+                            _ => "Camera preview request closed.".into(),
+                        },
+                        about: None,
+                    });
+                }
+                if was_pending || was_active {
+                    self.end_camera_command_listening();
+                }
+            }
             Message::FleetOverview { request_id, rows } => {
                 if self.fleet_request == request_id {
                     self.fleet_checking = false;
@@ -938,6 +1012,7 @@ impl Panel {
             }
             Progress::MicrophoneFailed(message) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.levels.clear();
                 self.desktop.stop_speaking();
                 self.error = message.clone();
@@ -989,6 +1064,7 @@ impl Panel {
 
     fn stop_by_voice(&mut self) {
         self.decline_fleet();
+        self.stop_camera();
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         if self.busy && !self.stopping {
@@ -1021,6 +1097,37 @@ impl Panel {
         }
         self.desktop.stop_speaking();
         if self.stopping {
+            return;
+        }
+        if self.pending_camera.is_some() {
+            match spoken_command(words).as_str() {
+                "allow camera" | "approve camera" | "start camera preview" => self.accept_camera(),
+                "decline camera" | "reject camera" | "stop camera" | "cancel camera" | "stop" | "cancel" => self.decline_camera(),
+                _ => self.desktop.speak("Say allow camera or decline camera for the named preview."),
+            }
+            return;
+        }
+        if self.camera_command_listening {
+            if self.camera.is_some()
+                && matches!(
+                    spoken_command(words).as_str(),
+                    "stop camera" | "stop sharing" | "turn camera off" | "stop"
+                )
+            {
+                self.stop_camera();
+            } else {
+                self.desktop
+                    .speak("Camera sharing is active. Say stop camera to end it, or press M to mute.");
+            }
+            return;
+        }
+        if self.camera.is_some()
+            && matches!(
+                spoken_command(words).as_str(),
+                "stop camera" | "stop sharing" | "turn camera off" | "stop"
+            )
+        {
+            self.stop_camera();
             return;
         }
         if voice_stop(words) && (self.busy || (!self.review_transcript && self.pages.is_empty())) {
@@ -1251,6 +1358,80 @@ impl Panel {
         }
     }
 
+    pub fn review_camera(&self) -> Option<opendive_mesh::RunId> {
+        self.pending_camera.as_ref().map(|invite| invite.id)
+    }
+
+    pub fn camera(&self) -> Option<&crate::fleet::CameraSession> {
+        self.camera.as_ref()
+    }
+
+    pub fn accept_camera(&mut self) {
+        if !self.pages.is_empty() {
+            return;
+        }
+        if let Some(invite) = self.pending_camera.take() {
+            if !invite.decide(true) {
+                self.error = "The camera request is no longer active.".into();
+                self.end_camera_command_listening();
+                return;
+            }
+            self.camera = Some(invite.session.clone());
+            self.error.clear();
+            self.desktop.speak(
+                "Camera sharing is starting. Approve the system camera permission. Say stop camera to end sharing; your audio stays on this Mac.",
+            );
+        }
+    }
+
+    pub fn decline_camera(&mut self) {
+        if let Some(invite) = self.pending_camera.take() {
+            invite.decide(false);
+            self.end_camera_command_listening();
+            self.entries.push(Entry::Note {
+                text: "Camera preview declined.".into(),
+                about: None,
+            });
+        }
+    }
+
+    pub fn stop_camera(&mut self) {
+        if let Some(session) = &self.camera {
+            session.request_stop();
+        }
+        if let Some(invite) = &self.pending_camera {
+            invite.session.request_stop();
+            invite.decide(false);
+        }
+        self.end_camera_command_listening();
+    }
+
+    fn start_camera_command_listening(&mut self) {
+        if self.voice != Voice::Off {
+            return;
+        }
+        self.camera_command_listening = true;
+        self.announced_voice_ready = true;
+        self.voice = Voice::Listening;
+        self.levels.clear();
+        self.desktop.listen();
+        self.desktop.speak(
+            "I am listening only for this camera session on this Mac. Say allow camera or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
+        );
+    }
+
+    fn end_camera_command_listening(&mut self) {
+        if !self.camera_command_listening {
+            return;
+        }
+        self.camera_command_listening = false;
+        if self.voice != Voice::Off {
+            self.voice = Voice::Off;
+            self.desktop.stop_listening();
+        }
+        self.levels.clear();
+    }
+
     pub fn stop_target(&mut self, name: &str) {
         if let Some(target) = self.fleet_targets.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
             target.stop.ask();
@@ -1310,6 +1491,20 @@ impl Panel {
                     self.decline_fleet();
                 }
                 _ => self.error = "Choose Run here or Decline before sending another task.".into(),
+            }
+            return;
+        }
+        if self.pending_camera.is_some() {
+            match spoken_command(&self.line).as_str() {
+                "allow camera" | "approve camera" | "start camera preview" => {
+                    self.line.clear();
+                    self.accept_camera();
+                }
+                "decline camera" | "reject camera" | "stop camera" => {
+                    self.line.clear();
+                    self.decline_camera();
+                }
+                _ => self.error = "Choose Allow camera or Decline camera before sending another task.".into(),
             }
             return;
         }
@@ -1405,6 +1600,7 @@ impl Panel {
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
+            self.camera_command_listening = false;
             self.empty_transcript_reported = false;
             if self.error == EMPTY_TRANSCRIPT {
                 self.error.clear();
@@ -1414,6 +1610,7 @@ impl Panel {
             self.desktop.speak("Microphone muted.");
             return;
         }
+        self.camera_command_listening = false;
         self.review_transcript = self.desktop.voice_preferences().review_transcript;
         self.voice = Voice::Listening;
         self.empty_transcript_reported = false;
@@ -1434,7 +1631,9 @@ impl Panel {
         }
         match listened {
             Ok(true) => {
-                if !self.announced_voice_ready {
+                if self.camera_command_listening {
+                    // The approved camera session is the only purpose of this local mic use.
+                } else if !self.announced_voice_ready {
                     self.announced_voice_ready = true;
                     if self.mute_available {
                         self.desktop.speak(VOICE_READY);
@@ -1448,12 +1647,14 @@ impl Panel {
             }
             Ok(false) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.offer = Some(Offer::Asked);
                 self.desktop
                     .speak("Voice input is not ready. Open voice settings to download the local speech model.");
             }
             Err(failure) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.error = message_of(&failure);
                 self.desktop.speak(&self.error);
             }
@@ -1658,6 +1859,7 @@ impl Panel {
     fn show_pages(&mut self, pages: Vec<Page>) {
         if !pages.is_empty() {
             self.decline_fleet();
+            self.decline_camera();
         }
         self.awaiting_note = false;
         self.awaiting_note_append = false;

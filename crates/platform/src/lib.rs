@@ -4,6 +4,7 @@
 //! test suite, because a test must never move a real mouse or open a real microphone;
 //! `examples/probe.rs` tries it by hand.
 
+mod camera;
 #[cfg(windows)]
 mod controls;
 mod front;
@@ -16,6 +17,7 @@ mod screen;
 mod speech;
 mod system;
 
+pub use camera::SystemCamera;
 #[cfg(windows)]
 pub use controls::SystemControls;
 pub use input::SystemInput;

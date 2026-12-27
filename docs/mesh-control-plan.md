@@ -2,7 +2,9 @@
 
 ## Current state
 
-[Managed fleet enrollment](fleet.md) supports Windows and macOS desktop invitations and health checks. Fleet status reports each peer's platform and currently supported goal-review, local CCTV-wall, and AgentBus-health capabilities. The native listener accepts requests only on the enrolled Tailscale address, verifies the actual peer with Tailscale and requires a pinned TLS client certificate. The controller also verifies its target. Each desktop approves its own goal, controls its own input and keeps its own screen and model output. Discovery alone grants no access. The CCTV wall is an existing desktop viewer on the local hub. OpenDive shares bounded feed health, without camera frames or webcam capture.
+[Managed fleet enrollment](fleet.md) supports Windows and macOS desktop invitations and health checks. Fleet status reports each peer's platform and currently supported goal-review, local CCTV-wall, AgentBus-health, and macOS camera-preview capabilities. The native listener accepts requests only on the enrolled Tailscale address, verifies the actual peer with Tailscale and requires a pinned TLS client certificate. The controller also verifies its target. Each desktop approves its own goal, controls its own input and keeps its own screen and model output. Discovery alone grants no access. The CCTV wall remains a local desktop viewer; CCTV shares bounded feed health only. A separate 0.1.44 camera preview can send a selected macOS webcam to one Windows controller after local approval.
+
+The CCTV hub's local page uses a bearer-authenticated WebSocket for both JPEG frames and control input. The browser selects feeds client-side; the socket has no read-only per-feed capability. OpenDive does not reuse that bearer token or ingest hub frames. CCTV preview over the mesh needs a hub-side read-only capability bound to a selected feed before it can safely join the managed camera transport.
 
 ### Separate ScreenRead foundation
 
@@ -31,13 +33,14 @@ Pair two explicitly selected desktop peers; list them as online/offline; run one
 
 ## Live camera and agent routing
 
+- **0.1.44 preview slice:** `open camera preview on <one enrolled macOS node>` opens an ephemeral preview on the Windows controller after the source owner approves that session locally. The source and recipient are shown; a start-muted source temporarily listens on-device only for camera approval and stop commands. Frames are bounded to 640×480 and 512 KiB, kept in memory, and stop on the UI, voice command, disconnect, or the 15-minute session limit. Stop cancels the permission wait and closes the encrypted transport; if AVFoundation blocks inside a frame read, device teardown waits for that call to return. The current protocol does not send frames to models or agents and does not expose CCTV hub frames.
 - Treat each webcam as a separate node capability. Tailnet reachability does not grant access. Pair the companion, request the operating-system camera permission on that node, and require a visible per-session camera start before capture.
 - Start with ephemeral frames and a controller preview. Do not retain footage by default. Show which node is sending frames and which selected model or agent can receive them; allow the user to stop sharing immediately.
 - Keep raw frames on the paired node or controller unless the user explicitly enables a named provider or agent recipient. “All agents” must expand to a visible recipient list before any video is forwarded. Never give agents an ambient, unbounded camera stream outside the active session.
 - Build general-purpose scene and action assistance around user-directed presence, posture or movement cues, gestures, and relevant objects. Do not infer identity, health, emotion, or disability from camera footage.
 - Scope frames, derived observations, actions, history, and approvals to the source node and session. Camera availability must not be required for microphone use or desktop control.
 
-Camera acceptance requires a paired Windows controller and macOS camera node, a visible camera indicator on the Mac, explicit recipient selection, end-to-end session authentication, no recording at rest by default, and a verified stop that ends capture and forwarding. Broad “agentic” analysis must stay within the configured purpose and recipients.
+Full camera acceptance requires a paired Windows controller and macOS camera node, macOS camera permission, a visible camera indicator on the Mac, explicit recipient selection, end-to-end session authentication, no recording at rest by default, and a verified stop that ends capture and forwarding. The 0.1.44 software path is implemented, but real-device camera permission and stop acceptance still need to be exercised. Broad “agentic” analysis must stay within the configured purpose and recipients.
 
 ## Local development and release
 

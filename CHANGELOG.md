@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.44 - 2026-12-27
+
+- Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.
+- Keep camera consent and stop speech local on a start-muted Mac; unrelated speech is not submitted as a task.
+- Keep CCTV feed-health and local-wall behavior separate. This release does not stream CCTV feeds or send webcam frames to models or agents.
+
 ## 0.1.43 - 2026-12-27
 
 - Show each enrolled desktop's operating system and supported goal-review, local CCTV-wall, and AgentBus health capabilities in Fleet status.
