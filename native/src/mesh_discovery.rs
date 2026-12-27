@@ -4,6 +4,7 @@
 //! OpenDive identity, grant capabilities, or authorize desktop control.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Stdio};
@@ -39,10 +40,19 @@ struct TailscalePeer {
 }
 
 /// Candidate metadata plus untrusted Tailscale addresses used only as connection hints.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveredPeer {
     pub candidate: Candidate,
     pub addresses: Vec<IpAddr>,
+}
+
+impl fmt::Debug for DiscoveredPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredPeer")
+            .field("candidate", &self.candidate)
+            .field("route_hint_count", &self.addresses.len())
+            .finish()
+    }
 }
 
 /// Validated local Tailscale identity and its filtered connection address hints.
@@ -88,8 +98,12 @@ pub fn discover() -> Result<Vec<Candidate>, String> {
 /// Discovers candidates and their Tailscale IP hints. An address is never proof of identity.
 pub fn discover_with_addresses() -> Result<Vec<DiscoveredPeer>, String> {
     let status_json = status_json()?;
+    discover_with_addresses_from_status(&status_json)
+}
+
+fn discover_with_addresses_from_status(status_json: &[u8]) -> Result<Vec<DiscoveredPeer>, String> {
     let status: TailscaleStatus =
-        serde_json::from_slice(&status_json).map_err(|_| "Tailscale returned an unreadable status response.".to_owned())?;
+        serde_json::from_slice(status_json).map_err(|_| "Tailscale returned an unreadable status response.".to_owned())?;
     let local_id = status.local.and_then(|peer| peer.id);
     let mut candidates = BTreeMap::new();
 
@@ -115,12 +129,14 @@ pub fn discover_with_addresses() -> Result<Vec<DiscoveredPeer>, String> {
             continue;
         };
         if let Ok(candidate) = Candidate::new(tailnet_id, host_name, operating_system, reachability) {
-            let addresses = peer
+            let mut addresses: Vec<_> = peer
                 .tailscale_ips
                 .into_iter()
                 .filter_map(|address| address.parse::<IpAddr>().ok())
                 .filter(|address| is_tailscale_address(*address))
                 .collect();
+            addresses.sort_unstable();
+            addresses.dedup();
             candidates.insert(id, DiscoveredPeer { candidate, addresses });
         }
     }
@@ -282,7 +298,7 @@ fn tailscale_json(arguments: &[&str]) -> Result<Vec<u8>, String> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{is_tailscale_address, local_identity_from_status};
+    use super::{discover_with_addresses_from_status, is_tailscale_address, local_identity_from_status};
 
     #[test]
     fn tailscale_address_ranges_include_only_default_node_pools() {
@@ -313,6 +329,50 @@ mod tests {
 
         assert!(is_tailscale_address(mapped_tailnet));
         assert!(!is_tailscale_address(mapped_private));
+    }
+
+    #[test]
+    fn peer_discovery_keeps_only_unique_tailnet_route_hints() {
+        let status = br#"{
+            "Self": { "ID": "local-node" },
+            "Peer": {
+                "local-node": {
+                    "ID": "local-node",
+                    "HostName": "this-desktop",
+                    "OS": "windows",
+                    "Online": true,
+                    "TailscaleIPs": ["100.89.114.30"]
+                },
+                "peer-node": {
+                    "ID": "peer-node",
+                    "HostName": "peer-desktop",
+                    "OS": "windows",
+                    "Online": true,
+                    "TailscaleIPs": [
+                        "100.89.114.31",
+                        "100.89.114.31",
+                        "fd7a:115c:a1e0::31",
+                        "192.168.1.5",
+                        "bad"
+                    ]
+                }
+            }
+        }"#;
+
+        let peers = discover_with_addresses_from_status(status).expect("valid peer status");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].candidate.host_label, "peer-desktop");
+        assert_eq!(peers[0].candidate.tailnet_id.as_str(), "peer-node");
+        assert_eq!(
+            peers[0].addresses,
+            vec![
+                "100.89.114.31".parse::<IpAddr>().expect("valid tailnet IPv4"),
+                "fd7a:115c:a1e0::31".parse::<IpAddr>().expect("valid tailnet IPv6"),
+            ]
+        );
+        let debug = format!("{:?}", peers[0]);
+        assert!(!debug.contains("100.89.114.31"), "route hints must not be dumped by Debug");
+        assert!(debug.contains("route_hint_count: 2"));
     }
 
     #[test]
