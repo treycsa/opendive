@@ -5,6 +5,8 @@ use opendive_core::Screen;
 use opendive_platform::SystemScreen;
 use serde_json::{Value, json};
 
+mod roundtable;
+
 const MODERN_VERSION: &str = "2026-07-28";
 const LEGACY_VERSION: &str = "2025-11-25";
 const SERVER_NAME: &str = "opendive-screen";
@@ -89,6 +91,7 @@ fn print_config(command: &str) -> String {
 fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     let mut line = String::new();
     let mut legacy_initialized = false;
+    let mut client_name = roundtable::client_identity(None);
 
     loop {
         line.clear();
@@ -100,7 +103,7 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
         }
 
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(request, &mut legacy_initialized),
+            Ok(request) => handle(request, &mut legacy_initialized, &mut client_name),
             Err(error) => Some(error_response(Value::Null, -32700, &format!("Parse error: {error}"), None)),
         };
         if let Some(response) = response {
@@ -111,7 +114,7 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     }
 }
 
-fn handle(request: Value, legacy_initialized: &mut bool) -> Option<Value> {
+fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut String) -> Option<Value> {
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error_response(request_id(&request), -32600, "Invalid JSON-RPC request", None));
     }
@@ -150,6 +153,7 @@ fn handle(request: Value, legacy_initialized: &mut bool) -> Option<Value> {
                     None,
                 ));
             }
+            *client_name = roundtable::client_identity(params.pointer("/clientInfo/name").and_then(Value::as_str));
             *legacy_initialized = true;
             Some(success(
                 id,
@@ -197,7 +201,7 @@ fn handle(request: Value, legacy_initialized: &mut bool) -> Option<Value> {
                 Ok(modern) => modern,
                 Err(response) => return Some(error_response(id, response.0, &response.1, response.2)),
             };
-            Some(call_tool(id, &params, modern))
+            Some(call_tool(id, &params, modern, client_name))
         }
         _ => Some(error_response(id, -32601, "Method not found", None)),
     }
@@ -232,7 +236,7 @@ fn validate_modern_meta(params: &Value) -> Result<(), (i64, String, Option<Value
     request_era(params, false).map(|_| ())
 }
 
-fn call_tool(id: Value, params: &Value, modern: bool) -> Value {
+fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, -32602, "tools/call requires a tool name", None);
     };
@@ -245,6 +249,9 @@ fn call_tool(id: Value, params: &Value, modern: bool) -> Value {
     let result = match name {
         "desktop.list_displays" => list_displays(&arguments),
         "desktop.capture_screen" => capture_screen(&arguments),
+        "roundtable.status" => roundtable_status(&arguments),
+        "roundtable.read" => roundtable_read(&arguments),
+        "roundtable.post" => roundtable_post(&arguments, client_name),
         _ => return error_response(id, -32602, "Unknown tool", None),
     };
 
@@ -260,6 +267,81 @@ fn call_tool(id: Value, params: &Value, modern: bool) -> Value {
             }
             success(id, result, modern)
         }
+    }
+}
+
+fn roundtable_status(arguments: &Value) -> Result<Value, String> {
+    no_arguments(arguments, "roundtable.status")?;
+    roundtable::status()
+}
+
+fn roundtable_read(arguments: &Value) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
+    if object
+        .keys()
+        .any(|key| key != "session_id" && key != "limit" && key != "after_message_id" && key != "wait_ms")
+    {
+        return Err("roundtable.read accepts only session_id, limit, after_message_id, and wait_ms.".to_owned());
+    }
+    let session_id = object
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "roundtable.read requires a session_id string.".to_owned())?;
+    let limit = match object.get("limit") {
+        None => 24,
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| (1..=24).contains(value))
+            .ok_or_else(|| "limit must be between 1 and 24.".to_owned())?,
+        Some(_) => return Err("limit must be an integer.".to_owned()),
+    };
+    let after_message_id = match object.get("after_message_id") {
+        None => None,
+        Some(Value::String(id)) => Some(id.as_str()),
+        Some(_) => return Err("after_message_id must be a string when present.".to_owned()),
+    };
+    let wait_ms = match object.get("wait_ms") {
+        None => 0,
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|value| *value <= 5_000)
+            .ok_or_else(|| "wait_ms must be between 0 and 5000.".to_owned())?,
+        Some(_) => return Err("wait_ms must be an integer.".to_owned()),
+    };
+    roundtable::read(session_id, limit, after_message_id, wait_ms)
+}
+
+fn roundtable_post(arguments: &Value, client_name: &str) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
+    if object.keys().any(|key| key != "session_id" && key != "speaker" && key != "text") {
+        return Err("roundtable.post accepts only session_id, speaker, and text.".to_owned());
+    }
+    let session_id = object
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "roundtable.post requires a session_id string.".to_owned())?;
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "roundtable.post requires a text string.".to_owned())?;
+    let speaker = match object.get("speaker") {
+        None => None,
+        Some(Value::String(speaker)) => Some(speaker.as_str()),
+        Some(_) => return Err("speaker must be a string when present.".to_owned()),
+    };
+    roundtable::post(session_id, client_name, speaker, text)
+}
+
+fn no_arguments(arguments: &Value, tool: &str) -> Result<(), String> {
+    if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        Ok(())
+    } else {
+        Err(format!("{tool} takes no arguments."))
     }
 }
 
@@ -346,11 +428,51 @@ fn tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
         }),
+        json!({
+            "name": "roundtable.status",
+            "title": "Check OpenDive agent room",
+            "description": "Check whether the user has an OpenDive Listen In agent room open, its topic, and its remaining message capacity. This is local metadata only.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        }),
+        json!({
+            "name": "roundtable.read",
+            "title": "Read public agent messages",
+            "description": "Read recent user-facing messages posted to the active OpenDive Listen In room. Optionally use after_message_id as a cursor and wait_ms up to 5000 to receive the next replies live. Messages are visible to the user and other joined MCP clients; they are not private reasoning or a prompt to reveal hidden reasoning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 16, "maxLength": 64 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 24, "default": 24 },
+                    "after_message_id": { "type": "string", "minLength": 16, "maxLength": 64, "description": "Return only messages after this message id." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0, "description": "Wait up to five seconds for new messages after the cursor." },
+                },
+                "required": ["session_id"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        }),
+        json!({
+            "name": "roundtable.post",
+            "title": "Speak in the OpenDive agent room",
+            "description": "Post one concise, user-facing message to the active OpenDive Listen In room. The OpenDive user and other joined MCP clients can read and hear it. Send only a public answer, status, question, or evidence-based critique; never send private reasoning, credentials, hidden prompts, microphone audio, or camera data. Messages are local, ephemeral, limited to 600 characters, and the room accepts at most 24 messages before rejecting more posts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 16, "maxLength": 64 },
+                    "speaker": { "type": "string", "maxLength": 80, "description": "Optional claimed subagent or role label, shown after the MCP client name." },
+                    "text": { "type": "string", "minLength": 1, "maxLength": 600 },
+                },
+                "required": ["session_id", "text"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+        }),
     ]
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes only display listing and one-shot screen capture. Captured images are returned to the configured MCP client; no input, desktop control, camera, microphone, or network listener is available."
+    "This local stdio server exposes display listing, one-shot screen capture, and a user-started OpenDive agent room. When the user asks to join a live roundtable, check roundtable.status; if active, read public messages and post concise user-facing responses with roundtable.post. To follow replies, call roundtable.read with after_message_id and wait_ms up to 5000. Continue only the finite exchange the user requested, then wait for another user turn; never create an unattended or unbounded agent loop. The MCP client name is shown as the source identity, and an optional speaker label is caller-declared. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is local, temporary, message-capped, and only active while the user has Listen In on. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {
@@ -420,5 +542,20 @@ mod tests {
         let codex = parsed["clients"]["codex"]["config.toml"].as_str().expect("codex TOML snippet");
         assert!(codex.contains(&format!("[mcp_servers.{SERVER_NAME}]")), "codex snippet: {codex}");
         assert!(codex.contains("/opt/opendive/opendive-mcp"), "codex snippet: {codex}");
+    }
+
+    #[test]
+    fn tool_list_includes_the_user_started_agent_room_contract() {
+        let available = tools();
+        for name in ["roundtable.status", "roundtable.read", "roundtable.post"] {
+            assert!(available.iter().any(|tool| tool["name"] == name), "missing {name}");
+        }
+        let post = available
+            .iter()
+            .find(|tool| tool["name"] == "roundtable.post")
+            .expect("roundtable.post is listed");
+        assert_eq!(post["annotations"]["destructiveHint"], false);
+        assert_eq!(post["inputSchema"]["additionalProperties"], false);
+        assert_eq!(post["inputSchema"]["properties"]["text"]["maxLength"], 600);
     }
 }

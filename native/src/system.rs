@@ -28,10 +28,14 @@ use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, Sys
 use opendive_whisper::{Whisper, download};
 
 use crate::chrome_companion::ChromeCompanion;
-use crate::desktop::{Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
+use crate::desktop::{
+    Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, SpeechSpeed, Summon, VoicePreferences,
+};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
+use crate::listen_in::ListenInSpeechQueue;
 use crate::log;
+use crate::roundtable::AgentRoundtable;
 
 /// What the app is known as to the system, and the folder its settings, its key and the voice file
 /// are kept under. Versions before this one used it too, so those carry over.
@@ -538,6 +542,9 @@ pub struct SystemDesktop {
     keys: Keys,
     speaking: Arc<Mutex<Option<Speaking>>>,
     speaking_active: Arc<Playback>,
+    listen_in_speech: ListenInSpeechQueue,
+    roundtable: Arc<AgentRoundtable>,
+    roundtable_feed_stop: Arc<AtomicBool>,
     recording: Cell<u64>,
     listening: Cell<Option<Arc<AtomicBool>>>,
     holding: Cell<bool>,
@@ -572,6 +579,13 @@ impl SystemDesktop {
             let signals = signals.clone();
             move |pressed| signals.send(Signal::Key(pressed))
         });
+        let speaking = Arc::new(Mutex::new(None));
+        let speaking_active = Arc::new(Playback::default());
+        let listen_in_speech = ListenInSpeechQueue::default();
+        start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
+        let roundtable = Arc::new(AgentRoundtable::new(&folders.local));
+        let roundtable_feed_stop = Arc::new(AtomicBool::default());
+        start_roundtable_feed(roundtable.clone(), signals.clone(), roundtable_feed_stop.clone());
         Self {
             desk: Arc::new(Desk {
                 session: Mutex::new(session),
@@ -586,8 +600,11 @@ impl SystemDesktop {
                 chrome,
             }),
             keys,
-            speaking: Arc::default(),
-            speaking_active: Arc::default(),
+            speaking,
+            speaking_active,
+            listen_in_speech,
+            roundtable,
+            roundtable_feed_stop,
             recording: Cell::default(),
             listening: Cell::default(),
             holding: Cell::default(),
@@ -673,6 +690,17 @@ impl SystemDesktop {
 
     pub fn holding_talk(&self) -> bool {
         self.holding.get()
+    }
+}
+
+impl Drop for SystemDesktop {
+    fn drop(&mut self) {
+        self.listen_in_speech.close();
+        self.roundtable_feed_stop.store(true, Ordering::Release);
+        if let Some(speech) = locked(&self.speaking).take() {
+            speech.stop();
+        }
+        self.roundtable.stop();
     }
 }
 
@@ -1102,7 +1130,24 @@ impl Desktop for SystemDesktop {
         }
     }
 
+    fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
+        self.listen_in_speech.update(identity, text, speed);
+    }
+
+    fn speak_agent_message(&self, id: &str, identity: &str, text: &str, speed: SpeechSpeed) -> bool {
+        self.listen_in_speech.message(id, identity, text, speed)
+    }
+
+    fn start_roundtable(&self, topic: &str) -> Result<(), String> {
+        self.roundtable.start(topic).map(|_| ())
+    }
+
+    fn stop_roundtable(&self) {
+        self.roundtable.stop();
+    }
+
     fn stop_speaking(&self) {
+        self.listen_in_speech.cancel();
         if let Some(speech) = locked(&self.speaking).take() {
             speech.stop();
         }
@@ -1120,6 +1165,127 @@ impl Desktop for SystemDesktop {
     fn close(&self) {
         self.stop_speaking();
         self.desk.signals.send(Signal::Close);
+    }
+}
+
+fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex<Option<Speaking>>>, speaking_active: Arc<Playback>) {
+    let started = thread::Builder::new().name("opendive-listen-in-speech".to_owned()).spawn(move || {
+        loop {
+            let Some(request) = queue.next() else {
+                break;
+            };
+            if !queue.is_current(request.generation) {
+                continue;
+            }
+
+            // Let a reply the user just requested finish before starting queued progress speech.
+            loop {
+                if !queue.is_current(request.generation) {
+                    break;
+                }
+                let mut current = locked(&speaking);
+                if current.as_ref().is_some_and(Speaking::is_finished) {
+                    current.take();
+                    speaking_active.set(false);
+                }
+                if current.is_none() {
+                    break;
+                }
+                drop(current);
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !queue.is_current(request.generation) {
+                continue;
+            }
+
+            let text = format!("{}: {}", request.identity, request.text);
+            let started = Instant::now();
+            let speech = match opendive_platform::speak_at_speed(&text, request.speed.multiplier()) {
+                Ok(speech) => speech,
+                Err(error) => {
+                    log::write(&format!("listen-in speech failed: {}", words::reason(&error)));
+                    continue;
+                }
+            };
+            let id = speech.id();
+            if !queue.is_current(request.generation) {
+                speech.stop();
+                continue;
+            }
+            {
+                let mut current = locked(&speaking);
+                if current.is_some() {
+                    speech.stop();
+                    let _ = queue.requeue_if_current(&request);
+                    continue;
+                }
+                *current = Some(speech);
+            }
+
+            let mut fallback_logged = false;
+            let mut playback_started = false;
+            loop {
+                thread::sleep(Duration::from_millis(40));
+                let mut current = locked(&speaking);
+                if !queue.is_current(request.generation) {
+                    if let Some(speech) = current.take().filter(|speech| speech.id() == id) {
+                        speech.stop();
+                    }
+                    speaking_active.set(false);
+                    break;
+                }
+                let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
+                    break;
+                };
+                if speech.used_local_fallback() && !fallback_logged {
+                    log::write(&format!(
+                        "listen-in speech switched to local voice after {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                    fallback_logged = true;
+                }
+                if speech.is_finished() {
+                    current.take();
+                    speaking_active.set(false);
+                    log::write(&format!("listen-in utterance finished in {} ms", started.elapsed().as_millis()));
+                    break;
+                }
+                let active = speech.is_active();
+                if active && !playback_started {
+                    log::write(&format!("listen-in playback became active in {} ms", started.elapsed().as_millis()));
+                    playback_started = true;
+                }
+                speaking_active.set(active);
+            }
+        }
+    });
+    if started.is_err() {
+        log::write("listen-in speech queue could not start");
+    }
+}
+
+fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, stop: Arc<AtomicBool>) {
+    if thread::Builder::new()
+        .name("opendive-agent-room-feed".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                for message in roundtable.poll() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let identity = message.identity();
+                    signals.tell(Progress::AgentMessage {
+                        id: message.id,
+                        identity,
+                        text: message.text,
+                    });
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+        })
+        .is_err()
+    {
+        log::write("OpenDive agent room feed could not start");
     }
 }
 

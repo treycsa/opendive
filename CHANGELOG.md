@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
+- Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
+
 ## 0.1.44 - 2026-12-27
 
 - Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.

@@ -1,11 +1,14 @@
-# Local MCP screen access
+# Local MCP tools
 
-OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP client** such as Codex CLI, the Codex desktop app, or an MCP-enabled IDE. It exposes exactly two read-only tools:
+OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP client** such as Codex CLI, the Codex desktop app, or an MCP-enabled IDE. It exposes two read-only screen tools and three tools for the user-started Listen In room:
 
 - `desktop.list_displays` returns display ids, positions, dimensions, and primary status.
 - `desktop.capture_screen` returns one still image from an optional display id. `max_width` defaults to 1280 and must be between 1 and 1280 pixels.
+- `roundtable.status` checks whether Listen In is active.
+- `roundtable.read` reads recent public messages and can wait up to five seconds after a message id for replies.
+- `roundtable.post` posts one concise, user-facing message to that room. The host client's initialized name is shown as the source; any subagent label is a caller supplied claim.
 
-The server does not provide mouse or keyboard input, app launching, camera or microphone access, or a network listener. It captures only when a client calls the tool and does not save the image. MCP 2026-07-28 clients may use `server/discover`; the server also supports the legacy `initialize`, `tools/list`, and `tools/call` flow.
+The server does not provide mouse or keyboard input, app launching, camera or microphone access, or a network listener. It captures only when a client calls the tool and does not save the image. The roundtable is local, temporary, and available only while the user has Listen In active. It does not connect remote mesh clients, automatically start agent turns, or reveal hidden model reasoning. MCP 2026-07-28 clients may use `server/discover`; the server also supports the legacy `initialize`, `tools/list`, and `tools/call` flow.
 
 This server is not connected to OpenDive's embedded Codex provider. That provider deliberately disables configured user MCP servers on each turn in [`crates/model/src/codex.rs`](../crates/model/src/codex.rs). The configuration below makes the screen tools available to the external Codex host; it does not add them to goals run inside OpenDive.
 
@@ -23,7 +26,7 @@ Add this entry to `%USERPROFILE%\.codex\config.toml`, replacing the command path
 [mcp_servers.opendive_screen]
 command = 'C:\Users\you\opendive\target\debug\opendive-mcp.exe'
 args = []
-enabled_tools = ["desktop.list_displays", "desktop.capture_screen"]
+enabled_tools = ["desktop.list_displays", "desktop.capture_screen", "roundtable.status", "roundtable.read", "roundtable.post"]
 default_tools_approval_mode = "prompt"
 ```
 

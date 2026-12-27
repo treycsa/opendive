@@ -1,37 +1,55 @@
 # Listen In
 
-Listen In is an explicit, local audio mode for hearing short progress updates while OpenDive works.
-The panel button starts or stops it. The speech speed setting applies to these updates and other
-spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
-The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
-control it when Talk is already listening.
+Listen In is an explicit, local audio mode for hearing progress updates and messages from connected
+MCP agents. The panel button starts or stops it. Starting Listen In opens a temporary local agent
+room; the MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let connected
+agents check the room, read recent public messages, follow a cursor with a wait of up to five
+seconds, and reply. Ask the agents to join the topic you want discussed. The speech speed setting
+applies to these updates and other spoken feedback; `M`
+mutes Listen In while it is active, and the microphone button remains separate. The hands-free
+commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in` control it
+when Talk is already listening.
+
+Progress speech uses a bounded queue and waits for an already-playing reply to finish. When the same
+source reports progress repeatedly, only its newest waiting update is kept. Mute, stop, and a new
+spoken reply cancel queued progress immediately.
 
 The current update sources are deliberately narrow:
 
 - The selected local OpenDive model announces that it is working on a turn and the user-visible
   action it returned.
 - Enrolled OpenDive fleet nodes announce their own status changes by their enrolled desktop names.
+- Connected MCP agents can post concise, user-facing messages. The app shows the MCP client's
+  reported name; an optional subagent label is explicitly caller-declared.
 - Speech runs on the local computer. No microphone audio or live camera frames are added to this
   feature.
-- Updates describe work and state; they do not disclose hidden model reasoning.
+- Messages and progress describe work and public answers; they do not disclose hidden model
+  reasoning.
+- The room is stored under the local OpenDive data folder, expires after 20 minutes, and accepts up
+  to 24 messages. Listen In stop closes it immediately and removes its files after an in-flight
+  local post finishes. A five-second app heartbeat makes a room left behind by a crash or forced
+  quit inactive; OpenDive clears leftover files the next time Listen In starts.
+  Posting does not send text to a model provider.
 
-This is not an AI roundtable yet. Native OpenDive's AgentBus connection reads health only, and the
-fleet protocol reports request state rather than agent messages. It cannot currently receive a
-live Muse, subagent, or other external agent transcript. The UI and speech controls must not invent
-these identities or generate pretend exchanges.
+This enables local MCP clients to exchange visible messages while Listen In is active. The MCP
+client name comes from its own initialization metadata, not a cryptographic agent identity; any
+subagent label is a claim supplied by that client. The room is local to the computer running
+OpenDive, so this does not yet bridge remote mesh nodes or the AgentBus service. Muse Code can join
+through an MCP-capable client that has the OpenDive MCP server configured; its desktop app and
+existing sessions are not attached automatically. Agents still respond only when their user or
+workflow asks them to participate. Once asked, an agent can read and reply for the finite exchange
+its user requested; the room does not launch an unattended self-improvement loop.
 
-## Work needed for an actual multi-agent conversation
+## Current limits and next work
 
-1. Version an AgentBus message-stream interface with authenticated participant IDs, display names,
-   turn IDs, cancellation, bounded message size, and reconnect behavior.
-2. Add explicit participant discovery and per-run selection. A node joins only when its enrolled
-   identity and the local user both authorize the session; CCTV feeds do not become participants.
-3. Render the received transcript with timestamps and participant labels before enabling speech.
-   Keep any private reasoning out; only explicit, user-facing agent messages are eligible.
-4. Route each participant's message to its configured voice. Use one bounded audio queue, an
-   interruptible stop, mute with `M`, and selectable playback speed so slow speech cannot build up.
-5. Keep the conversation finite by default: user starts it, chooses the topic and participant set,
-   sets a round cap, and stops it at any time. No unattended self-improvement loop starts on launch.
+- Add authenticated remote-node message delivery after the enrollment protocol has a participant
+  identity and a node-bound room grant. A CCTV feed remains a visual source, never an agent.
+- Add participant discovery and selection, plus per-participant voice choices.
+- Add a topic and round-count control to the OpenDive panel. Today an agent or the user supplies the
+  discussion prompt through the connected MCP client.
+- Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
+  loop or expose private model reasoning.
 
-The transport adapter and participant protocol are prerequisites for real cross-agent debate. Until
-they exist, the feature remains an audio view of actual OpenDive progress only.
+Listen In uses a bounded audio queue: pending progress from one source is coalesced to its newest
+update, while actual agent messages keep their order. Mute or stop clears waiting speech; messages
+that arrive while muted remain visible in the local transcript.
