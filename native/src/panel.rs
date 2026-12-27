@@ -71,6 +71,8 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         (" at 1.5x", SpeechSpeed::Fast),
         (" at 1 5x speed", SpeechSpeed::Fast),
         (" at one point five x speed", SpeechSpeed::Fast),
+        (" at 2x playback", SpeechSpeed::Double),
+        (" at double playback", SpeechSpeed::Double),
         (" at 2x speed", SpeechSpeed::Double),
         (" at 2x", SpeechSpeed::Double),
         (" at two x speed", SpeechSpeed::Double),
@@ -89,9 +91,28 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         "have all models and agents debate about ",
         "let all models and agents debate about ",
         "let all agents debate about ",
+        "have all available agents and subagents discuss ",
+        "let all available agents and subagents discuss ",
+        "have all available agents and subagents talk to each other about ",
+        "let all available agents and subagents talk to each other about ",
+        "have all available agents and subagents argue about ",
+        "let all available agents and subagents argue about ",
+        "let all available agents and subagents debate about ",
+        "let all available agents and subagents debate ",
+        "have all available agents and subagents debate about ",
+        "have all available agents and subagents debate ",
         "have all agents and subagents debate about ",
+        "have all agents and subagents debate ",
         "let all agents and subagents debate about ",
         "have all ais and subagents debate about ",
+        "have all ais, agents, and subagents debate about ",
+        "have all the ais, agents and sub agents debate about ",
+        "have all the ais, agents and subagents debate about ",
+        "have all the ais, agents and subagents debate ",
+        "have all ais, agents and sub agents debate about ",
+        "have all ais, agents and subagents debate about ",
+        "let all ais, agents and subagents debate about ",
+        "let all ais, agents, and subagents debate about ",
         "let all ais and subagents debate about ",
         "have all ais and agents debate about ",
         "let all ais and agents debate about ",
@@ -100,22 +121,47 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         "have all models and agents talk to each other about ",
         "let all models and agents talk to each other about ",
         "have all ais and subagents talk to each other about ",
+        "have all ais, agents, and subagents talk to each other about ",
+        "have all the ais, agents and sub agents talk to each other about ",
+        "have all the ais, agents and subagents talk to each other about ",
+        "have all ais, agents and sub agents talk to each other about ",
+        "have all ais, agents and subagents talk to each other about ",
+        "let all ais, agents and subagents talk to each other about ",
+        "let all ais, agents, and subagents talk to each other about ",
         "let all ais and subagents talk to each other about ",
         "have all agents discuss ",
         "let all agents discuss ",
         "have all models and agents discuss ",
         "let all models and agents discuss ",
         "have all ais and subagents discuss ",
+        "have all ais, agents, and subagents discuss ",
+        "have all the ais, agents and sub agents discuss ",
+        "have all the ais, agents and subagents discuss ",
+        "have all ais, agents and sub agents discuss ",
+        "have all ais, agents and subagents discuss ",
+        "let all ais, agents and subagents discuss ",
+        "let all ais, agents, and subagents discuss ",
         "let all ais and subagents discuss ",
         "have all agents argue about ",
         "let all agents argue about ",
         "have all models and agents argue about ",
         "let all models and agents argue about ",
         "have all ais and subagents argue about ",
+        "have all ais, agents, and subagents argue about ",
+        "have all the ais, agents and sub agents argue about ",
+        "have all the ais, agents and subagents argue about ",
+        "have all ais, agents and sub agents argue about ",
+        "have all ais, agents and subagents argue about ",
+        "let all ais, agents and subagents argue about ",
+        "let all ais, agents, and subagents argue about ",
         "let all ais and subagents argue about ",
         "start a live conversation between all agents about ",
         "start a live conversation between all ais and subagents about ",
         "start a live conversation between all ais, agents, and subagents about ",
+        "start a live conversation between all the ais, agents and sub agents about ",
+        "start a live conversation between all the ais, agents and subagents about ",
+        "start a live conversation between all ais, agents and sub agents about ",
+        "start a live conversation between all ais, agents and subagents about ",
         "start a live agent debate about ",
         "start agent debate about ",
         "start debate about ",
@@ -141,7 +187,12 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
             return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
         };
         let count = topic[index + 5..].trim().to_ascii_lowercase();
-        let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
+        let Some(count) = count
+            .strip_suffix(" replies each")
+            .or_else(|| count.strip_suffix(" replies"))
+            .or_else(|| count.strip_suffix(" rounds"))
+            .or_else(|| count.strip_suffix(" round"))
+        else {
             return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
         };
         let topic = topic[..index]
@@ -421,7 +472,7 @@ impl SettingsView {
 pub const LEVELS: usize = 60;
 const MODEL_INVITE_CONFIRM_WINDOW: Duration = Duration::from_secs(30);
 const MODEL_INVITE_MAX_WAIT: Duration = Duration::from_secs(90);
-const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After this message finishes, say start with configured models to confirm within 30 seconds, MCP only to start without them, or no to cancel.";
+const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After reading this disclosure, type no to cancel. To start without configured models or invite configured models, wait until this message finishes; within 30 seconds, say or type MCP only, or say start with configured models or type yes.";
 
 struct PendingModelInvite {
     topic: String,
@@ -998,6 +1049,68 @@ impl Panel {
         });
     }
 
+    /// Handles typed Listen In requests before they reach the computer-control model.
+    fn handle_listen_in_command(&mut self, words: &str) -> bool {
+        if let Some(speed) = speech_speed_command(words) {
+            self.set_speech_speed(speed);
+            let label = speech_speed_label(speed);
+            self.desktop.speak_at_speed(&format!("Speech speed set to {label}."), speed);
+            self.entries.push(Entry::Note {
+                text: format!("Speech speed set to {label}."),
+                about: None,
+            });
+            return true;
+        }
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+            if let Some(max_agent_turns) = max_agent_turns {
+                if let Some(speed) = speed {
+                    self.set_speech_speed(speed);
+                }
+                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+            } else {
+                self.desktop.speak("Choose between one and six agent replies per participant.");
+            }
+            return true;
+        }
+        if listen_in_command(words) {
+            if !self.listen_in_active {
+                self.toggle_listen_in();
+            }
+            return true;
+        }
+        match spoken_command(words).as_str() {
+            "stop listen in" | "end listen in" | "stop agent listen in" => {
+                if self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                true
+            }
+            "mute listen in" | "mute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = true;
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in muted. Say “unmute listen-in” to resume.".into(),
+                        about: None,
+                    });
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            "unmute listen in" | "unmute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = false;
+                    self.speak_live_update("OpenDive", "listen-in audio resumed");
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn speak_live_update(&self, identity: &str, text: &str) {
         if !self.listen_in_active || self.listen_in_muted {
             return;
@@ -1530,8 +1643,8 @@ impl Panel {
                 "start with configured models" | "invite configured models" | "yes start with configured models"
             )
         {
-            if spoken && finished_at.is_none() {
-                return Some(true);
+            if finished_at.is_none() {
+                return if spoken { Some(true) } else { Some(false) };
             }
             self.pending_model_invite = None;
             self.start_listen_in_now(&topic, max_agent_turns, true);
@@ -1540,6 +1653,9 @@ impl Panel {
             command.as_str(),
             "mcp only" | "start mcp only" | "agents only" | "start with agents only"
         ) {
+            if finished_at.is_none() {
+                return if spoken { Some(true) } else { Some(false) };
+            }
             self.pending_model_invite = None;
             self.start_listen_in_now(&topic, max_agent_turns, false);
             Some(true)
@@ -2083,7 +2199,9 @@ impl Panel {
 
     /// The box is written in.
     pub fn type_line(&mut self, line: &str) {
-        self.desktop.stop_speaking();
+        if self.pending_model_invite.is_none() {
+            self.desktop.stop_speaking();
+        }
         self.error.clear();
         line.clone_into(&mut self.line);
     }
@@ -2102,9 +2220,15 @@ impl Panel {
             let words = self.line.trim().to_owned();
             match self.resolve_pending_model_invite(&words, false) {
                 Some(true) => self.line.clear(),
-                Some(false) => self.error = "Say or type Start with configured models, MCP only, or No.".into(),
+                Some(false) => self.error = "Wait for the provider disclosure to finish before choosing Start with configured models or MCP only. Type No to cancel now.".into(),
                 None => {}
             }
+            return;
+        }
+        let words = self.line.trim().to_owned();
+        if self.pending_invite.is_none() && self.pending_camera.is_none() && self.handle_listen_in_command(&words) {
+            self.line.clear();
+            self.error.clear();
             return;
         }
         if spoken_command(&self.line) == "forget camera approvals" {
@@ -2666,6 +2790,7 @@ mod listen_in_command_tests {
             "Have all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+
             "Let all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
@@ -2674,6 +2799,7 @@ mod listen_in_command_tests {
             "Have all agents discuss how to reduce OpenDive voice latency at 2x speed",
             "Let all agents discuss how to reduce OpenDive voice latency at 2x speed",
             "Have all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs, agents and subagents discuss how to reduce OpenDive voice latency at 2x speed",
             "Let all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
             "Have all agents argue about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents argue about how to reduce OpenDive voice latency at 2x speed",
@@ -2692,6 +2818,17 @@ mod listen_in_command_tests {
 
     #[test]
     fn natural_agent_discussion_phrase_keeps_the_requested_reply_limit() {
+        let phrase = "Have all available agents and subagents debate OpenDive latency and Skydive parity for six replies each at 2x playback";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("OpenDive latency and Skydive parity", Some(6), Some(SpeechSpeed::Double), true))
+        );
+        let phrase =
+            "Have all the AIs, agents and sub agents argue about OpenDive parity for six replies each at 2x playback";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double), true))
+        );
         let phrase = "Have all AIs and subagents talk to each other about faster public review loops for six rounds at 2x speed";
         assert_eq!(
             roundtable_topic(phrase),
@@ -2750,10 +2887,38 @@ mod listen_in_command_tests {
         desktop.disclosure_finished.set(false);
         panel.type_line("yes");
         panel.submit();
+        assert!(!panel.listen_in_active());
+        assert!(panel.pending_model_invite.is_some());
+        assert!(desktop.roundtables.borrow().is_empty());
+
+        desktop.disclosure_finished.set(true);
+        panel.type_line("yes");
+        panel.submit();
         assert!(panel.listen_in_active());
         assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 3, true)]);
     }
 
+    #[test]
+    fn typed_all_agent_discussion_routes_to_the_roundtable_confirmation_flow() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.type_line("Have all AIs, agents, and subagents discuss OpenDive parity for six rounds at 2x speed");
+        panel.submit();
+
+        assert!(!panel.busy());
+        assert!(!panel.listen_in_active());
+        assert!(panel.pending_model_invite.is_some());
+        assert!(desktop.sent("send ").is_empty());
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+
+        panel.type_line("Start with configured models");
+        panel.submit();
+
+        assert!(panel.listen_in_active());
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 6, true)]);
+        assert!(desktop.sent("send ").is_empty());
+    }
     #[test]
     fn spoken_confirmation_needs_the_specific_phrase_and_expires() {
         let desktop = Rc::new(FakeDesktop::default());
@@ -2798,6 +2963,10 @@ mod listen_in_command_tests {
         let desktop = Rc::new(FakeDesktop::default());
         let mut panel = Panel::new(desktop.clone(), false);
         panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finished.set(false);
+        panel.hear(true, "MCP only");
+        assert!(desktop.roundtables.borrow().is_empty());
+        desktop.disclosure_finished.set(true);
         panel.hear(true, "MCP only");
         assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 2, false)]);
 
