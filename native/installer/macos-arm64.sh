@@ -2,7 +2,7 @@
 # Build a portable Apple silicon package on macOS. No hosted runner or signing account.
 set -eu
 cd "$(dirname "$0")/../.."
-version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+version=$(sed -n '/^\[workspace.package\]/,/^\[workspace.dependencies\]/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 test -n "$version"
 cargo build --locked --release --target aarch64-apple-darwin -p opendive-native
 out="$PWD/target/release/installer"
