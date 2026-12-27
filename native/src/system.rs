@@ -1045,13 +1045,17 @@ impl Desktop for SystemDesktop {
     }
 
     fn speak(&self, text: &str) {
+        self.speak_at_speed(text, crate::desktop::SpeechSpeed::Normal);
+    }
+
+    fn speak_at_speed(&self, text: &str, speed: crate::desktop::SpeechSpeed) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         self.stop_speaking();
         let started = Instant::now();
-        match opendive_platform::speak(text) {
+        match opendive_platform::speak_at_speed(text, speed.multiplier()) {
             Ok(speech) => {
                 let id = speech.id();
                 *locked(&self.speaking) = Some(speech);

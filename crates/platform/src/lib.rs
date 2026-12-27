@@ -27,5 +27,5 @@ pub use launcher::SystemLauncher;
 pub use mac_controls::SystemControls;
 pub use microphone::{InputDevice, InputHealth, Listening, input_devices};
 pub use screen::SystemScreen;
-pub use speech::{Speaking, speak};
+pub use speech::{Speaking, speak, speak_at_speed};
 pub use system::{from_store, system};

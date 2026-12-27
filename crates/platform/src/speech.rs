@@ -60,6 +60,12 @@ impl Drop for Speaking {
 /// Starts speaking a short, completed response. The key is read from the process environment and
 /// sent only in the HTTPS header. It is never placed in a command line, log, or saved file.
 pub fn speak(text: &str) -> Result<Speaking, String> {
+    speak_at_speed(text, 1.0)
+}
+
+/// Starts interruptible speech at a requested rate. Values outside the supported range are
+/// clamped so a bad setting cannot create an unusable output stream.
+pub fn speak_at_speed(text: &str, speed: f32) -> Result<Speaking, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("There is no response to speak.".into());
@@ -78,6 +84,7 @@ pub fn speak(text: &str) -> Result<Speaking, String> {
     let worker_finished = finished.clone();
     let worker_fallback = local_fallback.clone();
     let text = text.to_owned();
+    let speed = if speed.is_finite() { speed.clamp(0.75, 2.0) } else { 1.0 };
     thread::Builder::new()
         .name("opendive-speech".into())
         .spawn(move || {
@@ -85,10 +92,10 @@ pub fn speak(text: &str) -> Result<Speaking, String> {
             let attempted_elevenlabs = key.is_some();
             let voice = voice_id();
             let streamed =
-                key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, &worker_cancelled, &worker_active).unwrap_or(false));
+                key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, speed, &worker_cancelled, &worker_active).unwrap_or(false));
             if !streamed && !worker_cancelled.load(Ordering::Acquire) {
                 worker_fallback.store(attempted_elevenlabs, Ordering::Release);
-                speak_locally(&text, &worker_cancelled, &worker_active);
+                speak_locally(&text, speed, &worker_cancelled, &worker_active);
             }
             worker_active.store(false, Ordering::Release);
             worker_finished.store(true, Ordering::Release);
@@ -132,12 +139,23 @@ fn voice_id() -> String {
 }
 
 /// Plays the response as it arrives. Returns `true` once any streamed audio has been accepted.
-fn stream_elevenlabs(key: &str, voice: &str, text: &str, cancelled: &Arc<AtomicBool>, active: &AtomicBool) -> Result<bool, String> {
+fn stream_elevenlabs(
+    key: &str,
+    voice: &str,
+    text: &str,
+    speed: f32,
+    cancelled: &Arc<AtomicBool>,
+    active: &AtomicBool,
+) -> Result<bool, String> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(true);
     }
 
-    let mut playback = Playback::open(cancelled.clone())?;
+    // ElevenLabs accepts a bounded speed range. Resampling covers the rest so 2x remains close
+    // to double speed on every output device.
+    let voice_speed = (1.1 * speed).clamp(0.7, 1.2);
+    let playback_speed = 1.1 * speed / voice_speed;
+    let mut playback = Playback::open(cancelled.clone(), playback_speed)?;
     let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000");
     let agent = elevenlabs_agent();
     let body = json!({
@@ -147,7 +165,7 @@ fn stream_elevenlabs(key: &str, voice: &str, text: &str, cancelled: &Arc<AtomicB
             "stability": 0.5,
             "similarity_boost": 0.82,
             "style": 0.0,
-            "speed": 1.1,
+            "speed": voice_speed,
             "use_speaker_boost": false
         }
     })
@@ -236,7 +254,7 @@ struct Playback {
 }
 
 impl Playback {
-    fn open(cancelled: Arc<AtomicBool>) -> Result<Self, String> {
+    fn open(cancelled: Arc<AtomicBool>, speed: f32) -> Result<Self, String> {
         let host = cpal::default_host();
         #[cfg(windows)]
         let device = {
@@ -264,10 +282,42 @@ impl Playback {
             phase: 0.0,
         }));
         let stream = match config.sample_format() {
-            SampleFormat::F32 => output_stream::<f32>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
-            SampleFormat::I16 => output_stream::<i16>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
-            SampleFormat::I32 => output_stream::<i32>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
-            SampleFormat::U16 => output_stream::<u16>(&device, stream_config, buffer.clone(), sample_rate, channels, cancelled.clone()),
+            SampleFormat::F32 => output_stream::<f32>(
+                &device,
+                stream_config,
+                buffer.clone(),
+                sample_rate,
+                channels,
+                speed,
+                cancelled.clone(),
+            ),
+            SampleFormat::I16 => output_stream::<i16>(
+                &device,
+                stream_config,
+                buffer.clone(),
+                sample_rate,
+                channels,
+                speed,
+                cancelled.clone(),
+            ),
+            SampleFormat::I32 => output_stream::<i32>(
+                &device,
+                stream_config,
+                buffer.clone(),
+                sample_rate,
+                channels,
+                speed,
+                cancelled.clone(),
+            ),
+            SampleFormat::U16 => output_stream::<u16>(
+                &device,
+                stream_config,
+                buffer.clone(),
+                sample_rate,
+                channels,
+                speed,
+                cancelled.clone(),
+            ),
             _ => return Err("The audio output format is not supported.".into()),
         }
         .map_err(|_| "The audio output stream could not start.".to_owned())?;
@@ -309,13 +359,14 @@ fn output_stream<T>(
     buffer: Arc<Mutex<AudioBuffer>>,
     sample_rate: u32,
     channels: u16,
+    speed: f32,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::Error>
 where
     T: Sample + SizedSample + FromSample<f32>,
 {
     let channels = usize::from(channels).max(1);
-    let step = ELEVENLABS_RATE as f32 / sample_rate.max(1) as f32;
+    let step = ELEVENLABS_RATE as f32 / sample_rate.max(1) as f32 * speed;
     device.build_output_stream(
         config,
         move |output: &mut [T], _| {
@@ -336,8 +387,8 @@ where
     )
 }
 
-fn speak_locally(text: &str, cancelled: &AtomicBool, active: &AtomicBool) {
-    let Ok(mut child) = local_speech(text) else { return };
+fn speak_locally(text: &str, speed: f32, cancelled: &AtomicBool, active: &AtomicBool) {
+    let Ok(mut child) = local_speech(text, speed) else { return };
     active.store(true, Ordering::Release);
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -352,15 +403,16 @@ fn speak_locally(text: &str, cancelled: &AtomicBool, active: &AtomicBool) {
     }
 }
 
-fn local_speech(text: &str) -> Result<Child, String> {
+fn local_speech(text: &str, speed: f32) -> Result<Child, String> {
     #[cfg(windows)]
     {
         use base64::Engine;
         use std::os::windows::process::CommandExt;
 
         let text = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let speed = speed.to_string();
         let script = format!(
-            "Add-Type -AssemblyName System.Speech; $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text}')); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; try {{ $speaker.Speak($text) }} finally {{ $speaker.Dispose() }}"
+            "Add-Type -AssemblyName System.Speech; $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text}')); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; $speaker.Rate = [int]([math]::Round(({speed} - 1.0) * 10)); try {{ $speaker.Speak($text) }} finally {{ $speaker.Dispose() }}"
         );
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
@@ -372,15 +424,18 @@ fn local_speech(text: &str) -> Result<Child, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let rate = ((175.0 * speed).round() as u32).to_string();
         return Command::new("/usr/bin/say")
-            .arg(text)
+            .args(["-r", &rate, text])
             .spawn()
             .map_err(|error| format!("macOS speech could not start: {error}"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let rate = ((speed - 1.0) * 100.0).round() as i32;
+        let rate = rate.to_string();
         return Command::new("spd-say")
-            .arg(text)
+            .args(["-r", &rate, text])
             .spawn()
             .map_err(|error| format!("System speech could not start: {error}"));
     }
