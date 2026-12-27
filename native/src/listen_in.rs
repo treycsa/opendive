@@ -22,7 +22,9 @@ struct Inner {
 
 struct State {
     generation: u64,
+    progress_revision: u64,
     pending: VecDeque<SpeechRequest>,
+    recent_event_ids: VecDeque<String>,
     closed: bool,
 }
 
@@ -31,6 +33,7 @@ pub(crate) struct SpeechRequest {
     pub text: String,
     pub speed: SpeechSpeed,
     pub generation: u64,
+    progress_revision: u64,
     progress_key: Option<String>,
     pub event_id: Option<String>,
 }
@@ -41,7 +44,9 @@ impl Default for ListenInSpeechQueue {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
                     generation: 0,
+                    progress_revision: 0,
                     pending: VecDeque::new(),
+                    recent_event_ids: VecDeque::new(),
                     closed: false,
                 }),
                 ready: Condvar::new(),
@@ -52,7 +57,8 @@ impl Default for ListenInSpeechQueue {
 
 impl ListenInSpeechQueue {
     /// Keep the newest pending progress update from each source, so speech does not trail behind
-    /// the desktop when many status changes arrive quickly.
+    /// the desktop when many status changes arrive quickly. A newer update also invalidates stale
+    /// progress the worker already dequeued but has not started playing.
     pub fn update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
         let identity = bounded(identity, MAX_IDENTITY_CHARS);
         let text = bounded(text, MAX_UPDATE_CHARS);
@@ -77,11 +83,14 @@ impl ListenInSpeechQueue {
             state.pending.remove(index);
         }
         let generation = state.generation;
+        state.progress_revision = state.progress_revision.wrapping_add(1);
+        let progress_revision = state.progress_revision;
         state.pending.push_back(SpeechRequest {
             identity: identity.clone(),
             text,
             speed,
             generation,
+            progress_revision,
             progress_key: Some(identity),
             event_id: None,
         });
@@ -102,24 +111,35 @@ impl ListenInSpeechQueue {
         if state.closed {
             return false;
         }
+        if state.recent_event_ids.iter().any(|known| known == &id) {
+            return true;
+        }
         if state.pending.iter().any(|item| item.event_id.as_deref() == Some(&id)) {
             return true;
         }
+        state.progress_revision = state.progress_revision.wrapping_add(1);
+        // A public agent reply is more useful to hear promptly than stale status speech. Keep
+        // every queued agent reply in order, but drop pending progress. The revision also
+        // invalidates a progress request the worker already dequeued but has not started playing.
+        state.pending.retain(|item| item.progress_key.is_none());
         if state.pending.len() == MAX_PENDING_UPDATES {
-            let Some(index) = state.pending.iter().position(|item| item.progress_key.is_some()) else {
-                return false;
-            };
-            state.pending.remove(index);
+            return false;
         }
         let generation = state.generation;
+        let progress_revision = state.progress_revision;
         state.pending.push_back(SpeechRequest {
             identity,
             text,
             speed,
             generation,
+            progress_revision,
             progress_key: None,
-            event_id: Some(id),
+            event_id: Some(id.clone()),
         });
+        if state.recent_event_ids.len() == MAX_PENDING_UPDATES {
+            state.recent_event_ids.pop_front();
+        }
+        state.recent_event_ids.push_back(id);
         self.inner.ready.notify_one();
         true
     }
@@ -136,7 +156,10 @@ impl ListenInSpeechQueue {
     /// or a newer response has not changed the generation since the worker took it.
     pub fn requeue_if_current(&self, request: &SpeechRequest) -> bool {
         let mut state = locked(&self.inner.state);
-        if state.closed || state.generation != request.generation {
+        if state.closed
+            || state.generation != request.generation
+            || (request.progress_key.is_some() && state.progress_revision != request.progress_revision)
+        {
             return false;
         }
         if let Some(event_id) = &request.event_id {
@@ -154,6 +177,7 @@ impl ListenInSpeechQueue {
                 text: request.text.clone(),
                 speed: request.speed,
                 generation: request.generation,
+                progress_revision: request.progress_revision,
                 progress_key: None,
                 event_id: Some(event_id.clone()),
             });
@@ -175,6 +199,7 @@ impl ListenInSpeechQueue {
                 text: request.text.clone(),
                 speed: request.speed,
                 generation: request.generation,
+                progress_revision: request.progress_revision,
                 progress_key: Some(request.identity.clone()),
                 event_id: None,
             });
@@ -206,6 +231,15 @@ impl ListenInSpeechQueue {
 
     pub fn is_current(&self, generation: u64) -> bool {
         locked(&self.inner.state).generation == generation
+    }
+
+    /// Whether a dequeued request may begin playing. New agent messages supersede progress that
+    /// has not started yet, while agent replies keep their FIFO order until mute or stop.
+    pub fn should_play(&self, request: &SpeechRequest) -> bool {
+        let state = locked(&self.inner.state);
+        !state.closed
+            && state.generation == request.generation
+            && (request.progress_key.is_none() || state.progress_revision == request.progress_revision)
     }
 
     #[cfg(test)]
@@ -293,6 +327,62 @@ mod tests {
         assert_eq!(pending.len(), MAX_PENDING_UPDATES);
         assert!(pending.iter().all(|(identity, _)| identity == "Muse Code"));
         assert!(!queue.message("overflow", "Claude Code", "late", SpeechSpeed::Double));
+    }
+
+    #[test]
+    fn agent_messages_skip_waiting_progress_without_reordering_agent_messages() {
+        let queue = ListenInSpeechQueue::default();
+        queue.update("OpenDive", "waiting for an agent", SpeechSpeed::Normal);
+        assert!(queue.message("event-1", "Muse", "opening position", SpeechSpeed::Double));
+        queue.update("Fleet", "node is still connected", SpeechSpeed::Fast);
+        assert!(queue.message("event-2", "Claude Code", "challenge and evidence", SpeechSpeed::Double));
+
+        assert_eq!(
+            queue.pending(),
+            vec![
+                ("Muse".to_owned(), "opening position".to_owned()),
+                ("Claude Code".to_owned(), "challenge and evidence".to_owned())
+            ]
+        );
+        assert_eq!(queue.next().unwrap().event_id.as_deref(), Some("event-1"));
+        assert_eq!(queue.next().unwrap().event_id.as_deref(), Some("event-2"));
+    }
+
+    #[test]
+    fn new_agent_message_invalidates_dequeued_progress_that_has_not_started() {
+        let queue = ListenInSpeechQueue::default();
+        queue.update("OpenDive", "old status", SpeechSpeed::Normal);
+        let waiting = queue.next().unwrap();
+        assert!(queue.should_play(&waiting));
+
+        assert!(queue.message("event-1", "Muse", "new public reply", SpeechSpeed::Double));
+
+        assert!(!queue.should_play(&waiting));
+        assert_eq!(queue.next().unwrap().event_id.as_deref(), Some("event-1"));
+    }
+
+    #[test]
+    fn newer_progress_invalidates_old_dequeued_progress() {
+        let queue = ListenInSpeechQueue::default();
+        queue.update("OpenDive", "first status", SpeechSpeed::Normal);
+        let old = queue.next().unwrap();
+
+        queue.update("OpenDive", "newest status", SpeechSpeed::Fast);
+
+        assert!(!queue.should_play(&old));
+        let newest = queue.next().unwrap();
+        assert!(queue.should_play(&newest));
+        assert_eq!(newest.text, "newest status");
+    }
+
+    #[test]
+    fn agent_message_duplicate_is_ignored_after_its_first_turn_is_dequeued() {
+        let queue = ListenInSpeechQueue::default();
+        assert!(queue.message("event-1", "Muse", "one public reply", SpeechSpeed::Double));
+        assert_eq!(queue.next().unwrap().event_id.as_deref(), Some("event-1"));
+
+        assert!(queue.message("event-1", "Muse", "one public reply", SpeechSpeed::Double));
+        assert!(queue.pending().is_empty());
     }
 
     #[test]
