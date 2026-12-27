@@ -20,9 +20,7 @@ control it when Talk is already listening. The roundtable topic, reply limit, an
 
 Phrases such as “Have all agents discuss [topic]” and “Start a live conversation between all AIs,
 agents, and subagents about [topic]” first explain that configured model providers may be remote and
-ask for confirmation. After the disclosure finishes, within 30 seconds say “start with configured
-models” or type “yes” to invite them, choose “MCP only” to start without configured models, or say
-“no” to cancel. Opening another panel page, minimizing, muting the microphone, or saying stop cancels
+ask for confirmation. After reading the visible disclosure, type no to cancel. To start without configured models or invite them, wait until the spoken disclosure finishes; within 30 seconds, say or type MCP only, or say “start with configured models” or type “yes”. Opening another panel page, minimizing, muting the microphone, or saying stop cancels
 the pending confirmation. No room or provider request starts before
 that choice. After confirmation, OpenDive invites the saved model on each enrolled node. Each model starts with the topic, then
 responds to new public room messages under a visible provider and model label. Its provider can be
