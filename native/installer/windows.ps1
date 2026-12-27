@@ -5,12 +5,23 @@
 # It needs WiX 3: GitHub's Windows machines have it, and say where in WIX. The installer is written
 # to target\release\installer, named as the website expects: its newest file is the one handed out.
 
-param([string]$Program)
+param([string]$Program, [string]$McpProgram)
 
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 if (-not $Program) { $Program = Join-Path $root 'target\release\opendive.exe' }
 $Program = (Resolve-Path $Program).Path
+if (-not $McpProgram) {
+    Push-Location $root
+    try {
+        cargo build --locked --release -p opendive-mcp
+        if ($LASTEXITCODE -ne 0) { throw 'MCP server build failed.' }
+    } finally {
+        Pop-Location
+    }
+    $McpProgram = Join-Path $root 'target\release\opendive-mcp.exe'
+}
+$McpProgram = (Resolve-Path $McpProgram).Path
 
 # The version is the workspace's, the one line that starts so in Cargo.toml.
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
@@ -22,6 +33,7 @@ $object = Join-Path $out 'opendive.wixobj'
 $msi = Join-Path $out "opendive_${version}_x64_en-US.msi"
 
 & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dVersion=$version" "-dProgram=$Program" `
+    "-dMcpProgram=$McpProgram" `
     "-dIcon=$(Join-Path $root 'native\icons\opendive.ico')" -out $object (Join-Path $PSScriptRoot 'opendive.wxs')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 # 1076: the installer may be run over a newer version, which the check warns of.

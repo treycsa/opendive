@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The Windows installer, for WiX 3. windows.ps1 builds it, and gives it the version and the program.
+  The Windows installer, for WiX 3. windows.ps1 builds it, and gives it the version, program, and MCP server.
 
   It installs for everyone on the computer, into Program Files, with a shortcut in the Start menu
   and one on the desktop. The upgrade code and the component ids are those of the installers before
@@ -29,6 +29,9 @@
         <Directory Id="INSTALLDIR" Name="opendive">
           <Component Id="Path" Guid="{BE0762CF-615C-5747-8958-09AADD645470}" Win64="yes">
             <File Id="Path" Name="opendive.exe" Source="$(var.Program)" KeyPath="yes" Checksum="yes" />
+          </Component>
+          <Component Id="McpServer" Guid="{1B06F294-63DC-4364-83FC-421BF7F2B6E2}" Win64="yes">
+            <File Id="OpenDiveMcp" Name="opendive-mcp.exe" Source="$(var.McpProgram)" KeyPath="yes" Checksum="yes" />
           </Component>
           <Component Id="RegistryEntries" Guid="{D49368A2-F503-5FBD-8BC1-73F68C41C2B6}" Win64="yes">
             <RegistryValue Root="HKMU" Key="Software\opendive\opendive" Name="InstallDir" Value="[INSTALLDIR]" Type="string" KeyPath="yes" />
@@ -61,6 +64,7 @@
 
     <Feature Id="MainProgram" Title="opendive" Level="1" Absent="disallow" AllowAdvertise="no" ConfigurableDirectory="INSTALLDIR">
       <ComponentRef Id="Path" />
+      <ComponentRef Id="McpServer" />
       <ComponentRef Id="RegistryEntries" />
       <ComponentRef Id="ApplicationShortcut" />
       <ComponentRef Id="ApplicationShortcutDesktop" />
