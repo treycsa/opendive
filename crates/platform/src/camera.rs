@@ -9,6 +9,10 @@ const MAX_WIDTH: u32 = 640;
 #[cfg(target_os = "macos")]
 const MAX_HEIGHT: u32 = 480;
 #[cfg(target_os = "macos")]
+const MAX_SOURCE_WIDTH: u32 = 1920;
+#[cfg(target_os = "macos")]
+const MAX_SOURCE_HEIGHT: u32 = 1080;
+#[cfg(target_os = "macos")]
 const MAX_JPEG_BYTES: usize = 512 * 1024;
 
 #[cfg(any(target_os = "macos", test))]
@@ -95,7 +99,7 @@ impl SystemCamera {
         use std::time::Duration;
 
         use nokhwa::pixel_format::RgbFormat;
-        use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
+        use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
         use nokhwa::{Camera, nokhwa_initialize};
 
         let (sender, receiver) = mpsc::channel();
@@ -110,22 +114,32 @@ impl SystemCamera {
             return Err("Camera startup was cancelled.".to_owned());
         }
 
-        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(CameraFormat::new_from(
-            MAX_WIDTH,
-            MAX_HEIGHT,
-            FrameFormat::MJPEG,
-            15,
-        )));
+        // The camera's supported pixel formats vary by device. `Closest` with MJPEG fails when
+        // the built-in camera only exposes NV12 or YUYV, even when both can decode to RGB. Let
+        // nokhwa pick the fastest supported format, then downscale each frame to our wire bound.
+        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
         let mut camera =
             Camera::new(CameraIndex::Index(0), requested).map_err(|error| format!("The camera could not be opened: {error}"))?;
         if cancelled() {
             let _ = camera.stop_stream();
             return Err("Camera startup was cancelled.".to_owned());
         }
-        let resolution = camera.camera_format().resolution();
-        if resolution.width() == 0 || resolution.height() == 0 || resolution.width() > MAX_WIDTH || resolution.height() > MAX_HEIGHT {
-            return Err("The camera did not provide a supported frame size up to 640×480.".to_owned());
+        let format = camera.camera_format();
+        let resolution = format.resolution();
+        if resolution.width() == 0
+            || resolution.height() == 0
+            || resolution.width() > MAX_SOURCE_WIDTH
+            || resolution.height() > MAX_SOURCE_HEIGHT
+        {
+            return Err("The camera did not provide a supported input frame up to 1920×1080.".to_owned());
         }
+        crate::log::write(&format!(
+            "camera source opened: {}x{} {} at {} fps",
+            resolution.width(),
+            resolution.height(),
+            format.format(),
+            format.frame_rate()
+        ));
 
         Ok(Self { camera })
     }
