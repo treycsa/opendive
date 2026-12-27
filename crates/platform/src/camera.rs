@@ -133,6 +133,17 @@ impl SystemCamera {
             return Err("The camera did not provide a supported input frame up to 1920×1080.".to_owned());
         }
 
+        // Camera::new configures the AVFoundation device but does not start its capture session.
+        // Without opening the stream, AVFoundation's frame receiver waits forever and the preview
+        // can be marked active without ever delivering a frame.
+        camera
+            .open_stream()
+            .map_err(|error| format!("The camera stream could not be started: {error}"))?;
+        if cancelled() {
+            let _ = camera.stop_stream();
+            return Err("Camera startup was cancelled.".to_owned());
+        }
+
         Ok(Self { camera })
     }
 
