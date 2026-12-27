@@ -1,6 +1,6 @@
 # Skydive parity map
 
-This map tracks the public ChatGPT Skydive experience against OpenDive. It is a work list, not a claim that the products have full parity. The reference is the [Skydive feature guide](https://learn.chatgpt.com/docs/features/skydive) and [OpenAI overview](https://openai.com/index/meet-skydive/), checked 2026-12-24.
+This map tracks the public ChatGPT Skydive experience against OpenDive. It is a work list, not a claim that the products have full parity. The reference is the [Skydive feature guide](https://learn.chatgpt.com/docs/features/skydive) and [OpenAI overview](https://openai.com/index/meet-skydive/), checked 2026-12-27.
 
 ## Interaction and control
 
@@ -29,8 +29,8 @@ This map tracks the public ChatGPT Skydive experience against OpenDive. It is a 
 | On-screen pointer and action captions | Implemented, limited | The overlay marks action locations and shows a short caption. |
 | Arbitrary on-screen text, drawings, and annotations | Missing | The overlay does not yet support model-authored persistent notes, drawing primitives, or annotation clearing. |
 | Custom instructions and persistent agent memory | Partial | User preferences and settings persist. A configurable custom-instructions and task-memory surface is not present. |
-| Camera/live visual context | Missing | Existing CCTV desktop feeds have status and a local wall shortcut. Live webcam capture and delivery to agents are unavailable. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
-| Multi-node control and same-goal fanout | Partial | Managed desktops exchange version and feed health over mutually authenticated TLS. One goal can reach multiple enrolled desktops with local review, independent execution and individual or group stop. The separate ScreenRead protocol is still a library. |
+| Camera/live visual context | Missing | Existing CCTV desktop feeds have status and wall shortcuts. A controller can now request a local viewer to open on selected enrolled nodes, with local approval on each node. Live camera frames still do not reach OpenDive models or agents. Webcam capture remains unavailable. Camera work is staged in `mesh-control-plan.md` with explicit pairing, OS permission, visible indicator, selected recipients, ephemeral capture, and stop requirements. |
+| Multi-node control and same-goal fanout | Implemented, bounded | Enrolled desktops exchange version, AgentBus availability, and feed health over mutually authenticated TLS. A goal can reach multiple enrolled desktops with local review, independent execution and individual or group stop. CCTV viewer requests use the same transport and target-side review. The separate ScreenRead protocol is still a library. |
 | AgentBus coordination | Partial | Settings can show local gateway health. Native OpenDive does not yet submit or receive AgentBus goals; queue work still needs a versioned adapter and node-bound session policy. |
 
 ## Safety, setup, and platform coverage
@@ -54,6 +54,7 @@ Per-step latency is dominated by one model roundtrip plus screen capture per tur
 - A synthetic local Qwen3.5:9b screen-command probe with Fast 768px took 7.149 seconds to first text and 7.258 seconds total. This measures a single screen turn, not voice endpointing or audio playback.
 - When a turn goes through the operational local gateway, its current Qwen adapter requests a complete non-streamed model answer; the HTTP handler then emits that completed answer as one SSE content chunk. The Rust client cannot show model deltas before the gateway finishes the whole turn.
 - A live snapshot on 2026-12-24 showed 5–11 seconds for short text turns and 42–88 seconds for recent screen turns. The 87.900-second log entry is from OpenDive 0.1.17; screen capture took 45–68 ms, control enumeration 57–105 ms, and speech transcription was usually under 700 ms. Model inference dominated those runs.
+- The 2026-12-27 0.1.40 fleet check covered TEESPC and three Macs. Authenticated status requests took 187–812 ms. This measures mesh health only; it does not measure model inference, screen tasks, voice turn-taking, or CCTV image delivery.
 - On 2026-12-26, the configured Mac Qwen4 endpoint returned empty 502 responses because its registered launchd job had exited. Restarting only that job briefly restored `/v1/models`; the job exited again and the endpoint returned another empty 502 on the next check. A short text-only request during the recovered interval took 16.543 seconds. That confirms intermittent service recovery, not realtime vision.
 - The Windows tower's already-running Ollama advertises `qwen3.5:4b` with vision. A local streamed short-command probe delivered first text in 5.467 seconds and finished in 5.487 seconds. This is a synthetic text-only check, not an end-to-end screen task measurement.
 - Cold local Ollama vision probes with a synthetic 1×1 image returned the first `qwen3.5:4b` delta in 12.420 seconds and the first `qwen3.5:9b` delta in 17.560 seconds. The requests finished immediately after the short `OK` reply. They show 4B is the faster installed vision choice, but do not establish live-screen task latency. OpenDive now keeps its selected local model loaded for ten minutes between turns to avoid repeated cold starts.

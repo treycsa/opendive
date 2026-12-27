@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.41 - 2026-12-27
+
+- Request CCTV wall opening on selected enrolled desktops or the full fleet, with separate local approval, per-node results, and no camera-frame forwarding.
+- Document current mesh and CCTV boundaries against the public Skydive feature set.
+
 ## 0.1.40 - 2026-12-27
 
 - Add managed desktop enrollment, authenticated fleet requests with local approval, independent stop controls, and CCTV status.
