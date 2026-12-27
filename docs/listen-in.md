@@ -5,8 +5,11 @@ agents. The panel button starts or stops it. Starting Listen In opens a temporar
 its public messages with enrolled OpenDive nodes running the same version through the authenticated
 Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let
 connected agents check the room, read recent public messages, follow a cursor with a wait of up to
-five seconds, and reply. Ask the agents to join the topic you want discussed. Say “start roundtable
-about [topic] for [1–6] rounds” to allow each MCP participant that many public replies; omitting the
+five seconds, and reply. Ask every active agent host to join the topic, or say “all available agents,
+join this Listen In room” in each active host. Active MCP clients should join immediately when the user
+requests all agents; each uses its initialized client name, and a real subagent may add its own
+caller-declared role label. Say “start roundtable about [topic] for [1–6] rounds” to allow each MCP
+participant that many public replies; omitting the
 count allows two. OpenDive enforces the cap across same-version enrolled nodes and `roundtable.status`
 reports turns used and remaining for observed identities. Replies are scheduled by the participating
 agent hosts, so arrival order can vary. The speech speed setting applies to these updates and other
@@ -59,10 +62,11 @@ its user requested; the room does not launch an unattended self-improvement loop
   optional subagent speaker labels are caller-claimed.
 - Add participant selection and per-participant voice choices. The global 1×, 1.5×, or 2× speech
   speed applies to all spoken output today.
-- The room does not invoke or wake models. Ask each participant through its own host to join the
-  topic; participating hosts follow public replies until their per-client cap. A CCTV feed remains a
-  visual source, never an agent. The remote roster uses a separately negotiated Fleet capability and
-  leaves the current message bridge protocol unchanged.
+- The room does not invoke or wake models. An explicit request to all agents makes each active host
+  participating in that request join without another identity-selection step; idle sessions still need
+  to be started by their own host. Participating hosts follow public replies until their per-client cap.
+  A CCTV feed remains a visual source, never an agent. The remote roster uses a separately negotiated
+  Fleet capability and leaves the current message bridge protocol unchanged.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 
