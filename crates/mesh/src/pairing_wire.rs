@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     CapabilityGrant, CompanionPairingResponse, PROTOCOL_VERSION, PairingChallenge, PairingCompletionReceipt, PairingId, PairingRole,
-    PairingSignature, ProtocolVersion,
+    PairingSignature, PairingTerminalNotice, ProtocolVersion,
 };
 
 /// One strict message in a controller/companion pairing exchange.
@@ -32,7 +32,12 @@ pub enum PairingWireMessage {
     },
     /// The controller's final signature over the exact grant and acknowledgement.
     CompletionReceipt(PairingCompletionReceipt),
-    /// A local user declined this pairing attempt.
+    /// The controller's signed terminal notice (expired or revoked) for this pairing. This is
+    /// the only wire message a companion may accept to clear `AcknowledgementSent` remotely.
+    ControllerTerminal(PairingTerminalNotice),
+    /// A local user declined this pairing attempt. Unsigned by design: it is a local signal
+    /// only and must never be treated as sufficient to clear a companion's
+    /// `AcknowledgementSent` state — only [`PairingWireMessage::ControllerTerminal`] can do that.
     Decline { pairing_id: PairingId },
 }
 
@@ -45,6 +50,7 @@ impl PairingWireMessage {
             Self::ControllerGrant(grant) => grant.pairing_id(),
             Self::CompanionAcknowledgement { pairing_id, .. } | Self::Decline { pairing_id } => *pairing_id,
             Self::CompletionReceipt(receipt) => receipt.pairing_id(),
+            Self::ControllerTerminal(notice) => notice.pairing_id(),
         }
     }
 }
@@ -72,6 +78,10 @@ enum PairingWireMessageRef<'a> {
     CompletionReceipt {
         version: ProtocolVersion,
         receipt: &'a PairingCompletionReceipt,
+    },
+    ControllerTerminal {
+        version: ProtocolVersion,
+        notice: &'a PairingTerminalNotice,
     },
     Decline {
         version: ProtocolVersion,
@@ -103,6 +113,10 @@ enum PairingWireMessageOwned {
         version: ProtocolVersion,
         receipt: PairingCompletionReceipt,
     },
+    ControllerTerminal {
+        version: ProtocolVersion,
+        notice: PairingTerminalNotice,
+    },
     Decline {
         version: ProtocolVersion,
         pairing_id: PairingId,
@@ -127,6 +141,7 @@ impl Serialize for PairingWireMessage {
                 }
             }
             Self::CompletionReceipt(receipt) => PairingWireMessageRef::CompletionReceipt { version, receipt },
+            Self::ControllerTerminal(notice) => PairingWireMessageRef::ControllerTerminal { version, notice },
             Self::Decline { pairing_id } => PairingWireMessageRef::Decline {
                 version,
                 pairing_id: *pairing_id,
@@ -154,6 +169,7 @@ impl<'de> Deserialize<'de> for PairingWireMessage {
                 (version, Self::CompanionAcknowledgement { pairing_id, signature })
             }
             PairingWireMessageOwned::CompletionReceipt { version, receipt } => (version, Self::CompletionReceipt(receipt)),
+            PairingWireMessageOwned::ControllerTerminal { version, notice } => (version, Self::ControllerTerminal(notice)),
             PairingWireMessageOwned::Decline { version, pairing_id } => (version, Self::Decline { pairing_id }),
         };
         if version != PROTOCOL_VERSION {
@@ -230,6 +246,9 @@ mod tests {
         let (_, receipt) = manager
             .acknowledge_grant_with_receipt(offer.id, acknowledgement.clone(), now)
             .expect("controller receipt");
+        let terminal_notice = manager
+            .sign_terminal_notice(&grant, crate::PairingTerminalKind::Revoked)
+            .expect("controller terminal notice");
 
         (
             vec![
@@ -241,6 +260,7 @@ mod tests {
                     signature: acknowledgement,
                 },
                 PairingWireMessage::CompletionReceipt(receipt),
+                PairingWireMessage::ControllerTerminal(terminal_notice),
                 PairingWireMessage::Decline { pairing_id: offer.id },
             ],
             code,
