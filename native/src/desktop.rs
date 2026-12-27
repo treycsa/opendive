@@ -233,6 +233,12 @@ pub enum Progress {
         identity: String,
         text: String,
     },
+    /// MCP processes connected to the active Listen In room and identities that have posted.
+    AgentRoster {
+        active: bool,
+        connected: Vec<String>,
+        observed: Vec<String>,
+    },
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.

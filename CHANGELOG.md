@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show live Listen In MCP roster changes in the panel and speak newly connected clients, separately identifying connection presence from participants who have actually posted.
+
 ## 0.1.45 - 2026-12-27
 
 - Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.
