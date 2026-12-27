@@ -6523,6 +6523,7 @@ dependencies = [
  "opendive-platform",
  "opendive-whisper",
  "opendive-window",
+ "rustls",
  "serde",
  "serde_json",
  "sys-locale",

@@ -3,26 +3,27 @@
 // A release build on Windows has no console window behind it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 fn claim_desktop() -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let local = opendive_native::system::Folders::of_this_person().local;
     std::fs::create_dir_all(&local)?;
-    // Windows releases exclusive access even on a crash. The file itself may stay on disk.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .share_mode(0)
-        .open(local.join("desktop.lock"))
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.create(true).truncate(false).write(true).open(local.join("desktop.lock"))?;
+    #[cfg(not(windows))]
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(file)
 }
 
 fn main() -> std::io::Result<()> {
-    #[cfg(windows)]
     let _desktop = match claim_desktop() {
         Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(32) => return Ok(()), // ERROR_SHARING_VIOLATION
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || (cfg!(windows) && error.raw_os_error() == Some(32)) => {
+            return Ok(());
+        }
         Err(error) => return Err(error),
     };
     opendive_native::shell::run();

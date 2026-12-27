@@ -1,0 +1,570 @@
+//! Managed desktop invitations. An enrolled peer can request local review of a
+//! single goal. No screen, microphone, model answer or input command is returned.
+mod transport;
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use opendive_core::{Ending, Mode, Stop, Written};
+use opendive_mesh::RunId;
+use serde::{Deserialize, Serialize};
+use transport::{Fleet, Node, PORT, read, send};
+
+use crate::desktop::{Message, Progress};
+use crate::system::{Signal, Signals};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REVIEW: Duration = Duration::from_secs(90);
+const LIMIT: Duration = Duration::from_secs(900);
+static ACTIVE: OnceLock<Arc<Fleet>> = OnceLock::new();
+static STARTUP: Mutex<&str> = Mutex::new("Checking desktop enrollment. Try again in a moment.");
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Status,
+    Invite { version: String, goal: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    version: String,
+    feeds: Vec<String>,
+    bus: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Review,
+    Running,
+    Busy,
+    Declined,
+    Expired,
+    Done,
+    Stopped,
+    StopRequested,
+    Failed,
+    Incompatible,
+    Shown,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Review => "waiting for local approval",
+            Self::Running => "running",
+            Self::Busy => "busy",
+            Self::Declined => "declined",
+            Self::Expired => "request expired",
+            Self::Done => "finished",
+            Self::Stopped => "stopped",
+            Self::StopRequested => "stop requested",
+            Self::Failed => "could not finish",
+            Self::Incompatible => "update OpenDive to the same version",
+            Self::Shown => "dry run only",
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Review)
+    }
+}
+
+#[derive(Clone)]
+pub struct Invitation {
+    pub id: RunId,
+    pub from: String,
+    pub goal: String,
+    received: Instant,
+    state: Arc<Mutex<State>>,
+}
+
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invitation").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+impl PartialEq for Invitation {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Invitation {
+    fn state(&self) -> State {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn decide(&self, next: State) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != State::Review {
+            return false;
+        }
+        if self.received.elapsed() >= REVIEW {
+            *state = State::Expired;
+            return false;
+        }
+        *state = next;
+        true
+    }
+
+    pub fn finish(&self, result: &Result<Option<Ending>, String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == State::Running {
+            *state = match result {
+                Ok(Some(Ending::Done { .. }) | None) => State::Done,
+                Ok(Some(Ending::Shown)) => State::Shown,
+                Ok(Some(Ending::Stopped)) => State::Stopped,
+                _ => State::Failed,
+            };
+        }
+    }
+
+    fn disconnect(&self, signals: &Signals) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active() || *state == State::Expired {
+            if state.active() {
+                *state = State::Stopped;
+            }
+            signals.send(Signal::Panel(Message::FleetClosed(self.id)));
+        }
+    }
+}
+
+pub(crate) fn start(local: &Path, signals: Signals) {
+    let folder = local.to_path_buf();
+    thread::spawn(move || {
+        let connect = || -> Result<_, &'static str> {
+            let fleet = Fleet::load(&folder).map_err(|_| "Check this desktop’s enrollment and Tailscale connection.")?;
+            let listener = TcpListener::bind(SocketAddr::new(fleet.local.address, PORT))
+                .map_err(|_| "The fleet listener could not start on this desktop.")?;
+            Ok((listener, Arc::new(fleet)))
+        };
+        // At login Tailscale can become available after the desktop. Only retry the
+        // listener, never a user request.
+        while folder.join("fleet").is_dir() {
+            if ACTIVE.get().is_some() {
+                return;
+            }
+            match connect() {
+                Ok((listener, fleet)) => {
+                    if ACTIVE.set(fleet.clone()).is_ok() {
+                        crate::log::write(&format!("OpenDive fleet ready · {} enrolled peers · {VERSION}", fleet.peers.len()));
+                        listen(listener, fleet, signals);
+                    }
+                    return;
+                }
+                Err(problem) => {
+                    let mut last = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != problem {
+                        crate::log::write(problem);
+                        *last = problem;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(20));
+        }
+        *STARTUP.lock().unwrap_or_else(|e| e.into_inner()) = "This desktop is not enrolled.";
+    });
+}
+
+fn fleet() -> Result<&'static Fleet, String> {
+    ACTIVE
+        .get()
+        .map(Arc::as_ref)
+        .ok_or_else(|| STARTUP.lock().unwrap_or_else(|e| e.into_inner()).to_string())
+}
+
+fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals) {
+    let slots = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let mut recent = std::collections::HashMap::new();
+    for incoming in listener.incoming() {
+        let Ok(socket) = incoming else {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        let Ok(addr) = socket.peer_addr() else { continue };
+        let ip = addr.ip();
+        if !fleet.peers.iter().any(|p| p.address == ip) {
+            continue;
+        }
+        if recent
+            .get(&ip)
+            .is_some_and(|last: &Instant| last.elapsed() < Duration::from_millis(400))
+        {
+            continue;
+        }
+        let mut active = slots.lock().unwrap_or_else(|e| e.into_inner());
+        if active.len() >= 6 || !active.insert(ip) {
+            continue;
+        }
+        drop(active);
+        recent.insert(ip, Instant::now());
+        let (fleet, signals, slots) = (fleet.clone(), signals.clone(), slots.clone());
+        thread::spawn(move || {
+            let _ = handle(&fleet, socket, &signals);
+            slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
+        });
+    }
+}
+
+fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result<()> {
+    let (node, mut stream) = fleet.accept(socket)?;
+    match read(&mut stream)? {
+        Request::Status => {
+            let report = Report {
+                version: VERSION.to_owned(),
+                feeds: crate::cctv::status().unwrap_or_default(),
+                bus: crate::agentbus::status().ok().map(|s| s.open),
+            };
+            send(&mut stream, &report)?;
+        }
+        Request::Invite { version, goal } => {
+            if version != VERSION {
+                send(&mut stream, &State::Incompatible)?;
+                return Ok(());
+            }
+            if !valid_goal(&goal) {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            }
+            let invite = Invitation {
+                id: RunId::random()?,
+                from: node.name.clone(),
+                goal,
+                received: Instant::now(),
+                state: Arc::new(Mutex::new(State::Review)),
+            };
+            signals.send(Signal::Panel(Message::FleetInvite(invite.clone())));
+            signals.send(Signal::Call);
+            let outcome = (|| -> anyhow::Result<()> {
+                loop {
+                    if invite.received.elapsed() >= REVIEW && invite.state() == State::Review {
+                        invite.decide(State::Expired);
+                    }
+                    let state = invite.state();
+                    send(&mut stream, &state)?;
+                    if !state.active() || invite.received.elapsed() >= LIMIT || !read::<bool>(&mut stream)? {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Ok(())
+            })();
+            invite.disconnect(signals);
+            outcome?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_goal(goal: &str) -> bool {
+    !goal.is_empty()
+        && goal == goal.trim()
+        && goal.len() <= 1024
+        && !goal
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        && !is_command(goal)
+        && matches!(Written::read(goal), Written::Goal)
+}
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub name: String,
+    pub stop: Stop,
+}
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+fn summary(f: &Fleet, node: &Node) -> anyhow::Result<String> {
+    let mut stream = f.connect(node)?;
+    send(&mut stream, &Request::Status)?;
+    let report: Report = read(&mut stream)?;
+    anyhow::ensure!(report.version.len() <= 32 && report.version.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let matched = if report.version == VERSION {
+        "same version"
+    } else {
+        "version differs"
+    };
+    let bus = match report.bus {
+        Some(true) => "AgentBus open",
+        Some(false) => "AgentBus closed",
+        None => "AgentBus unavailable",
+    };
+    let mut row = format!("{} · {} · {matched} · {bus}", node.name, report.version);
+    for feed in report.feeds.iter().take(32) {
+        if feed.len() <= 256 && !feed.chars().any(char::is_control) {
+            row.push_str(&format!("\nCCTV · {feed}"));
+        }
+    }
+    Ok(row)
+}
+
+pub fn overview() -> Vec<String> {
+    let mut rows = vec![format!("This desktop · OpenDive {VERSION}")];
+    match crate::cctv::status() {
+        Ok(feeds) if !feeds.is_empty() => rows.extend(feeds.into_iter().map(|f| format!("CCTV · {f}"))),
+        _ => rows.push("No local CCTV feeds available.".to_string()),
+    }
+    match fleet() {
+        Ok(f) => thread::scope(|s| {
+            let checks: Vec<_> = f.peers.iter().map(|node| (node, s.spawn(move || summary(f, node)))).collect();
+            for (node, result) in checks {
+                rows.push(
+                    result
+                        .join()
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_else(|| format!("{} · unavailable or identity check failed", node.name)),
+                );
+            }
+        }),
+        Err(problem) => rows.push(problem),
+    }
+    rows
+}
+
+fn task(f: &Fleet, node: &Node, goal: &str, stop: &Stop, individual: &Stop, signals: &Signals) -> anyhow::Result<State> {
+    let mut stream = f.connect(node)?;
+    if stop.asked() || individual.asked() {
+        return Ok(State::Stopped);
+    }
+    send(
+        &mut stream,
+        &Request::Invite {
+            version: VERSION.into(),
+            goal: goal.into(),
+        },
+    )?;
+    let mut last = None;
+    let began = Instant::now();
+    loop {
+        let state: State = read(&mut stream)?;
+        if !state.active() {
+            return Ok(state);
+        }
+        if last != Some(state) {
+            last = Some(state);
+            signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(format!(
+                "{} · {}",
+                node.name,
+                state.label()
+            )))));
+        }
+        let keep = !stop.asked() && !individual.asked() && began.elapsed() < LIMIT;
+        send(&mut stream, &keep)?;
+        if !keep {
+            return Ok(State::StopRequested);
+        }
+    }
+}
+
+enum Action<'a> {
+    Wall,
+    Status,
+    Invite(&'a str, &'a str),
+}
+
+fn parse(line: &str) -> Option<Action<'_>> {
+    let line = line.trim();
+    let lower = line.to_ascii_lowercase();
+    match lower.trim_end_matches(['.', '!', '?']).trim() {
+        "fleet status" | "mesh status" | "check the fleet" | "check my fleet" | "check cctv" | "cctv status" | "check the cameras"
+        | "camera status" => return Some(Action::Status),
+        "open cctv" | "open the cctv wall" | "show the cctv wall" | "show cctv" | "open cctv wall" => return Some(Action::Wall),
+        _ => {}
+    }
+    for prefix in ["ask the fleet to ", "ask all desktops to ", "on all desktops, ", "on all desktops "] {
+        if lower.starts_with(prefix) {
+            return Some(Action::Invite("all", line[prefix.len()..].trim()));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("fleet ") {
+        if let Some(delimiter) = rest.find(':').into_iter().chain(rest.find(" to ")).min() {
+            let offset = "fleet ".len() + delimiter;
+            let size = if line.as_bytes()[offset] == b':' { 1 } else { 4 };
+            return Some(Action::Invite(line["fleet ".len()..offset].trim(), line[offset + size..].trim()));
+        }
+        return Some(Action::Invite("", ""));
+    }
+    None
+}
+
+fn is_command(line: &str) -> bool {
+    parse(line).is_some()
+}
+
+fn select<'a>(f: &'a Fleet, selector: &str) -> Result<Vec<&'a Node>, String> {
+    if selector.eq_ignore_ascii_case("all") {
+        return Ok(f.peers.iter().collect());
+    }
+    let mut selected: Vec<&Node> = Vec::new();
+    for word in selector
+        .split([',', ' '])
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("and"))
+    {
+        let node = f
+            .peers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(word))
+            .ok_or("Unknown desktop. Say “fleet status” to see enrolled names. No goal was sent.")?;
+        if !selected.iter().any(|n| n.id == node.id) {
+            selected.push(node)
+        }
+    }
+    if selected.is_empty() {
+        return Err("Choose a desktop or use “Ask the fleet to…”.".into());
+    }
+    Ok(selected)
+}
+
+pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) -> Option<Result<Ending, String>> {
+    let action = parse(line)?;
+    let note = |text: String| signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(text))));
+    Some((|| {
+        let summary = match action {
+            Action::Wall => {
+                if mode == Mode::DryRun {
+                    note("Would open the local CCTV wall.".into());
+                    return Ok(Ending::Shown);
+                }
+                crate::cctv::open_wall()?;
+                "Opened the local CCTV wall.".to_string()
+            }
+            Action::Status => overview().join("\n"),
+            Action::Invite(selector, goal) => {
+                if !valid_goal(goal) {
+                    return Err("Use “Ask the fleet to…” followed by one plain-language goal, up to 1,024 bytes. Direct input commands are local only.".into());
+                }
+                let f = fleet()?;
+                let nodes = select(f, selector)?;
+                let targets: Vec<_> = nodes
+                    .iter()
+                    .map(|n| Target {
+                        name: n.name.clone(),
+                        stop: Stop::default(),
+                    })
+                    .collect();
+                if mode == Mode::DryRun {
+                    let names = nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ");
+                    note(format!("Would request local approval on {names} for “{goal}”."));
+                    return Ok(Ending::Shown);
+                }
+                signals.send(Signal::Panel(Message::FleetTargets(targets.clone())));
+                let results = thread::scope(|s| {
+                    let runs: Vec<_> = nodes
+                        .into_iter()
+                        .zip(&targets)
+                        .map(|(node, target)| {
+                            s.spawn(move || {
+                                let status = task(f, node, goal, stop, &target.stop, signals)
+                                    .map_or("connection unavailable · check that desktop", State::label);
+                                note(format!("{} · {status}", node.name));
+                                status
+                            })
+                        })
+                        .collect();
+                    runs.into_iter().map(|r| r.join().unwrap_or("interrupted")).collect::<Vec<_>>()
+                });
+                if stop.asked() {
+                    return Ok(Ending::Stopped);
+                }
+                let done = results.iter().filter(|&&label| label == State::Done.label()).count();
+                format!("{done} of {} desktops finished. See each desktop’s result above.", results.len())
+            }
+        };
+        if stop.asked() {
+            return Ok(Ending::Stopped);
+        }
+        note(summary.clone());
+        Ok(Ending::Done { summary })
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_selectors_preserve_the_note() {
+        let Some(Action::Invite(names, goal)) = parse("Fleet office and studio to take a note: Call Sam.") else {
+            panic!("missing invitation")
+        };
+        assert_eq!(names, "office and studio");
+        assert_eq!(goal, "take a note: Call Sam.");
+        assert!(valid_goal(goal));
+        assert!(matches!(
+            parse("Ask the fleet to take a note for tomorrow"),
+            Some(Action::Invite("all", _))
+        ));
+        assert!(matches!(parse("CCTV status."), Some(Action::Status)));
+        assert!(matches!(parse("Open the CCTV wall!"), Some(Action::Wall)));
+    }
+
+    #[test]
+    fn reject_input_commands_and_nested_invites() {
+        for goal in [
+            "click 1 2",
+            r#"type "hello""#,
+            "fleet office: take a note",
+            "  fleet status",
+            "hello\nthere",
+            "x\u{202e}y",
+            "",
+        ] {
+            assert!(!valid_goal(goal), "{goal:?}");
+        }
+        assert!(!valid_goal(&"a".repeat(1025)));
+    }
+
+    #[test]
+    fn voice_review_needs_a_specific_decision_and_disconnect_stops_work() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        let mut panel = crate::panel::Panel::new(desktop.clone(), false);
+        while let Some(m) = desktop.next_message() {
+            panel.receive(m);
+        }
+        let invite = Invitation {
+            id: RunId::random().unwrap(),
+            from: "desk".into(),
+            goal: "take a note for today".into(),
+            received: Instant::now(),
+            state: Arc::new(Mutex::new(State::Review)),
+        };
+        panel.receive(Message::FleetInvite(invite.clone()));
+        panel.receive(Message::Progress(Progress::Heard("Yes.".into())));
+        assert_eq!(invite.state(), State::Review);
+        assert!(desktop.sent("send").is_empty());
+        panel.receive(Message::Progress(Progress::Heard("Run fleet goal.".into())));
+        assert_eq!(invite.state(), State::Running);
+        assert_eq!(desktop.sent("send"), vec!["send take a note for today"]);
+        panel.receive(Message::FleetClosed(invite.id));
+        assert_eq!(desktop.sent("stop"), vec!["stop"]);
+    }
+
+    #[test]
+    fn decisions_are_single_use_and_expire_locally() {
+        let mut pending = Invitation {
+            id: RunId::random().unwrap(),
+            from: "desk".into(),
+            goal: "take a note for today".into(),
+            received: Instant::now(),
+            state: Arc::new(Mutex::new(State::Review)),
+        };
+        assert!(pending.decide(State::Declined));
+        assert!(!pending.decide(State::Running));
+        pending.state = Arc::new(Mutex::new(State::Review));
+        pending.received -= REVIEW;
+        assert!(!pending.decide(State::Running));
+        assert_eq!(pending.state(), State::Expired);
+    }
+}

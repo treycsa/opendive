@@ -228,11 +228,7 @@ impl IdentityKeyPair {
     /// Signs a terminal notice for a grant this identity issued as controller. Callers must only
     /// issue `Expired` after their own acceptance window passed without accepting the companion
     /// acknowledgement, and `Revoked` only after revoking the paired node.
-    pub fn sign_pairing_terminal(
-        &self,
-        grant: &CapabilityGrant,
-        kind: PairingTerminalKind,
-    ) -> Result<PairingTerminalNotice, PairingError> {
+    pub fn sign_pairing_terminal(&self, grant: &CapabilityGrant, kind: PairingTerminalKind) -> Result<PairingTerminalNotice, PairingError> {
         if grant.transcript.identity_key(PairingRole::Controller) != self.public_key {
             return Err(PairingError::InvalidTerminalNotice);
         }
@@ -609,11 +605,7 @@ struct PairingTerminalNoticeWire {
 }
 
 impl PairingTerminalNotice {
-    pub fn new(
-        pairing_id: PairingId,
-        kind: PairingTerminalKind,
-        controller_proof: PairingSignature,
-    ) -> Result<Self, PairingError> {
+    pub fn new(pairing_id: PairingId, kind: PairingTerminalKind, controller_proof: PairingSignature) -> Result<Self, PairingError> {
         if controller_proof.role() != PairingRole::Controller || controller_proof.signature.len() != 64 {
             return Err(PairingError::InvalidTerminalNotice);
         }
@@ -1985,10 +1977,7 @@ impl CompanionPairingSession {
     /// retained grant and acknowledgement are dropped and the session is terminally `Expired`
     /// for both kinds: locally the attempt is over either way, and any later re-pairing is a new
     /// session. Returns the verified terminal kind so the caller can tell expiry from revocation.
-    pub fn accept_controller_terminal(
-        &mut self,
-        notice: &PairingTerminalNotice,
-    ) -> Result<PairingTerminalKind, PairingError> {
+    pub fn accept_controller_terminal(&mut self, notice: &PairingTerminalNotice) -> Result<PairingTerminalKind, PairingError> {
         if self.state != CompanionPairingState::AcknowledgementSent {
             return Err(PairingError::InvalidTerminalNotice);
         }
@@ -2589,11 +2578,7 @@ impl PairingManager {
     /// caller supplies the exact grant it issued; this manager does not retain grants after an
     /// offer expires or completes, so the future listener must keep the grant (or rebuild this
     /// notice at expiry/revocation time) to be able to sign it later.
-    pub fn sign_terminal_notice(
-        &self,
-        grant: &CapabilityGrant,
-        kind: PairingTerminalKind,
-    ) -> Result<PairingTerminalNotice, PairingError> {
+    pub fn sign_terminal_notice(&self, grant: &CapabilityGrant, kind: PairingTerminalKind) -> Result<PairingTerminalNotice, PairingError> {
         self.identity.sign_pairing_terminal(grant, kind)
     }
 
@@ -3475,7 +3460,6 @@ mod companion_pairing_session_tests {
     }
 
     #[test]
-#[test]
     fn ack_after_controller_deadline_is_rejected_then_signed_terminal_clears_the_session() {
         // Window anchors differ (see DEFAULT_PAIRING_COMPLETION_WINDOW): the controller anchors
         // at approve (now, below), the companion at grant receipt (now + 100s). The ack is signed
@@ -3497,7 +3481,9 @@ mod companion_pairing_session_tests {
 
         let after_controller_deadline = now + DEFAULT_PAIRING_COMPLETION_WINDOW + Duration::from_secs(1);
         assert_eq!(
-            setup.manager.acknowledge_grant_with_receipt(setup.offer.id, acknowledgement.clone(), after_controller_deadline),
+            setup
+                .manager
+                .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement.clone(), after_controller_deadline),
             Err(PairingError::Expired),
             "first arrival after the controller-anchored deadline is rejected"
         );
@@ -3514,8 +3500,7 @@ mod companion_pairing_session_tests {
             pairing_id: setup.offer.id,
         };
         let encoded = serde_json::to_string(&decline).expect("serialize unsigned decline");
-        let decoded: crate::pairing_wire::PairingWireMessage =
-            serde_json::from_str(&encoded).expect("deserialize unsigned decline");
+        let decoded: crate::pairing_wire::PairingWireMessage = serde_json::from_str(&encoded).expect("deserialize unsigned decline");
         assert_eq!(decoded.pairing_id(), setup.offer.id);
         assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
         assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
@@ -3525,15 +3510,12 @@ mod companion_pairing_session_tests {
             .manager
             .sign_terminal_notice(&grant, PairingTerminalKind::Expired)
             .expect("controller signs terminal expiry for its own grant");
-        assert_eq!(
-            setup.session.accept_controller_terminal(&notice),
-            Ok(PairingTerminalKind::Expired)
-        );
+        assert_eq!(setup.session.accept_controller_terminal(&notice), Ok(PairingTerminalKind::Expired));
         assert_eq!(setup.session.state(), CompanionPairingState::Expired);
         assert_eq!(setup.session.acknowledgement_for_retry(), None);
     }
 
-#[test]
+    #[test]
     fn terminal_notice_is_bound_to_kind_grant_and_controller_key() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));
@@ -3549,12 +3531,8 @@ mod companion_pairing_session_tests {
         notice.verify_for(&grant).expect("notice verifies against the exact grant");
 
         // Re-labelling the kind without re-signing fails: the kind is inside the signing bytes.
-        let relabelled = PairingTerminalNotice::new(
-            notice.pairing_id(),
-            PairingTerminalKind::Expired,
-            notice.controller_proof.clone(),
-        )
-        .expect("structurally valid notice");
+        let relabelled = PairingTerminalNotice::new(notice.pairing_id(), PairingTerminalKind::Expired, notice.controller_proof.clone())
+            .expect("structurally valid notice");
         assert_eq!(relabelled.verify_for(&grant), Err(PairingError::InvalidTerminalNotice));
         assert_eq!(
             setup.session.accept_controller_terminal(&relabelled),
@@ -3568,15 +3546,12 @@ mod companion_pairing_session_tests {
             Err(PairingError::InvalidTerminalNotice)
         ));
 
-        assert_eq!(
-            setup.session.accept_controller_terminal(&notice),
-            Ok(PairingTerminalKind::Revoked)
-        );
+        assert_eq!(setup.session.accept_controller_terminal(&notice), Ok(PairingTerminalKind::Revoked));
         assert_eq!(setup.session.state(), CompanionPairingState::Expired);
         assert_eq!(setup.session.acknowledgement_for_retry(), None);
     }
 
-#[test]
+    #[test]
     fn local_abandon_exits_acknowledgement_sent_without_changing_controller_state() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));
@@ -3603,7 +3578,7 @@ mod companion_pairing_session_tests {
         assert_eq!(setup.session.state(), CompanionPairingState::Declined);
     }
 
-#[test]
+    #[test]
     fn screen_read_grant_never_includes_camera_capture() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));

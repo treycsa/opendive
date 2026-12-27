@@ -1,0 +1,54 @@
+# Managed desktop fleet
+
+Each enrolled desktop can request a task on any other member. A person at the receiving desktop chooses **Run here** or **Decline**. Unless that person accepts, no task starts. Each target keeps its own model, display, browser pairing, microphone, Drive or Dry-run mode and risk approvals.
+
+## Everyday use
+
+| Say or type | What happens |
+| --- | --- |
+| Fleet status | Checks the other desktops in parallel and shows versions, AgentBus availability and feed age where available. Settings → Fleet & CCTV has a Refresh button. |
+| CCTV status | Runs the same checks, including the local hub. |
+| Open CCTV wall | Opens the existing browser viewer on the hub computer. |
+| Ask the fleet to take a note for tomorrow | Requests the same goal on every enrolled peer, excluding the sender. |
+| Fleet studio and office to take a note for tomorrow | Requests the goal on two named peers. The typed form is `Fleet studio, office: take a note for tomorrow`. |
+| Run fleet goal / Decline fleet goal | Responds to the waiting request on this desktop with hands-free listening enabled. |
+| Stop on studio / Stop | Requests a stop on one target or on all targets in this run. Completed actions cannot be undone by stopping. |
+
+Dry-run on the sender previews the list without sending. A name that does not match cancels the whole selection. Direct input commands, nested fleet requests and goals over 1,024 UTF-8 bytes are rejected. A review expires after 90 seconds. An interrupted connection or a 15-minute session limit requests a stop on the target. There is no automatic retry. Check that desktop if the final result could not be delivered.
+
+Fleet status reads a bounded list from the hub's existing `http://127.0.0.1:8899/status.json`. Feed labels, freshness and age are visible to enrolled peers. Fresh means that the hub reports a frame within ten seconds. The local viewer button opens `http://127.0.0.1:8899/`. A desktop feed does not indicate an active webcam. No camera stream, input channel, screen, audio or model response is sent over this protocol. A target's own configured model may still receive its screen when a goal is accepted.
+
+## Enrolling a managed group
+
+Install the same OpenDive version on each computer. This helper supports a Windows or macOS controller and up to 12 macOS peers. All users must have Tailscale running with permission to query peer identities. On each Mac, use the desktop owner's existing SSH account, a known host key, Python 3 and the Tailscale app. The controller needs Python 3.10 or later, the `cryptography` package and OpenSSH. Use trusted devices only. The controller generates all device identities in memory.
+
+Keep the inventory outside the repository. For example, save this as `members.json` in a private folder.
+
+```json
+{
+  "schema_version": 1,
+  "local": {"name": "desk"},
+  "peers": [
+    {"name": "studio", "ssh_target": "studio-mac"},
+    {"name": "office", "ssh_target": "office-mac"}
+  ]
+}
+```
+
+From the source directory, check the inventory, then install it once.
+
+```sh
+python tools/fleet_enroll.py preflight --inventory /private/path/members.json
+python tools/fleet_enroll.py deploy --inventory /private/path/members.json
+```
+
+Restart OpenDive on each machine. Only the controller listens to the microphone at startup. Other installations have a `start-muted` marker in their fleet folder. Unmute locally to use voice on a companion. Confirm the same version on each with **Fleet status** before dispatching a goal.
+
+## Trust and removal
+
+Enrollment matches each peer's Tailscale ID and IPv4 address over verified SSH. The helper installs a private key per device, a public root certificate and pinned membership. The issuer key is discarded. The app listens only on its enrolled Tailscale address at TCP 51235 and checks the actual socket peer's Tailscale identity and its pinned TLS 1.3 certificate. Discovery alone grants no access. Keep access restricted to these devices.
+
+- Windows stores enrollment in `%LOCALAPPDATA%\com.opendive.app\fleet`.
+- macOS uses `~/Library/Application Support/com.opendive.app/fleet`.
+
+Keep these folders private. Never copy an identity to another device or include it in a release. To disable enrollment, quit OpenDive and move the fleet folder to private storage. Restart the app. To revoke a peer, change membership, recover from a key compromise or renew before the one-year expiry, stop all remaining members, retire their old folders and enroll the trusted set again. Old memberships stay active on any machine where they have not been retired. The helper refuses to overwrite an existing enrollment.

@@ -3,11 +3,17 @@
 An open-source alternative to OpenAI's Skydive: tell your computer what to do and watch it happen.
 For Windows and macOS, with any provider and any model.
 
-<a href="https://github.com/sourabhsinha396/opendive/releases/latest"><img src="docs/download-windows.svg" alt="Download for Windows" height="44"></a>
-<a href="https://github.com/sourabhsinha396/opendive/releases/latest"><img src="docs/download-macos.svg" alt="Download for macOS" height="44"></a>
+<a href="https://github.com/treycsa/opendive/releases/latest"><img src="docs/download-windows.svg" alt="Download for Windows" height="44"></a>
+<a href="https://github.com/treycsa/opendive/releases/latest"><img src="docs/download-macos.svg" alt="Download for macOS" height="44"></a>
 <a href="https://www.producthunt.com/products/opendive-2"><img src="docs/product-hunt.svg" alt="opendive on Product Hunt" height="44"></a>
 
 ![Told out loud to open Settings and turn on Dark mode, opendive opens it, clicks Appearance, then the switch, and the screen goes dark](docs/goal.gif)
+
+## Fleet and CCTV
+
+Say **“Fleet status”** to see versions, AgentBus availability and the age of each CCTV desktop feed. On the hub computer, say **“Open CCTV wall”** to open the existing local viewer. These commands skip model inference.
+
+After [enrollment](docs/fleet.md), say **“Ask the fleet to take a note for tomorrow”** or type **“Fleet studio, office: take a note for tomorrow”**. Each selected desktop reviews its own request. **“Stop on studio”** stops one request and **“Stop”** stops all requests from that run.
 
 ## Open source, with clear data routing
 
@@ -49,13 +55,13 @@ The Yes check reads the English names of buttons, fields and windows, so it can 
 
 ## Install it
 
-Free, no account, from [opendive.chat](https://opendive.chat/#download) or [GitHub releases](https://github.com/sourabhsinha396/opendive/releases/latest).
-It is not signed yet, so your computer warns you first:
+Download this fork for Windows x64 or Apple silicon from [GitHub releases](https://github.com/treycsa/opendive/releases/latest).
+Close any running copy first. The Windows binary is unsigned and the macOS app is ad hoc signed. Verify the ZIP checksum against the release before opening it.
 
 | System | What to do |
 | --- | --- |
-| Windows | Run the `.msi`, then **More info** > **Run anyway** |
-| macOS | Drag it to Applications, open it, then System Settings > Privacy & Security > **Open Anyway** |
+| Windows | Extract the Windows x64 ZIP and launch `opendive.exe` from the extracted folder. |
+| macOS | Extract the Apple silicon ZIP, move `OpenDive.app` to Applications and open it. |
 
 ## Chrome companion
 
@@ -78,7 +84,7 @@ Press **Add a model** and pick one that can read a picture.
 - Voice on your computer uses Whisper (60 MB, downloaded once you allow it). Choose a transcription language in Settings, or leave it automatic.
 - A configured speech endpoint that fails reports the error; it does not silently switch providers.
 - Spoken replies use the young, playful Jessica voice by default when ElevenLabs is configured. Set `OPENDIVE_TTS_VOICE_ID` to choose another voice. OpenDive streams audio directly and does not save voice files.
-- At start, opendive asks opendive.chat for the newest version. It downloads nothing by itself. A copy from the
+- At start, OpenDive checks this fork’s GitHub releases for an update for this platform. It downloads nothing by itself. A copy from the
   Microsoft Store does not ask: the Store updates it.
 
 ## Run it

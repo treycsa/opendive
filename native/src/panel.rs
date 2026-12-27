@@ -204,6 +204,7 @@ pub struct SettingsView {
     pub mesh_candidates: Option<Result<Vec<crate::desktop::MeshCandidate>, String>>,
     /// The only Tailscale read currently pending for this settings view, if any.
     pub mesh_request_id: Option<u64>,
+    pub fleet_rows: Option<Vec<String>>,
     /// Local AgentBus health; reading it does not claim or submit a task.
     pub agent_bus_status: Option<Result<crate::desktop::AgentBusStatus, String>>,
     /// The AgentBus status request currently pending for this settings view, if any.
@@ -293,6 +294,11 @@ pub struct Panel {
     mesh_active_request_id: Option<u64>,
     agent_bus_next_request_id: u64,
     agent_bus_active_request_id: Option<u64>,
+    pending_invite: Option<crate::fleet::Invitation>,
+    current_invite: Option<crate::fleet::Invitation>,
+    pub fleet_targets: Vec<crate::fleet::Target>,
+    fleet_request: u64,
+    fleet_checking: bool,
 }
 
 impl Panel {
@@ -305,7 +311,10 @@ impl Panel {
         let mute_available = desktop.mute_available();
         // Hands-free speech is available as soon as the panel opens. M toggles mute when the panel
         // is focused and no text field is active.
-        desktop.listen();
+        let start_muted = desktop.start_muted();
+        if !start_muted {
+            desktop.listen();
+        }
         desktop.ask_update();
         Self {
             desktop,
@@ -327,7 +336,7 @@ impl Panel {
             stopping: false,
             spent: Spent::default(),
             error: String::new(),
-            voice: Voice::Listening,
+            voice: if start_muted { Voice::Off } else { Voice::Listening },
             empty_transcript_reported: false,
             mute_available,
             announced_voice_ready: false,
@@ -352,6 +361,11 @@ impl Panel {
             mesh_active_request_id: None,
             agent_bus_next_request_id: 0,
             agent_bus_active_request_id: None,
+            pending_invite: None,
+            current_invite: None,
+            fleet_targets: Vec::new(),
+            fleet_request: 0,
+            fleet_checking: false,
         }
     }
 
@@ -414,6 +428,10 @@ impl Panel {
     pub fn status(&self) -> &'static str {
         if self.approval.is_some() && !self.stopping {
             "Waiting for your approval"
+        } else if self.pending_invite.is_some() {
+            "Review this fleet request"
+        } else if !self.fleet_targets.is_empty() {
+            "Waiting for enrolled desktops"
         } else if self.waiting {
             "Waiting while you use the mouse"
         } else if self.asking {
@@ -447,7 +465,7 @@ impl Panel {
 
     /// Whether the goal can be stopped, and whether the Stop button can be pressed.
     pub fn stop_button(&self) -> Option<bool> {
-        self.working.then_some(!self.stopping)
+        (self.working || !self.fleet_targets.is_empty()).then_some(!self.stopping)
     }
 
     /// What the button that sends says: Run, or Say while a goal is worked on.
@@ -686,6 +704,49 @@ impl Panel {
     /// Takes what came back from the computer, in the order it came.
     pub fn receive(&mut self, message: Message) {
         match message {
+            Message::FleetOverview { request_id, rows } => {
+                if self.fleet_request == request_id {
+                    self.fleet_checking = false;
+                    if let Some(settings) = self.settings_mut() {
+                        settings.fleet_rows = Some(rows);
+                    }
+                }
+            }
+            Message::FleetInvite(invite) => {
+                if self.busy()
+                    || !self.pages.is_empty()
+                    || !self.line.is_empty()
+                    || self.pending_invite.is_some()
+                    || self.awaiting_note
+                    || self.awaiting_note_append
+                    || self.getting
+                {
+                    invite.decide(crate::fleet::State::Busy);
+                    return;
+                }
+                self.entries
+                    .push(Entry::Asked(format!("{} requests a local task\n“{}”", invite.from, invite.goal)));
+                self.pending_invite = Some(invite);
+                if self.voice != Voice::Off {
+                    self.desktop.speak("A fleet goal is waiting for your review.");
+                }
+            }
+            Message::FleetClosed(id) => {
+                if self.pending_invite.as_ref().is_some_and(|i| i.id == id) {
+                    self.pending_invite = None;
+                    self.entries.push(Entry::Note {
+                        text: "Fleet request closed.".into(),
+                        about: None,
+                    });
+                }
+                if self.current_invite.as_ref().is_some_and(|i| i.id == id) && self.busy {
+                    self.stop_by_voice();
+                }
+            }
+            Message::FleetTargets(targets) => {
+                self.entries.push(Entry::Said(self.goal.clone()));
+                self.fleet_targets = targets;
+            }
             Message::Progress(progress) => self.progress(progress),
             Message::Opened(opening) => self.opened(opening),
             Message::Looked(looked) => self.looked(looked),
@@ -902,13 +963,20 @@ impl Panel {
                         "Settings › System › Sound › Input"
                     };
                     self.error = if callbacks == 0 {
-                        format!("No microphone audio has arrived for 5 seconds. OpenDive is still listening; check that the selected microphone is awake and connected in {sound_path}.")
+                        format!(
+                            "No microphone audio has arrived for 5 seconds. OpenDive is still listening; check that the selected microphone is awake and connected in {sound_path}."
+                        )
                     } else if nonzero_values == 0 {
-                        format!("The selected microphone is delivering silence. OpenDive is still listening; check the headset mute and {sound_path}.")
+                        format!(
+                            "The selected microphone is delivering silence. OpenDive is still listening; check the headset mute and {sound_path}."
+                        )
                     } else {
-                        format!("The selected microphone has not picked up speech for 5 seconds. OpenDive is still listening; check the input level in {sound_path}.")
+                        format!(
+                            "The selected microphone has not picked up speech for 5 seconds. OpenDive is still listening; check the input level in {sound_path}."
+                        )
                     };
-                    self.desktop.speak("I have not received microphone audio. I am still listening. Check the headset and selected input.");
+                    self.desktop
+                        .speak("I have not received microphone audio. I am still listening. Check the headset and selected input.");
                 }
             }
             Progress::Fetching(percent) => {
@@ -920,6 +988,7 @@ impl Panel {
     }
 
     fn stop_by_voice(&mut self) {
+        self.decline_fleet();
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         if self.busy && !self.stopping {
@@ -956,6 +1025,21 @@ impl Panel {
         }
         if voice_stop(words) && (self.busy || (!self.review_transcript && self.pages.is_empty())) {
             self.stop_by_voice();
+            return;
+        }
+        if self.pending_invite.is_some() && !self.review_transcript {
+            match spoken_command(words).as_str() {
+                "run fleet goal" | "accept fleet goal" => self.accept_fleet(),
+                "decline fleet goal" | "reject fleet goal" => self.decline_fleet(),
+                _ => self.error = "Say “Run fleet goal” or “Decline fleet goal” to answer this request.".into(),
+            }
+            return;
+        }
+        if !self.fleet_targets.is_empty()
+            && !self.review_transcript
+            && let Some(name) = spoken_command(words).strip_prefix("stop on ")
+        {
+            self.stop_target(name);
             return;
         }
         // Hands-free approvals use a clear yes/no utterance. Other phrases cannot approve the
@@ -1000,7 +1084,10 @@ impl Panel {
         } else if crate::notes::body(words) == Some("") {
             self.awaiting_note = true;
             let prompt = "What should the note say?";
-            self.entries.push(Entry::Note { text: prompt.into(), about: None });
+            self.entries.push(Entry::Note {
+                text: prompt.into(),
+                about: None,
+            });
             self.desktop.speak(prompt);
         } else if microphone_check(words) {
             let reply = "I heard you. Your microphone is working.";
@@ -1042,6 +1129,10 @@ impl Panel {
     }
 
     fn ended(&mut self, sent: Result<Option<Ending>, String>) {
+        self.fleet_targets.clear();
+        if let Some(invite) = self.current_invite.take() {
+            invite.finish(&sent);
+        }
         self.entries.retain(|entry| !matches!(entry, Entry::Draft(_)));
         let Some(line) = self.sent.take() else { return };
         if self.voice != Voice::Off {
@@ -1129,6 +1220,68 @@ impl Panel {
 
     // What a person does.
 
+    pub fn review_fleet(&self) -> Option<opendive_mesh::RunId> {
+        self.pending_invite.as_ref().map(|i| i.id)
+    }
+
+    pub fn accept_fleet(&mut self) {
+        if self.busy() || !self.pages.is_empty() || !self.line.is_empty() {
+            return;
+        }
+        if let Some(invite) = self.pending_invite.take() {
+            if !invite.decide(crate::fleet::State::Running) {
+                self.error = "The fleet request is no longer active.".into();
+                return;
+            }
+            let goal = invite.goal.clone();
+            self.error.clear();
+            self.current_invite = Some(invite);
+            self.run(&goal);
+        }
+    }
+
+    pub fn decline_fleet(&mut self) {
+        if let Some(invite) = self.pending_invite.take() {
+            self.error.clear();
+            invite.decide(crate::fleet::State::Declined);
+            self.entries.push(Entry::Note {
+                text: "Fleet request declined.".into(),
+                about: None,
+            });
+        }
+    }
+
+    pub fn stop_target(&mut self, name: &str) {
+        if let Some(target) = self.fleet_targets.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+            target.stop.ask();
+            self.entries.push(Entry::Note {
+                text: format!("Stop requested on {}.", target.name),
+                about: None,
+            });
+        }
+    }
+
+    pub fn refresh_fleet(&mut self) {
+        if self.settings().is_none() {
+            return;
+        }
+        if let Some(settings) = self.settings_mut() {
+            settings.fleet_rows = None;
+        }
+        if !self.fleet_checking {
+            self.fleet_request = self.fleet_request.wrapping_add(1);
+            self.fleet_checking = true;
+            self.desktop.discover_fleet(self.fleet_request);
+        }
+    }
+
+    pub fn open_wall(&mut self) {
+        if self.settings().is_some() && !self.busy() {
+            self.show_pages(Vec::new());
+            self.run("Open CCTV wall");
+        }
+    }
+
     /// The box is written in.
     pub fn type_line(&mut self, line: &str) {
         self.desktop.stop_speaking();
@@ -1144,6 +1297,20 @@ impl Panel {
     /// The box is sent, with Enter or with its button.
     pub fn submit(&mut self) {
         if !self.can_send() {
+            return;
+        }
+        if self.pending_invite.is_some() {
+            match spoken_command(&self.line).as_str() {
+                "accept fleet goal" | "run fleet goal" => {
+                    self.line.clear();
+                    self.accept_fleet();
+                }
+                "decline fleet goal" | "reject fleet goal" => {
+                    self.line.clear();
+                    self.decline_fleet();
+                }
+                _ => self.error = "Choose Run here or Decline before sending another task.".into(),
+            }
             return;
         }
         match self.approval {
@@ -1427,6 +1594,7 @@ impl Panel {
     }
 
     fn run_audio(&mut self, sent: &str, audio: Option<crate::desktop::Sound>) {
+        self.decline_fleet();
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         if sent.is_empty() {
@@ -1488,6 +1656,9 @@ impl Panel {
 
     /// Shows these pages. A page that comes in front starts again from what is saved, as a new one would.
     fn show_pages(&mut self, pages: Vec<Page>) {
+        if !pages.is_empty() {
+            self.decline_fleet();
+        }
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         let before = self.page();
@@ -1519,6 +1690,7 @@ impl Panel {
                 displays,
                 mesh_candidates: None,
                 mesh_request_id: None,
+                fleet_rows: None,
                 agent_bus_status: None,
                 agent_bus_request_id: None,
                 selected_display,
@@ -1527,6 +1699,7 @@ impl Panel {
             }
         });
         if now == Some(Page::Settings) {
+            self.refresh_fleet();
             self.request_mesh_candidates();
             self.request_agent_bus_status();
         }
