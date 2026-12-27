@@ -227,6 +227,12 @@ pub enum Progress {
         identity: String,
         text: String,
     },
+    /// A real public message posted by an MCP client to the user-started OpenDive agent room.
+    AgentMessage {
+        id: String,
+        identity: String,
+        text: String,
+    },
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.
@@ -422,6 +428,22 @@ pub trait Desktop {
     fn speak_at_speed(&self, text: &str, _speed: SpeechSpeed) {
         self.speak(text);
     }
+    /// Queues a short Listen In progress update without interrupting an utterance already playing.
+    fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
+        self.speak_at_speed(&format!("{identity}: {text}"), speed);
+    }
+    /// Queues one visible agent message without coalescing it with another message from that agent.
+    fn speak_agent_message(&self, id: &str, identity: &str, text: &str, speed: SpeechSpeed) -> bool {
+        let _ = id;
+        self.speak_live_update(identity, text, speed);
+        true
+    }
+    /// Opens the temporary room that connected OpenDive MCP clients can post into.
+    fn start_roundtable(&self, _topic: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Closes the temporary room and removes its messages from this computer.
+    fn stop_roundtable(&self) {}
     /// Stops any current spoken response.
     fn stop_speaking(&self) {}
     /// Opens the folder the log is in.

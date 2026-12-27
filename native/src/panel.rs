@@ -57,6 +57,19 @@ fn spoken_command(words: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn roundtable_topic(words: &str) -> Option<&str> {
+    let words = words.trim();
+    let lower = words.to_ascii_lowercase();
+    ["start roundtable about ", "start listen in about "]
+        .into_iter()
+        .find_map(|prefix| {
+            lower
+                .starts_with(prefix)
+                .then(|| words.get(prefix.len()..).unwrap_or_default().trim())
+                .filter(|topic| !topic.is_empty())
+        })
+}
+
 pub(crate) fn voice_stop(words: &str) -> bool {
     matches!(
         spoken_command(words).as_str(),
@@ -697,6 +710,7 @@ impl Panel {
         if self.listen_in_active {
             self.listen_in_active = false;
             self.listen_in_muted = false;
+            self.desktop.stop_roundtable();
             self.desktop.stop_speaking();
             self.entries.push(Entry::Note {
                 text: "Listen-in stopped.".into(),
@@ -705,15 +719,29 @@ impl Panel {
             return;
         }
 
+        self.start_listen_in("OpenDive agent roundtable");
+    }
+
+    fn start_listen_in(&mut self, topic: &str) {
+        if self.listen_in_active {
+            return;
+        }
+        if let Err(problem) = self.desktop.start_roundtable(topic) {
+            self.entries.push(Entry::Note {
+                text: problem,
+                about: None,
+            });
+            return;
+        }
         self.listen_in_active = true;
         self.listen_in_muted = false;
         let speed = self.desktop.voice_preferences().speech_speed;
         self.desktop.speak_at_speed(
-            "Listen-in is on. I will read live updates from OpenDive runs. Press M to mute, or say stop listen-in.",
+            "Listen-in is on. The temporary OpenDive agent room is open. Connected MCP agents can check the room and post public messages. Press M to mute, or say stop listen-in.",
             speed,
         );
         self.entries.push(Entry::Note {
-            text: "Listen-in on · live OpenDive updates".into(),
+            text: format!("Listen-in on · {}", topic.trim()),
             about: None,
         });
     }
@@ -722,8 +750,8 @@ impl Panel {
         if !self.listen_in_active || self.listen_in_muted {
             return;
         }
-        let update = format!("{identity}: {text}");
-        self.desktop.speak_at_speed(&update, self.desktop.voice_preferences().speech_speed);
+        self.desktop
+            .speak_live_update(identity, text, self.desktop.voice_preferences().speech_speed);
     }
 
     fn save_voice_preferences(&mut self, settings: VoicePreferences) {
@@ -1083,6 +1111,21 @@ impl Panel {
                     about: None,
                 });
             }
+            Progress::AgentMessage { id, identity, text } => {
+                if self.listen_in_active && !self.listen_in_muted {
+                    let speed = self.desktop.voice_preferences().speech_speed;
+                    if !self.desktop.speak_agent_message(&id, &identity, &text, speed) {
+                        self.entries.push(Entry::Note {
+                            text: "Listen-in speech queue is full; the agent message remains visible.".into(),
+                            about: None,
+                        });
+                    }
+                }
+                self.entries.push(Entry::Note {
+                    text: format!("{identity}: {text}"),
+                    about: None,
+                });
+            }
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {
                     self.desktop.stop_speaking();
@@ -1183,6 +1226,10 @@ impl Panel {
         }
         self.desktop.stop_speaking();
         if self.stopping {
+            return;
+        }
+        if let Some(topic) = roundtable_topic(words) {
+            self.start_listen_in(topic);
             return;
         }
         if spoken_command(words) == "forget camera approvals" {

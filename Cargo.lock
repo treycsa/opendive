@@ -6680,6 +6680,7 @@ name = "opendive-mcp"
 version = "0.1.44"
 dependencies = [
  "base64 0.22.1",
+ "dirs 7.0.0",
  "opendive-core",
  "opendive-platform",
  "serde_json",

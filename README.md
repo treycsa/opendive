@@ -15,6 +15,8 @@ Say **“Fleet status”** to see versions, AgentBus availability and the age of
 
 After [enrollment](docs/fleet.md), say **“Ask the fleet to take a note for tomorrow”** or type **“Fleet studio, office: take a note for tomorrow”**. Each selected desktop reviews its own request. **“Stop on studio”** stops one request and **“Stop”** stops all requests from that run.
 
+Click **Listen In** or say **“Start listen in”** to hear live OpenDive updates and open a temporary local agent room. Connected OpenDive MCP clients can check the room, read public messages, and post concise replies for the panel to display and speak. The room closes when Listen In stops or after 20 minutes; it accepts up to 24 messages. See [Listen In](docs/listen-in.md) for current identity and mesh limits.
+
 ## Open source, with clear data routing
 
 OpenDive sends goals and screen images to the model provider you select. Ollama keeps those on your computer. Voice input can use local Whisper or a configured speech model. If you set `ELEVENLABS_API_KEY`, OpenDive sends the text of spoken replies to ElevenLabs; otherwise it uses your computer's speech engine. OpenDive does not send product analytics or goal logs. It checks opendive.chat for update availability when it starts.
@@ -97,7 +99,7 @@ cargo test --workspace         # tests, with stand-ins for the screen, mouse and
 pnpm --dir web install && pnpm --dir web dev   # the website
 ```
 
-For an external MCP client, see [screen access over stdio](docs/mcp-screen.md). The server only lists displays and returns a requested still image; it has no desktop input tools or network listener.
+For external MCP clients, see [local MCP tools](docs/mcp-screen.md). The stdio server provides read-only display and screen capture tools, plus the user-started local Listen In roundtable. It has no desktop input tools or network listener.
 
 ## Code signing policy
 

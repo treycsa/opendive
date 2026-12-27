@@ -20,6 +20,7 @@ pub mod log;
 pub mod model;
 pub mod phrases;
 pub mod prompt;
+pub mod roundtable;
 pub mod session;
 pub mod sound;
 

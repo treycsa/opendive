@@ -45,6 +45,17 @@ fn listen_in_speaks_named_live_agent_updates_and_mutes_without_stopping_the_run(
             .any(|line| line.contains("RJ Desktop Tower · waiting for local approval"))
     );
 
+    window.tell(Progress::AgentMessage {
+        id: "00000000000000000000000000000001".into(),
+        identity: "Muse Code / Reviewer".into(),
+        text: "The local speech queue preserves each public message.".into(),
+    });
+    assert_eq!(
+        window.desktop.spoken.borrow().last().unwrap(),
+        "Muse Code / Reviewer: The local speech queue preserves each public message."
+    );
+    assert!(window.list().iter().any(|line| line.contains("Muse Code / Reviewer:")));
+
     let spoken = window.desktop.spoken.borrow().len();
     window.panel.toggle_mute();
     assert!(window.panel.listen_in_muted());
@@ -52,7 +63,18 @@ fn listen_in_speaks_named_live_agent_updates_and_mutes_without_stopping_the_run(
         identity: "RJ Air".into(),
         text: "working on turn 2".into(),
     });
+    window.tell(Progress::AgentMessage {
+        id: "00000000000000000000000000000002".into(),
+        identity: "Claude Code".into(),
+        text: "This message stays visible while audio is muted.".into(),
+    });
     assert_eq!(window.desktop.spoken.borrow().len(), spoken);
+    assert!(
+        window
+            .list()
+            .iter()
+            .any(|line| line.contains("This message stays visible while audio is muted."))
+    );
     assert_eq!(window.panel.stop_button(), Some(true));
 
     window.panel.toggle_mute();
@@ -83,6 +105,19 @@ fn hands_free_commands_control_listen_in_without_submitting_a_desktop_goal() {
     window.say("Stop listen in.");
     assert!(!window.panel.listen_in_active());
     assert!(window.sent("send").is_empty());
+}
+
+#[test]
+fn voice_can_start_a_topic_roundtable_without_sending_it_as_a_desktop_goal() {
+    let mut window = open();
+
+    window.say("Start roundtable about OpenDive latency and agent parity.");
+
+    assert!(window.panel.listen_in_active());
+    assert!(window.list().iter().any(|line| line.contains("OpenDive latency and agent parity")));
+    assert!(window.sent("send").is_empty());
+    window.say("Stop listen in.");
+    assert!(!window.panel.listen_in_active());
 }
 
 #[test]
