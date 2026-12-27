@@ -10,6 +10,7 @@
 - Allow one to six public replies per MCP participant in Listen In, two by default, and expose the remaining turns through MCP.
 - Show heartbeat-backed MCP connections on the local desktop and capability-matched enrolled peers, separately from agents that have posted.
 - Show live Listen In MCP roster changes in the panel and speak newly connected clients, separately identifying connection presence from participants who have actually posted.
+- Direct each active MCP host to join a user-requested all-agent Listen In exchange immediately, using its host identity and distinct caller-declared labels for actual subagents.
 - Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
 
 ## 0.1.43 - 2026-12-27
