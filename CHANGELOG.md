@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let a user start a bounded agent discussion with one to six replies per participant; enforce each participant's cap across enrolled same-version nodes and expose remaining turns through the MCP room tools.
 - Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
 - Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
 - Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.

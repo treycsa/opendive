@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use opendive_core::roundtable::{ROUNDTABLE_DEFAULT_AGENT_TURNS, ROUNDTABLE_MAX_AGENT_TURNS};
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
 use crate::cursor_speed::CursorSpeedSetting;
@@ -57,17 +58,49 @@ fn spoken_command(words: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn roundtable_topic(words: &str) -> Option<&str> {
-    let words = words.trim();
+fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>)> {
+    let words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
     let lower = words.to_ascii_lowercase();
     ["start roundtable about ", "start listen in about "]
         .into_iter()
         .find_map(|prefix| {
-            lower
-                .starts_with(prefix)
-                .then(|| words.get(prefix.len()..).unwrap_or_default().trim())
-                .filter(|topic| !topic.is_empty())
+            if !lower.starts_with(prefix) {
+                return None;
+            }
+            let topic = words.get(prefix.len()..)?.trim();
+            if topic.is_empty() {
+                return None;
+            }
+            let lower_topic = topic.to_ascii_lowercase();
+            let Some(index) = lower_topic.rfind(" for ") else {
+                return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+            };
+            let count = topic[index + 5..].trim().to_ascii_lowercase();
+            let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
+                return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+            };
+            let topic = topic[..index]
+                .trim()
+                .trim_end_matches(|character: char| ",.!?".contains(character))
+                .trim();
+            (!topic.is_empty()).then_some((topic, roundtable_count(count)))
         })
+}
+
+fn roundtable_count(value: &str) -> Option<u8> {
+    let value = value.trim();
+    match value {
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        _ => value
+            .parse::<u8>()
+            .ok()
+            .filter(|count| (1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(count)),
+    }
 }
 
 pub(crate) fn voice_stop(words: &str) -> bool {
@@ -719,14 +752,14 @@ impl Panel {
             return;
         }
 
-        self.start_listen_in("OpenDive agent roundtable");
+        self.start_listen_in("OpenDive agent roundtable", ROUNDTABLE_DEFAULT_AGENT_TURNS);
     }
 
-    fn start_listen_in(&mut self, topic: &str) {
+    fn start_listen_in(&mut self, topic: &str, max_agent_turns: u8) {
         if self.listen_in_active {
             return;
         }
-        if let Err(problem) = self.desktop.start_roundtable(topic) {
+        if let Err(problem) = self.desktop.start_roundtable(topic, max_agent_turns) {
             self.entries.push(Entry::Note {
                 text: problem,
                 about: None,
@@ -737,11 +770,11 @@ impl Panel {
         self.listen_in_muted = false;
         let speed = self.desktop.voice_preferences().speech_speed;
         self.desktop.speak_at_speed(
-            "Listen-in is on. Public room messages are shared with enrolled same-version OpenDive nodes and connected MCP agents. Microphone audio and camera frames stay local. Press M to mute, or say stop listen-in.",
+            &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed. Microphone audio and camera frames stay local. Press M to mute, or say stop listen-in."),
             speed,
         );
         self.entries.push(Entry::Note {
-            text: format!("Listen-in on · {}", topic.trim()),
+            text: format!("Listen-in on · {} · {max_agent_turns} replies per participant", topic.trim()),
             about: None,
         });
     }
@@ -1228,8 +1261,12 @@ impl Panel {
         if self.stopping {
             return;
         }
-        if let Some(topic) = roundtable_topic(words) {
-            self.start_listen_in(topic);
+        if let Some((topic, max_agent_turns)) = roundtable_topic(words) {
+            if let Some(max_agent_turns) = max_agent_turns {
+                self.start_listen_in(topic, max_agent_turns);
+            } else {
+                self.desktop.speak("Choose between one and six agent replies per participant.");
+            }
             return;
         }
         if spoken_command(words) == "forget camera approvals" {

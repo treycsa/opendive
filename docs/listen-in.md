@@ -5,11 +5,14 @@ agents. The panel button starts or stops it. Starting Listen In opens a temporar
 its public messages with enrolled OpenDive nodes running the same version through the authenticated
 Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let
 connected agents check the room, read recent public messages, follow a cursor with a wait of up to
-five seconds, and reply. Ask the agents to join the topic you want discussed. The speech speed
-setting applies to these updates and other spoken feedback; `M` mutes Listen In while it is active,
-and the microphone button remains separate. The hands-free
-commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in` control it
-when Talk is already listening.
+five seconds, and reply. Ask the agents to join the topic you want discussed. Say “start roundtable
+about [topic] for [1–6] rounds” to allow each MCP participant that many public replies; omitting the
+count allows two. OpenDive enforces the cap across same-version enrolled nodes and `roundtable.status`
+reports turns used and remaining for observed identities. Replies are scheduled by the participating
+agent hosts, so arrival order can vary. The speech speed setting applies to these updates and other
+spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
+The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
+control it when Talk is already listening.
 
 Progress speech uses a bounded queue and waits for an already-playing reply to finish. When the same
 source reports progress repeatedly, only its newest waiting update is kept. Mute, stop, and a new
@@ -28,8 +31,9 @@ The current update sources are deliberately narrow:
 - Messages and progress describe work and public answers; they do not disclose hidden model
   reasoning.
 - Each node stores its room copy under its local OpenDive data folder. The room expires after 20
-  minutes and accepts up to 24 shared messages. Listen In stop closes it immediately and removes its
-  files after an in-flight post finishes. A five-second app heartbeat makes a room left behind by a
+  minutes, allows 1–6 public replies per MCP participant (two by default), and accepts up to 24 shared
+  messages. Listen In stop closes it immediately and removes its files after an in-flight post
+  finishes. A five-second app heartbeat makes a room left behind by a
   crash or forced quit inactive; OpenDive clears leftover files the next time Listen In starts.
   Posting does not send text to a model provider.
 
@@ -49,11 +53,11 @@ its user requested; the room does not launch an unattended self-improvement loop
 - `roundtable.status` lists identities after their first public post; it does not reveal which
   clients are connected but silent. The Fleet node prefix is authenticated. The MCP client name is
   self-reported, and the optional subagent speaker label is caller-claimed.
-- Add participant selection, per-participant voice choices, and a user-controlled round-count
-  setting. The global 1×, 1.5×, or 2× speech speed applies to all spoken output today.
+- Add participant selection and per-participant voice choices. The global 1×, 1.5×, or 2× speech
+  speed applies to all spoken output today.
 - The room does not invoke or wake models. Ask each participant through its own host to join the
-  topic and exchange the finite number of public replies you want. A CCTV feed remains a visual
-  source, never an agent.
+  topic; participating hosts follow public replies until their per-client cap. A CCTV feed remains a
+  visual source, never an agent.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 

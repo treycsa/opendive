@@ -2,10 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ROUNDTABLE_VERSION: u8 = 1;
+pub const ROUNDTABLE_VERSION: u8 = 2;
 pub const ROUNDTABLE_MAX_MESSAGES: u16 = 24;
 pub const ROUNDTABLE_MAX_TEXT_CHARS: usize = 600;
 pub const ROUNDTABLE_TTL_MS: u64 = 20 * 60 * 1000;
+pub const ROUNDTABLE_DEFAULT_AGENT_TURNS: u8 = 2;
+pub const ROUNDTABLE_MAX_AGENT_TURNS: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +18,13 @@ pub struct RoundtableSession {
     pub started_at_ms: u64,
     pub expires_at_ms: u64,
     pub max_messages: u16,
+    /// Maximum public replies each MCP client may post in this user-started room.
+    #[serde(default = "default_agent_turns")]
+    pub max_agent_turns: u8,
+}
+
+const fn default_agent_turns() -> u8 {
+    ROUNDTABLE_DEFAULT_AGENT_TURNS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

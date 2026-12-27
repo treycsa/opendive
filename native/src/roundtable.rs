@@ -8,8 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+use opendive_core::roundtable::ROUNDTABLE_DEFAULT_AGENT_TURNS;
 use opendive_core::roundtable::{
-    ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_TTL_MS, ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession,
+    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_TTL_MS, ROUNDTABLE_VERSION,
+    RoundtableMessage, RoundtableSession,
 };
 
 const MAX_SESSION_BYTES: u64 = 16 * 1024;
@@ -50,7 +53,12 @@ impl AgentRoundtable {
         }
     }
 
-    pub fn start(&self, topic: &str) -> Result<RoundtableSession, String> {
+    pub fn start(&self, topic: &str, max_agent_turns: u8) -> Result<RoundtableSession, String> {
+        if !(1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(&max_agent_turns) {
+            return Err(format!(
+                "Choose between 1 and {ROUNDTABLE_MAX_AGENT_TURNS} agent replies per participant."
+            ));
+        }
         let _lifecycle = locked(&self.lifecycle);
         let topic = bounded_topic(topic);
         fs::create_dir_all(&self.root).map_err(|_| "The local agent room could not be opened.".to_owned())?;
@@ -79,6 +87,7 @@ impl AgentRoundtable {
             started_at_ms,
             expires_at_ms: started_at_ms.saturating_add(ROUNDTABLE_TTL_MS),
             max_messages: ROUNDTABLE_MAX_MESSAGES,
+            max_agent_turns,
         };
         let messages = self.message_folder(&id);
         fs::create_dir_all(&messages).map_err(|_| "The local agent room could not be opened.".to_owned())?;
@@ -331,11 +340,12 @@ impl AgentRoundtable {
         let bytes = fs::read(path).map_err(|_| "The OpenDive agent room status could not be read.".to_owned())?;
         let session: RoundtableSession =
             serde_json::from_slice(&bytes).map_err(|_| "The OpenDive agent room uses an unsupported format.".to_owned())?;
-        if session.version != ROUNDTABLE_VERSION
+        if !matches!(session.version, 1 | ROUNDTABLE_VERSION)
             || !valid_id(&session.id)
             || session.topic.chars().count() > MAX_TOPIC_CHARS
             || session.max_messages == 0
             || session.max_messages > ROUNDTABLE_MAX_MESSAGES
+            || !(1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(&session.max_agent_turns)
         {
             return Err("The OpenDive agent room status is invalid.".to_owned());
         }
@@ -487,6 +497,7 @@ fn valid_session(session: &RoundtableSession) -> bool {
         && session.topic.chars().count() <= MAX_TOPIC_CHARS
         && session.max_messages > 0
         && session.max_messages <= ROUNDTABLE_MAX_MESSAGES
+        && (1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(&session.max_agent_turns)
         && session.started_at_ms <= now_ms().saturating_add(60_000)
         && session.expires_at_ms > session.started_at_ms
         && session.expires_at_ms.saturating_sub(session.started_at_ms) <= ROUNDTABLE_TTL_MS
@@ -588,7 +599,7 @@ mod tests {
     fn roundtable_messages_are_delivered_once_in_timestamp_order_and_removed_on_stop() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
-        let session = room.start("Voice and mesh improvements").unwrap();
+        let session = room.start("Voice and mesh improvements", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
         let folder = room.message_folder(&session.id);
         fs::create_dir_all(&folder).unwrap();
         for (id, timestamp, client, speaker, text) in [
@@ -638,7 +649,7 @@ mod tests {
     fn invalid_or_oversized_agent_messages_are_not_delivered() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
-        let session = room.start("").unwrap();
+        let session = room.start("", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
         let folder = room.message_folder(&session.id);
         fs::create_dir_all(&folder).unwrap();
         let invalid = RoundtableMessage {
@@ -662,7 +673,7 @@ mod tests {
     fn authenticated_node_messages_share_the_local_mcp_writer_contract() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
-        let session = room.start("Review the mesh bridge").unwrap();
+        let session = room.start("Review the mesh bridge", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
 
         let message = room
             .post_from_node(&session.id, "rjs-air", "Codex", Some("Reviewer"), "Use the node-bound grant.")
@@ -678,7 +689,9 @@ mod tests {
     fn room_sync_grants_are_bound_to_the_authenticated_node_and_import_public_messages() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
-        let session = room.start("Listen In across enrolled nodes").unwrap();
+        let session = room
+            .start("Listen In across enrolled nodes", ROUNDTABLE_DEFAULT_AGENT_TURNS)
+            .unwrap();
         let node_id = "tailscale-node-1234567890";
         let grant = room.grant_to_node(&session.id, node_id).unwrap();
         assert!(room.has_node_grant(&session.id, node_id, &grant));
@@ -712,7 +725,7 @@ mod tests {
     fn remote_room_join_is_owned_by_one_node_and_closes_on_stop() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
-        let local_session = room.start("Keep the current local room").unwrap();
+        let local_session = room.start("Keep the current local room", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
         let session = RoundtableSession {
             version: ROUNDTABLE_VERSION,
             id: unique_id(),
@@ -720,6 +733,7 @@ mod tests {
             started_at_ms: now_ms(),
             expires_at_ms: now_ms() + ROUNDTABLE_TTL_MS,
             max_messages: ROUNDTABLE_MAX_MESSAGES,
+            max_agent_turns: ROUNDTABLE_DEFAULT_AGENT_TURNS,
         };
         let owner_id = "tailscale-owner-123456789";
         let grant = unique_id();
@@ -742,7 +756,7 @@ mod tests {
         let node_local = temp_root();
         let owner = AgentRoundtable::new(&owner_local);
         let node = AgentRoundtable::new(&node_local);
-        let session = owner.start("Listen In bridge exchange").unwrap();
+        let session = owner.start("Listen In bridge exchange", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
         let node_id = "tailscale-node-abcdefghij";
         let grant = owner.grant_to_node(&session.id, node_id).unwrap();
         node.join_remote(&session, "tailscale-owner-abcdefghij", &grant).unwrap();

@@ -11,8 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use opendive_core::roundtable::ROUNDTABLE_DEFAULT_AGENT_TURNS;
 use opendive_core::roundtable::{
-    ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession,
+    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage,
+    RoundtableSession,
 };
 use serde_json::{Value, json};
 
@@ -39,12 +42,18 @@ pub fn status() -> Result<Value, String> {
             if !seen.insert(identity.clone()) {
                 return None;
             }
+            let turns_used = messages
+                .iter()
+                .filter(|candidate| candidate.client == message.client && candidate.speaker == message.speaker)
+                .count();
             Some(json!({
                 "identity": identity,
                 "authenticated_node": message.source_node.as_deref(),
                 "node_identity_authenticated": message.source_node.is_some(),
                 "mcp_client_name": message.client.as_str(),
                 "speaker_label": message.speaker.as_deref(),
+                "turns_used": turns_used,
+                "turns_remaining": usize::from(session.max_agent_turns).saturating_sub(turns_used),
             }))
         })
         .collect::<Vec<_>>();
@@ -57,6 +66,7 @@ pub fn status() -> Result<Value, String> {
         "expires_at_ms": session.expires_at_ms,
         "messages": messages.len(),
         "message_limit": session.max_messages,
+        "max_agent_turns": session.max_agent_turns,
         "participants_observed": participants_observed,
     }))
 }
@@ -124,6 +134,10 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
     let store = opendive_roundtable_store::RoomStore::new(root);
     let message = store.post(session_id, client, None, speaker, text)?;
     let session = require_session_at(root, session_id)?;
+    let turns_used = read_messages_at(root, &session)?
+        .iter()
+        .filter(|candidate| candidate.client == message.client && candidate.speaker == message.speaker)
+        .count();
 
     Ok(json!({
         "session_id": message.session_id,
@@ -132,6 +146,8 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
         "accepted": true,
         "message_count": read_messages_at(root, &session)?.len(),
         "message_limit": session.max_messages,
+        "turns_used": turns_used,
+        "turns_remaining": usize::from(session.max_agent_turns).saturating_sub(turns_used),
     }))
 }
 
@@ -174,6 +190,7 @@ fn active_session_at(root: &Path) -> Result<Option<RoundtableSession>, String> {
         || session.topic.chars().count() > 256
         || session.max_messages == 0
         || session.max_messages > ROUNDTABLE_MAX_MESSAGES
+        || !(1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(&session.max_agent_turns)
     {
         return Err("The OpenDive agent room status is invalid.".to_owned());
     }
@@ -301,6 +318,7 @@ mod tests {
             started_at_ms: now_ms(),
             expires_at_ms,
             max_messages,
+            max_agent_turns: ROUNDTABLE_DEFAULT_AGENT_TURNS,
         };
         fs::write(root.join("active.json"), serde_json::to_vec(&session).unwrap()).unwrap();
         fs::create_dir_all(root.join("sessions").join(&session.id)).unwrap();

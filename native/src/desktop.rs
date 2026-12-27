@@ -439,7 +439,7 @@ pub trait Desktop {
         true
     }
     /// Opens the temporary room that connected OpenDive MCP clients can post into.
-    fn start_roundtable(&self, _topic: &str) -> Result<(), String> {
+    fn start_roundtable(&self, _topic: &str, _max_agent_turns: u8) -> Result<(), String> {
         Ok(())
     }
     /// Closes the temporary room and removes its messages from this computer.
