@@ -109,7 +109,7 @@ impl AgentRoundtable {
         if state.active_id.as_deref() != Some(active.id.as_str()) || state.remote_owner.is_some() || !valid_identity(node_id) {
             return Err("A node-bound Listen In grant could not be issued.".to_owned());
         }
-        let grant = unique_id();
+        let grant = secret_grant()?;
         state.grants.insert(node_id.to_owned(), grant.clone());
         Ok(grant)
     }
@@ -562,6 +562,12 @@ fn unique_id() -> String {
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+fn secret_grant() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "A secure Listen In room grant could not be generated.".to_owned())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
