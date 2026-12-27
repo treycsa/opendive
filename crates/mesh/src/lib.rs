@@ -407,6 +407,10 @@ impl<'de> Deserialize<'de> for CapabilityGrant {
 }
 
 impl CapabilityGrant {
+    pub fn transcript(&self) -> &PairingTranscript {
+        &self.transcript
+    }
+
     pub fn pairing_id(&self) -> PairingId {
         self.transcript.pairing_id()
     }
@@ -1502,6 +1506,233 @@ impl<'de> Deserialize<'de> for CompanionPairingResponse {
     }
 }
 
+/// Local state for one companion-side pairing attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionPairingState {
+    AwaitingLocalConsent,
+    AwaitingControllerGrant,
+    AwaitingGrantApproval,
+    /// The companion signed its acknowledgement; the controller has not necessarily received it.
+    AcknowledgementSent,
+    Declined,
+    Expired,
+}
+
+/// In-memory companion side of one pairing attempt.
+///
+/// The supplied socket and local Tailscale IDs are caller assertions; this type does not resolve
+/// either identity. Production callers must derive the controller ID with `tailscale whois` for
+/// the actual connected socket's `peer_addr()`, and derive the companion ID from local Tailscale
+/// status rather than from challenge metadata. The listener must also deduplicate challenge IDs
+/// and controller nonces and rate-limit admissions before constructing sessions.
+///
+/// The caller supplies a local monotonic expiry deadline no more than
+/// [`DEFAULT_PAIRING_LIFETIME`] into the future; no remote wall-clock value is trusted. This
+/// slice reports exactly `ScreenRead` and rejects grants with any other capability set. No
+/// signature is produced until the corresponding explicit local-consent method is called.
+pub struct CompanionPairingSession {
+    challenge: PairingChallenge,
+    observed_socket_tailnet_id: TailnetNodeId,
+    local_tailnet_id: TailnetNodeId,
+    identity: IdentityKeyPair,
+    host_label: String,
+    operating_system: OperatingSystem,
+    expires_at: Instant,
+    state: CompanionPairingState,
+    transcript: Option<PairingTranscript>,
+    grant: Option<CapabilityGrant>,
+}
+
+impl fmt::Debug for CompanionPairingSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanionPairingSession")
+            .field("pairing_id", &self.challenge.pairing_id())
+            .field("observed_socket_tailnet_id", &self.observed_socket_tailnet_id)
+            .field("local_tailnet_id", &self.local_tailnet_id)
+            .field("identity", &self.identity)
+            .field("expires_at", &self.expires_at)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl CompanionPairingSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        challenge: PairingChallenge,
+        observed_socket_tailnet_id: TailnetNodeId,
+        local_tailnet_id: TailnetNodeId,
+        identity: IdentityKeyPair,
+        host_label: String,
+        operating_system: OperatingSystem,
+        expires_at: Instant,
+        now: Instant,
+    ) -> Result<Self, PairingError> {
+        if challenge.protocol_version() != PROTOCOL_VERSION {
+            return Err(PairingError::IncompatibleProtocol {
+                peer: challenge.protocol_version(),
+                local: PROTOCOL_VERSION,
+            });
+        }
+        if now >= expires_at {
+            return Err(PairingError::Expired);
+        }
+        let lifetime = expires_at.checked_duration_since(now).ok_or(PairingError::Expired)?;
+        if lifetime > DEFAULT_PAIRING_LIFETIME {
+            return Err(PairingError::CompanionLifetimeTooLong);
+        }
+        if challenge.controller_tailnet_id() != &observed_socket_tailnet_id {
+            return Err(PairingError::SocketIdentityMismatch);
+        }
+        if challenge.companion_tailnet_id() != &local_tailnet_id {
+            return Err(PairingError::WrongCandidate);
+        }
+        if NodeId::from_public_key(&challenge.controller_key()) == identity.node_id() {
+            return Err(PairingError::SelfPairing);
+        }
+        if !valid_label(&host_label) {
+            return Err(PairingError::InvalidPeerMetadata);
+        }
+        Ok(Self {
+            challenge,
+            observed_socket_tailnet_id,
+            local_tailnet_id,
+            identity,
+            host_label,
+            operating_system,
+            expires_at,
+            state: CompanionPairingState::AwaitingLocalConsent,
+            transcript: None,
+            grant: None,
+        })
+    }
+
+    pub fn state(&self) -> CompanionPairingState {
+        self.state
+    }
+
+    /// Refreshes the local deadline and returns the visible state, transitioning live sessions to
+    /// [`CompanionPairingState::Expired`] when their deadline has passed.
+    pub fn refresh_state(&mut self, now: Instant) -> CompanionPairingState {
+        if !matches!(
+            self.state,
+            CompanionPairingState::AcknowledgementSent | CompanionPairingState::Declined | CompanionPairingState::Expired
+        ) && now >= self.expires_at
+        {
+            self.transcript = None;
+            self.grant = None;
+            self.state = CompanionPairingState::Expired;
+        }
+        self.state
+    }
+
+    /// Records the companion owner's first consent to report exactly `ScreenRead` and signs the
+    /// challenge. This is the only method that creates the companion's initial transcript proof.
+    pub fn approve_screen_read(
+        &mut self,
+        entered_code: EnteredPairingCode,
+        now: Instant,
+    ) -> Result<CompanionPairingResponse, PairingError> {
+        self.ensure_live(now)?;
+        if self.state != CompanionPairingState::AwaitingLocalConsent {
+            return Err(PairingError::CompanionConsentNotPending);
+        }
+
+        let capabilities: BTreeSet<_> = [Capability::ScreenRead].into_iter().collect();
+        let peer = PairingPeer {
+            identity_key: self.identity.public_key(),
+            tailnet_id: self.local_tailnet_id.clone(),
+            host_label: self.host_label.clone(),
+            operating_system: self.operating_system,
+            reported_capabilities: capabilities.clone(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let mut companion_nonce = [0u8; 32];
+        loop {
+            random_bytes(&mut companion_nonce).map_err(|_| PairingError::RandomUnavailable)?;
+            if companion_nonce != [0; 32] && companion_nonce != *self.challenge.controller_nonce() {
+                break;
+            }
+        }
+        let transcript = PairingTranscript::new(
+            self.challenge.pairing_id(),
+            PROTOCOL_VERSION,
+            self.challenge.controller_tailnet_id().clone(),
+            self.challenge.controller_key(),
+            *self.challenge.controller_nonce(),
+            self.local_tailnet_id.clone(),
+            self.identity.public_key(),
+            self.host_label.clone(),
+            self.operating_system,
+            companion_nonce,
+            capabilities,
+        )?;
+        let companion_proof = self.identity.sign_transcript(&transcript, PairingRole::Companion)?;
+        let response = CompanionPairingResponse::new(self.challenge.pairing_id(), peer, companion_nonce, companion_proof, entered_code)?;
+        self.transcript = Some(transcript);
+        self.state = CompanionPairingState::AwaitingControllerGrant;
+        Ok(response)
+    }
+
+    /// Verifies the controller signature and exact transcript before exposing a grant for local
+    /// review. This first consent does not sign the companion acknowledgement.
+    pub fn receive_controller_grant(&mut self, grant: CapabilityGrant, now: Instant) -> Result<&CapabilityGrant, PairingError> {
+        self.ensure_live(now)?;
+        if self.state != CompanionPairingState::AwaitingControllerGrant {
+            return Err(PairingError::CompanionGrantNotPending);
+        }
+        grant.verify_controller()?;
+        let transcript = self.transcript.as_ref().ok_or(PairingError::CompanionGrantNotPending)?;
+        if grant.pairing_id() != self.challenge.pairing_id()
+            || grant.transcript() != transcript
+            || grant.companion_node_id() != self.identity.node_id()
+            || grant.controller_node_id() != NodeId::from_public_key(&self.challenge.controller_key())
+            || grant.capabilities() != transcript.capabilities()
+        {
+            return Err(PairingError::InvalidGrant);
+        }
+        self.grant = Some(grant);
+        self.state = CompanionPairingState::AwaitingGrantApproval;
+        Ok(self.grant.as_ref().expect("grant stored before review"))
+    }
+
+    /// Signs the controller grant only after the companion owner explicitly approves its exact
+    /// contents in the local review UI.
+    pub fn approve_grant(&mut self, now: Instant) -> Result<PairingSignature, PairingError> {
+        self.ensure_live(now)?;
+        if self.state != CompanionPairingState::AwaitingGrantApproval {
+            return Err(PairingError::CompanionGrantNotPending);
+        }
+        let grant = self.grant.as_ref().ok_or(PairingError::CompanionGrantNotPending)?;
+        let acknowledgement = self.identity.sign_grant(grant, PairingRole::Companion)?;
+        self.state = CompanionPairingState::AcknowledgementSent;
+        Ok(acknowledgement)
+    }
+
+    /// Declines the pairing or grant review and permanently closes this in-memory session.
+    pub fn decline(&mut self, now: Instant) -> Result<(), PairingError> {
+        self.ensure_live(now)?;
+        self.transcript = None;
+        self.grant = None;
+        self.state = CompanionPairingState::Declined;
+        Ok(())
+    }
+
+    fn ensure_live(&mut self, now: Instant) -> Result<(), PairingError> {
+        if matches!(
+            self.state,
+            CompanionPairingState::AcknowledgementSent | CompanionPairingState::Declined | CompanionPairingState::Expired
+        ) {
+            return Err(PairingError::CompanionSessionClosed);
+        }
+        if now >= self.expires_at {
+            self.refresh_state(now);
+            return Err(PairingError::Expired);
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for PairingOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingOffer")
@@ -1681,6 +1912,14 @@ pub enum PairingError {
     GrantAlreadyIssued,
     #[error("the companion has not acknowledged the capability grant")]
     GrantNotAcknowledged,
+    #[error("the companion pairing session is not awaiting local consent")]
+    CompanionConsentNotPending,
+    #[error("the companion pairing session has no grant ready for local approval")]
+    CompanionGrantNotPending,
+    #[error("the companion pairing session has already ended")]
+    CompanionSessionClosed,
+    #[error("the companion pairing session lifetime exceeds the local maximum")]
+    CompanionLifetimeTooLong,
     #[error("peer protocol {peer:?} is incompatible with local protocol {local:?}")]
     IncompatibleProtocol { peer: ProtocolVersion, local: ProtocolVersion },
     #[error("the pairing lifetime cannot be represented by the monotonic clock")]
@@ -2316,5 +2555,321 @@ mod pairing_wire_tests {
         let padded = format!("{}{}", " ".repeat(MAX_PAIRING_CODE_INPUT_BYTES + 1), NORMALIZED_CODE);
         assert!(EnteredPairingCode::new(&padded).is_err());
         assert!(serde_json::from_str::<EnteredPairingCode>(r#"{"value":"ABCD-EFGH-JKMN-PQRS"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod companion_pairing_session_tests {
+    use super::*;
+
+    struct Setup {
+        controller_tailnet: TailnetNodeId,
+        companion_tailnet: TailnetNodeId,
+        manager: PairingManager,
+        offer: PairingOffer,
+        session: CompanionPairingSession,
+    }
+
+    fn identity(byte: u8) -> IdentityKeyPair {
+        IdentityKeyPair::from_seed(&mut [byte; 32]).expect("valid deterministic test identity")
+    }
+
+    fn setup(now: Instant, lifetime: Duration) -> Setup {
+        let controller_tailnet = TailnetNodeId::new("controller-node").expect("controller tailnet id");
+        let companion_tailnet = TailnetNodeId::new("companion-node").expect("companion tailnet id");
+        let candidate =
+            Candidate::new(companion_tailnet.clone(), "companion", OperatingSystem::Macos, Reachability::Online).expect("valid candidate");
+        let mut manager = PairingManager::new(identity(51), controller_tailnet.clone(), PairingPolicy::default());
+        let offer = manager.create_offer(candidate, now).expect("valid pairing offer");
+        let challenge = PairingChallenge::from_offer(&offer);
+        let session = CompanionPairingSession::new(
+            challenge,
+            controller_tailnet.clone(),
+            companion_tailnet.clone(),
+            identity(52),
+            "companion".to_owned(),
+            OperatingSystem::Macos,
+            now + lifetime,
+            now,
+        )
+        .expect("valid companion session");
+        Setup {
+            controller_tailnet,
+            companion_tailnet,
+            manager,
+            offer,
+            session,
+        }
+    }
+
+    fn consent(
+        session: &mut CompanionPairingSession,
+        offer: &PairingOffer,
+        now: Instant,
+    ) -> Result<CompanionPairingResponse, PairingError> {
+        let code = EnteredPairingCode::new(&offer.code_for_local_display()).expect("valid offer code");
+        session.approve_screen_read(code, now)
+    }
+
+    fn controller_grant(
+        manager: &mut PairingManager,
+        offer: &PairingOffer,
+        response: &CompanionPairingResponse,
+        now: Instant,
+    ) -> CapabilityGrant {
+        controller_grant_with_capabilities(manager, offer, response, [Capability::ScreenRead].into_iter().collect(), now)
+    }
+
+    fn controller_grant_with_capabilities(
+        manager: &mut PairingManager,
+        offer: &PairingOffer,
+        response: &CompanionPairingResponse,
+        capabilities: BTreeSet<Capability>,
+        now: Instant,
+    ) -> CapabilityGrant {
+        let companion_tailnet = response.peer().tailnet_id.clone();
+        let authenticated = manager
+            .authenticate_peer_after_whois(
+                offer.id,
+                &companion_tailnet,
+                &companion_tailnet,
+                response.peer().clone(),
+                *response.companion_nonce(),
+                response.companion_proof().clone(),
+                now,
+            )
+            .expect("valid actual-peer identity and transcript proof");
+        let attempt = manager
+            .attempt(offer.id, &companion_tailnet, response.entered_code().as_str(), authenticated, now)
+            .expect("valid one-time code");
+        assert!(matches!(attempt, PairingAttempt::AwaitingApproval { .. }));
+        manager
+            .approve(offer.id, capabilities, now)
+            .expect("controller approval of ScreenRead")
+    }
+
+    #[test]
+    fn binds_challenge_to_observed_controller_and_local_target_identities() {
+        let now = Instant::now();
+        let setup = setup(now, Duration::from_secs(30));
+        let challenge = PairingChallenge::from_offer(&setup.offer);
+        let wrong_controller = TailnetNodeId::new("other-controller").expect("wrong controller id");
+        let wrong_companion = TailnetNodeId::new("other-companion").expect("wrong companion id");
+
+        assert!(matches!(
+            CompanionPairingSession::new(
+                challenge.clone(),
+                wrong_controller,
+                setup.companion_tailnet.clone(),
+                identity(53),
+                "companion".to_owned(),
+                OperatingSystem::Macos,
+                now + Duration::from_secs(30),
+                now,
+            ),
+            Err(PairingError::SocketIdentityMismatch)
+        ));
+        assert!(matches!(
+            CompanionPairingSession::new(
+                challenge,
+                setup.controller_tailnet,
+                wrong_companion,
+                identity(54),
+                "companion".to_owned(),
+                OperatingSystem::Macos,
+                now + Duration::from_secs(30),
+                now,
+            ),
+            Err(PairingError::WrongCandidate)
+        ));
+    }
+
+    #[test]
+    fn rejects_companion_session_lifetime_above_local_maximum() {
+        let now = Instant::now();
+        let setup = setup(now, Duration::from_secs(30));
+        let challenge = PairingChallenge::from_offer(&setup.offer);
+
+        assert!(matches!(
+            CompanionPairingSession::new(
+                challenge,
+                setup.controller_tailnet,
+                setup.companion_tailnet,
+                identity(55),
+                "companion".to_owned(),
+                OperatingSystem::Macos,
+                now + DEFAULT_PAIRING_LIFETIME + Duration::from_secs(1),
+                now,
+            ),
+            Err(PairingError::CompanionLifetimeTooLong)
+        ));
+    }
+
+    #[test]
+    fn no_transcript_proof_is_returned_before_first_local_consent() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingLocalConsent);
+        assert_eq!(setup.session.approve_grant(now), Err(PairingError::CompanionGrantNotPending));
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingLocalConsent);
+    }
+
+    #[test]
+    fn first_local_consent_cannot_be_reused() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let _response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let code = EnteredPairingCode::new(&setup.offer.code_for_local_display()).expect("valid offer code");
+
+        assert!(matches!(
+            setup.session.approve_screen_read(code, now),
+            Err(PairingError::CompanionConsentNotPending)
+        ));
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingControllerGrant);
+    }
+
+    #[test]
+    fn rejects_controller_grant_for_another_pairing_transcript() {
+        let now = Instant::now();
+        let mut waiting_session = setup(now, Duration::from_secs(30));
+        let response = consent(&mut waiting_session.session, &waiting_session.offer, now).expect("explicit first consent");
+
+        let mut other_pairing = setup(now, Duration::from_secs(30));
+        let other_response = consent(&mut other_pairing.session, &other_pairing.offer, now).expect("explicit first consent");
+        let other_grant = controller_grant(&mut other_pairing.manager, &other_pairing.offer, &other_response, now);
+
+        assert!(matches!(
+            waiting_session.session.receive_controller_grant(other_grant, now),
+            Err(PairingError::InvalidGrant)
+        ));
+        assert_eq!(waiting_session.session.state(), CompanionPairingState::AwaitingControllerGrant);
+        assert_eq!(response.pairing_id(), waiting_session.offer.id);
+    }
+
+    #[test]
+    fn rejects_controller_grant_with_non_exact_capability_set() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant_with_capabilities(&mut setup.manager, &setup.offer, &response, BTreeSet::new(), now);
+
+        assert!(matches!(
+            setup.session.receive_controller_grant(grant, now),
+            Err(PairingError::InvalidGrant)
+        ));
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingControllerGrant);
+    }
+
+    #[test]
+    fn receiving_grant_does_not_acknowledge_before_second_local_consent() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+
+        let shown = setup
+            .session
+            .receive_controller_grant(grant.clone(), now)
+            .expect("verified grant for review");
+        assert_eq!(shown, &grant);
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingGrantApproval);
+        assert!(matches!(
+            setup.session.receive_controller_grant(grant, now),
+            Err(PairingError::CompanionGrantNotPending)
+        ));
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingGrantApproval);
+    }
+
+    #[test]
+    fn decline_and_expiry_close_the_session_without_signatures() {
+        let now = Instant::now();
+        let mut declined = setup(now, Duration::from_secs(30));
+        declined.session.decline(now).expect("local decline");
+        assert_eq!(declined.session.state(), CompanionPairingState::Declined);
+        assert!(matches!(
+            consent(&mut declined.session, &declined.offer, now),
+            Err(PairingError::CompanionSessionClosed)
+        ));
+
+        let mut expired = setup(now, Duration::from_secs(1));
+        assert!(matches!(
+            consent(&mut expired.session, &expired.offer, now + Duration::from_secs(1)),
+            Err(PairingError::Expired)
+        ));
+        assert_eq!(expired.session.state(), CompanionPairingState::Expired);
+        assert!(matches!(
+            consent(&mut expired.session, &expired.offer, now + Duration::from_secs(2)),
+            Err(PairingError::CompanionSessionClosed)
+        ));
+    }
+
+    #[test]
+    fn expiry_during_grant_review_prevents_late_acknowledgement() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(1));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup
+            .session
+            .receive_controller_grant(grant, now)
+            .expect("verified grant for review");
+
+        assert_eq!(
+            setup.session.approve_grant(now + Duration::from_secs(1)),
+            Err(PairingError::Expired)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
+        assert_eq!(
+            setup.session.approve_grant(now + Duration::from_secs(2)),
+            Err(PairingError::CompanionSessionClosed)
+        );
+    }
+
+    #[test]
+    fn refresh_state_visibly_expires_an_idle_session() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(1));
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingLocalConsent);
+
+        assert_eq!(
+            setup.session.refresh_state(now + Duration::from_secs(1)),
+            CompanionPairingState::Expired
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
+        assert!(matches!(
+            consent(&mut setup.session, &setup.offer, now + Duration::from_secs(1)),
+            Err(PairingError::CompanionSessionClosed)
+        ));
+    }
+
+    #[test]
+    fn successful_flow_requires_both_local_consents_and_controller_acknowledgement() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingControllerGrant);
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+
+        setup
+            .session
+            .receive_controller_grant(grant.clone(), now)
+            .expect("verified grant for review");
+        assert_eq!(setup.session.state(), CompanionPairingState::AwaitingGrantApproval);
+        let acknowledgement = setup.session.approve_grant(now).expect("explicit second local consent");
+        assert_eq!(acknowledgement.role(), PairingRole::Companion);
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+        assert!(matches!(
+            setup.session.approve_grant(now),
+            Err(PairingError::CompanionSessionClosed)
+        ));
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+
+        let paired = setup
+            .manager
+            .acknowledge_grant(setup.offer.id, acknowledgement, now)
+            .expect("controller verifies exact ack");
+        assert_eq!(paired.node_id, grant.companion_node_id());
+        assert_eq!(paired.capabilities, [Capability::ScreenRead].into_iter().collect());
     }
 }
