@@ -4,7 +4,7 @@ OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP cli
 
 - `desktop.list_displays` returns display ids, positions, dimensions, and primary status.
 - `desktop.capture_screen` returns one still image from an optional display id. `max_width` defaults to 1280 and must be between 1 and 1280 pixels.
-- `roundtable.status` checks whether Listen In is active and lists identities observed after a public post, with their used and remaining reply counts. It is not a live connected-agent roster; Fleet node identities are authenticated, while MCP client names and optional subagent labels are supplied by those clients.
+- `roundtable.status` checks whether Listen In is active, lists identities observed after a public post, and reports heartbeat-backed MCP stdio connections on this node and same-version enrolled nodes that advertise the separate roster capability. These connections are separate from observed speakers: a live MCP process does not prove its host model is active or responding. Remote Fleet node names are authenticated; MCP client names are self-reported and optional subagent labels are caller-claimed.
 - `roundtable.read` reads recent public messages and can wait up to five seconds after a message id for replies.
 - `roundtable.post` posts one concise, user-facing message to that room. The host client's initialized name is shown as the source; any subagent label is a caller supplied claim.
 

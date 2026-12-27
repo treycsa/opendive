@@ -5,11 +5,10 @@ use std::fs;
 #[cfg(test)]
 use std::fs::FileTimes;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use opendive_core::roundtable::ROUNDTABLE_DEFAULT_AGENT_TURNS;
@@ -25,15 +24,127 @@ const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
 const MAX_CLIENT_CHARS: usize = 80;
 const MAX_SPEAKER_CHARS: usize = 80;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PRESENCE_ID: AtomicU64 = AtomicU64::new(1);
+
+enum PresenceCommand {
+    SetClientName(String),
+    Stop,
+}
+
+/// Keeps one self-reported MCP process visible while its stdio connection is alive.
+pub struct PresenceReporter {
+    sender: Sender<PresenceCommand>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PresenceReporter {
+    pub fn start(client_name: String) -> Option<Self> {
+        Self::start_at(root(), client_name, PRESENCE_HEARTBEAT_INTERVAL)
+    }
+
+    fn start_at(root: PathBuf, client_name: String, interval: Duration) -> Option<Self> {
+        let connection_id = presence_id();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("opendive-mcp-presence".to_owned())
+            .spawn(move || presence_loop(root, connection_id, client_name, interval, receiver))
+            .ok()?;
+        Some(Self {
+            sender,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn set_client_name(&self, client_name: String) {
+        let _ = self.sender.send(PresenceCommand::SetClientName(client_name));
+    }
+}
+
+impl Drop for PresenceReporter {
+    fn drop(&mut self) {
+        let _ = self.sender.send(PresenceCommand::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn presence_loop(root: PathBuf, connection_id: String, mut client_name: String, interval: Duration, receiver: Receiver<PresenceCommand>) {
+    let store = opendive_roundtable_store::RoomStore::new(&root);
+    let mut current_session: Option<String> = None;
+    loop {
+        match active_session_at(&root) {
+            Ok(Some(session)) => {
+                if current_session.as_deref() != Some(session.id.as_str()) {
+                    if let Some(previous_session) = current_session.replace(session.id.clone()) {
+                        store.remove_presence(&previous_session, &connection_id);
+                    }
+                }
+                let _ = store.heartbeat_presence(&session.id, &connection_id, &client_name);
+            }
+            _ => {
+                if let Some(previous_session) = current_session.take() {
+                    store.remove_presence(&previous_session, &connection_id);
+                }
+            }
+        }
+        match receiver.recv_timeout(interval) {
+            Ok(PresenceCommand::SetClientName(next_name)) => {
+                if next_name != client_name {
+                    if let Some(session_id) = current_session.take() {
+                        store.remove_presence(&session_id, &connection_id);
+                    }
+                    client_name = next_name;
+                }
+            }
+            Ok(PresenceCommand::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    if let Some(session_id) = current_session {
+        store.remove_presence(&session_id, &connection_id);
+    }
+}
 
 pub fn status() -> Result<Value, String> {
-    let root = root();
-    let Some(session) = active_session_at(&root)? else {
+    status_at(&root())
+}
+
+fn status_at(root: &Path) -> Result<Value, String> {
+    let Some(session) = active_session_at(root)? else {
         return Ok(json!({ "active": false }));
     };
-    let messages = read_messages_at(&root, &session)?;
+    let messages = read_messages_at(root, &session)?;
+    let store = opendive_roundtable_store::RoomStore::new(root);
+    let connected_mcp_clients_local = store
+        .connected_clients(&session.id)?
+        .into_iter()
+        .map(|client| {
+            json!({
+                "mcp_client_name": client.name,
+                "connections": client.connections,
+                "identity_source": "self-reported",
+                "last_seen_at_ms": client.last_seen_at_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    let connected_mcp_clients_remote = store
+        .connected_remote_clients(&session.id)?
+        .into_iter()
+        .map(|client| {
+            json!({
+                "node": client.source_node,
+                "node_identity_authenticated": true,
+                "mcp_client_name": client.name,
+                "connections": client.connections,
+                "identity_source": "self-reported",
+                "last_seen_at_ms": client.last_seen_at_ms,
+            })
+        })
+        .collect::<Vec<_>>();
     let mut seen = HashSet::new();
     let participants_observed = messages
         .iter()
@@ -67,6 +178,8 @@ pub fn status() -> Result<Value, String> {
         "messages": messages.len(),
         "message_limit": session.max_messages,
         "max_agent_turns": session.max_agent_turns,
+        "connected_mcp_clients_local": connected_mcp_clients_local,
+        "connected_mcp_clients_remote": connected_mcp_clients_remote,
         "participants_observed": participants_observed,
     }))
 }
@@ -289,6 +402,15 @@ fn now_ms() -> u64 {
         .min(u64::MAX.into()) as u64
 }
 
+fn presence_id() -> String {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!(
+        "{time:032x}{:08x}{:016x}",
+        std::process::id(),
+        NEXT_PRESENCE_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 #[cfg(test)]
 fn unique_id() -> String {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -340,6 +462,66 @@ mod tests {
         assert_eq!(messages[0].identity(), "Muse Code / Reviewer");
         assert_eq!(response["messages"][0]["identity"], "Muse Code / Reviewer");
         assert_eq!(messages[0].text, "Use the shorter playback queue.");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_separates_live_local_mcp_connections_from_observed_speakers() {
+        let root = test_root();
+        let session = write_session(&root, 2, now_ms() + 60_000);
+        let store = opendive_roundtable_store::RoomStore::new(&root);
+        store
+            .heartbeat_presence(&session.id, "00000000000000000000000000000001", "Muse Code")
+            .unwrap();
+        store
+            .replace_remote_presence(
+                &session.id,
+                "rjs-air",
+                &[opendive_roundtable_store::McpClientSummary {
+                    name: "Claude Code".to_owned(),
+                    connections: 1,
+                }],
+            )
+            .unwrap();
+        post_at(&root, &session.id, "Codex", None, "A public answer.").unwrap();
+
+        let status = status_at(&root).unwrap();
+        assert_eq!(status["connected_mcp_clients_local"][0]["mcp_client_name"], "Muse Code");
+        assert_eq!(status["connected_mcp_clients_local"][0]["identity_source"], "self-reported");
+        assert_eq!(status["connected_mcp_clients_remote"][0]["node"], "rjs-air");
+        assert_eq!(status["connected_mcp_clients_remote"][0]["node_identity_authenticated"], true);
+        assert_eq!(status["connected_mcp_clients_remote"][0]["mcp_client_name"], "Claude Code");
+        assert_eq!(status["participants_observed"][0]["mcp_client_name"], "Codex");
+        assert_eq!(status["connected_mcp_clients_local"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn presence_reporter_discovers_rooms_started_later_and_removes_lease_on_drop() {
+        let root = test_root();
+        let reporter = PresenceReporter::start_at(root.clone(), "Codex".to_owned(), Duration::from_millis(10)).unwrap();
+        thread::sleep(Duration::from_millis(25));
+        let session = write_session(&root, 2, now_ms() + 60_000);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while status_at(&root).unwrap()["connected_mcp_clients_local"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status = status_at(&root).unwrap();
+        assert_eq!(status["connected_mcp_clients_local"][0]["mcp_client_name"], "Codex");
+
+        drop(reporter);
+        assert!(
+            opendive_roundtable_store::RoomStore::new(&root)
+                .connected_clients(&session.id)
+                .unwrap()
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

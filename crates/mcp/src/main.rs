@@ -92,6 +92,7 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     let mut line = String::new();
     let mut legacy_initialized = false;
     let mut client_name = roundtable::client_identity(None);
+    let mut presence: Option<roundtable::PresenceReporter> = None;
 
     loop {
         line.clear();
@@ -103,7 +104,21 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
         }
 
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(request, &mut legacy_initialized, &mut client_name),
+            Ok(request) => {
+                let starts_mcp_session = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| matches!(method, "initialize" | "server/discover"));
+                let response = handle(request, &mut legacy_initialized, &mut client_name);
+                if starts_mcp_session && response.as_ref().is_some_and(|value| value.get("result").is_some()) {
+                    if let Some(reporter) = presence.as_ref() {
+                        reporter.set_client_name(client_name.clone());
+                    } else {
+                        presence = roundtable::PresenceReporter::start(client_name.clone());
+                    }
+                }
+                response
+            }
             Err(error) => Some(error_response(Value::Null, -32700, &format!("Parse error: {error}"), None)),
         };
         if let Some(response) = response {
@@ -169,6 +184,9 @@ fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut Strin
         "server/discover" => {
             if let Err(response) = validate_modern_meta(&params) {
                 return Some(error_response(id, response.0, &response.1, response.2));
+            }
+            if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+                *client_name = roundtable::client_identity(Some(name));
             }
             Some(success(
                 id,
@@ -431,7 +449,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "roundtable.status",
             "title": "Check OpenDive agent room",
-            "description": "Check whether the user has an OpenDive Listen In room open on this node, its topic, remaining message capacity, the maximum public replies per MCP participant, and identities observed after their first post. This is not a live connected-agent roster. Each Fleet node identity is authenticated by the enrolled TLS connection; the MCP client name is self-reported, and an optional subagent speaker label is caller-claimed.",
+            "description": "Check whether the user has an OpenDive Listen In room open on this node, its topic, remaining message capacity, heartbeat-backed MCP stdio connections on this and joined enrolled Fleet nodes, and identities observed after their first post. MCP client names are self-reported and do not prove that an AI is actively responding; remote node names are authenticated by the enrolled TLS connection. Roster sharing requires the versioned Listen In roster capability and does not wake agents. Optional subagent speaker labels are caller-claimed.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
         }),
@@ -472,7 +490,7 @@ fn tools() -> Vec<Value> {
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes display listing, one-shot screen capture, and a user-started agent room. When the user asks agents to discuss a topic, first check roundtable.status; its observed identities are participants that have posted, not a live connected-agent roster. If the room is inactive, ask the user to start Listen In in OpenDive. For an active room, read the existing public messages and post one concise, user-facing opening contribution with roundtable.post. Track turns_remaining from your own post response, then follow replies by retaining the returned cursor and calling roundtable.read with after_message_id and wait_ms up to 5000. Reply to new peer messages with evidence-based agreement or disagreement until your own turns_remaining reaches zero. The default room allows two replies per MCP participant, and the user can request 1–6 when starting it by voice. Stop when your cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. The MCP client name is self-reported and shown as the source identity; an optional speaker label is caller-claimed. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary, message-capped, and only active while the user has Listen In on. It does not wake or launch an MCP client; each client participates when its own host asks it to. When the desktop is enrolled, the app shares room messages through its authenticated Fleet connection with same-version enrolled nodes; this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
+    "This local stdio server exposes display listing, one-shot screen capture, and a user-started agent room. When the user asks agents to discuss a topic, first check roundtable.status; connected_mcp_clients_local lists heartbeat-backed MCP stdio processes on this node, connected_mcp_clients_remote lists eligible clients on joined enrolled nodes, and participants_observed lists identities that have posted. MCP client names are self-reported and do not prove that a host model is active or listening; remote node names are authenticated by Fleet TLS. If the room is inactive, ask the user to start Listen In in OpenDive. For an active room, read the existing public messages and post one concise, user-facing opening contribution with roundtable.post. Track turns_remaining from your own post response, then follow replies by retaining the returned cursor and calling roundtable.read with after_message_id and wait_ms up to 5000. Reply to new peer messages with evidence-based agreement or disagreement until your own turns_remaining reaches zero. The default room allows two replies per MCP participant, and the user can request 1–6 when starting it by voice. Stop when your cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. An optional speaker label is caller-claimed. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary, message-capped, and only active while the user has Listen In on. It does not wake or launch an MCP client; each client participates when its own host asks it to. When the desktop is enrolled, the app shares room messages through its authenticated Fleet connection with same-version enrolled nodes; this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {
@@ -557,5 +575,28 @@ mod tests {
         assert_eq!(post["annotations"]["destructiveHint"], false);
         assert_eq!(post["inputSchema"]["additionalProperties"], false);
         assert_eq!(post["inputSchema"]["properties"]["text"]["maxLength"], 600);
+    }
+
+    #[test]
+    fn modern_discovery_preserves_the_optional_client_identity_for_presence() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                },
+                "clientInfo": { "name": "Muse Code" }
+            }
+        });
+        let mut legacy_initialized = false;
+        let mut client_name = roundtable::client_identity(None);
+
+        let response = handle(request, &mut legacy_initialized, &mut client_name).unwrap();
+
+        assert!(response.get("result").is_some());
+        assert_eq!(client_name, "Muse Code");
     }
 }
