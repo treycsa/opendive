@@ -725,4 +725,44 @@ mod tests {
         assert!(!room.is_active(&session.id));
         let _ = fs::remove_dir_all(local);
     }
+
+    #[test]
+    fn remote_room_exchange_syncs_public_posts_in_both_directions_with_node_identity() {
+        let owner_local = temp_root();
+        let node_local = temp_root();
+        let owner = AgentRoundtable::new(&owner_local);
+        let node = AgentRoundtable::new(&node_local);
+        let session = owner.start("Listen In bridge exchange").unwrap();
+        let node_id = "tailscale-node-abcdefghij";
+        let grant = owner.grant_to_node(&session.id, node_id).unwrap();
+        node.join_remote(&session, "tailscale-owner-abcdefghij", &grant).unwrap();
+
+        let node_message = opendive_roundtable_store::RoomStore::new(&node_local.join("roundtable"))
+            .post(&session.id, "Muse Code", None, Some("Reviewer"), "Node message reaches the owner.")
+            .unwrap();
+        let owner_page = owner
+            .sync_from_node(&session.id, node_id, "rjs-air", &grant, None, std::slice::from_ref(&node_message))
+            .unwrap();
+        assert_eq!(owner_page.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+
+        let owner_message = opendive_roundtable_store::RoomStore::new(&owner_local.join("roundtable"))
+            .post(&session.id, "Codex", None, None, "The owner reply reaches the node.")
+            .unwrap();
+        let reply = owner
+            .sync_from_node(&session.id, node_id, "rjs-air", &grant, Some(&node_message.id), &[])
+            .unwrap();
+        assert_eq!(reply.messages, vec![owner_message.clone()]);
+        node.ingest_owner_messages(&session.id, "tailscale-owner-abcdefghij", &grant, "teespc", &reply.messages)
+            .unwrap();
+        let mirrored = node.poll();
+        assert_eq!(
+            mirrored.iter().find(|message| message.id == owner_message.id).unwrap().identity(),
+            "teespc · Codex"
+        );
+
+        owner.stop();
+        node.leave_remote(&session.id, "tailscale-owner-abcdefghij", &grant);
+        let _ = fs::remove_dir_all(owner_local);
+        let _ = fs::remove_dir_all(node_local);
+    }
 }
