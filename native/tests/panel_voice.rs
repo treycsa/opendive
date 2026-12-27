@@ -136,6 +136,26 @@ fn voice_can_start_a_topic_roundtable_without_sending_it_as_a_desktop_goal() {
 }
 
 #[test]
+fn voice_can_start_a_six_reply_debate_at_double_speed_in_one_command() {
+    let mut window = open();
+
+    window.say("Start agent debate about OpenDive parity for six rounds at 2x speed.");
+
+    assert!(window.panel.listen_in_active());
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+    assert!(
+        window
+            .list()
+            .iter()
+            .any(|line| line.contains("OpenDive parity · 6 replies per participant"))
+    );
+    assert!(window.sent("send").is_empty());
+
+    window.say("Stop listen in.");
+    assert!(!window.panel.listen_in_active());
+}
+
+#[test]
 fn next_phrase_is_note_text_even_when_it_sounds_like_a_command() {
     let mut window = open();
     window.say("Take a note.");

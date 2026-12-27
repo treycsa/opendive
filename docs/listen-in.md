@@ -21,6 +21,11 @@ While Talk is listening, say `set speech speed to 2x`, `set speech speed to 1.5x
 `set speech speed to normal` to change playback hands-free. The setting applies to spoken replies
 and live updates, including the active Listen In room.
 
+You can choose the debate length and playback speed while starting the room in one utterance, for
+example: `Start agent debate about OpenDive parity for six rounds at 2x speed.` The speed setting is
+saved for later replies too. This opens the room on this desktop; each MCP host still needs to
+receive the request to join, and idle hosts are not started automatically.
+
 For a debate, participants state a public position, read peers' new messages, challenge concrete
 assumptions with concise evidence, and use later replies to revise or defend their recommendation.
 The final allowed reply should synthesize the strongest agreement and any unresolved disagreement.

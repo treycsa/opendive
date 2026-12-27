@@ -58,8 +58,30 @@ fn spoken_command(words: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>)> {
-    let words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
+fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed>)> {
+    let mut words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
+    let mut speed = None;
+    for (suffix, value) in [
+        (" at normal speed", SpeechSpeed::Normal),
+        (" at 1x speed", SpeechSpeed::Normal),
+        (" at 1x", SpeechSpeed::Normal),
+        (" at one x speed", SpeechSpeed::Normal),
+        (" at 1.5x speed", SpeechSpeed::Fast),
+        (" at 1.5x", SpeechSpeed::Fast),
+        (" at 1 5x speed", SpeechSpeed::Fast),
+        (" at one point five x speed", SpeechSpeed::Fast),
+        (" at 2x speed", SpeechSpeed::Double),
+        (" at 2x", SpeechSpeed::Double),
+        (" at two x speed", SpeechSpeed::Double),
+        (" at double speed", SpeechSpeed::Double),
+        (" at twice speed", SpeechSpeed::Double),
+    ] {
+        if words.to_ascii_lowercase().ends_with(suffix) {
+            words = words[..words.len() - suffix.len()].trim_end();
+            speed = Some(value);
+            break;
+        }
+    }
     let lower = words.to_ascii_lowercase();
     [
         "start agent debate about ",
@@ -78,17 +100,17 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>)> {
         }
         let lower_topic = topic.to_ascii_lowercase();
         let Some(index) = lower_topic.rfind(" for ") else {
-            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed));
         };
         let count = topic[index + 5..].trim().to_ascii_lowercase();
         let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
-            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed));
         };
         let topic = topic[..index]
             .trim()
             .trim_end_matches(|character: char| ",.!?".contains(character))
             .trim();
-        (!topic.is_empty()).then_some((topic, roundtable_count(count)))
+        (!topic.is_empty()).then_some((topic, roundtable_count(count), speed))
     })
 }
 
@@ -1383,8 +1405,11 @@ impl Panel {
             });
             return;
         }
-        if let Some((topic, max_agent_turns)) = roundtable_topic(words) {
+        if let Some((topic, max_agent_turns, speed)) = roundtable_topic(words) {
             if let Some(max_agent_turns) = max_agent_turns {
+                if let Some(speed) = speed {
+                    self.set_speech_speed(speed);
+                }
                 self.start_listen_in(topic, max_agent_turns);
             } else {
                 self.desktop.speak("Choose between one and six agent replies per participant.");
