@@ -1,13 +1,14 @@
 //! A local, bounded room for visible messages from connected MCP agents.
 
+use std::fs;
 #[cfg(test)]
 use std::fs::FileTimes;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use opendive_core::roundtable::{
     ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession,
@@ -19,8 +20,8 @@ const MAX_SESSION_BYTES: u64 = 16 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
 const MAX_CLIENT_CHARS: usize = 80;
 const MAX_SPEAKER_CHARS: usize = 80;
-const LOCK_WAIT: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn status() -> Result<Value, String> {
@@ -92,75 +93,9 @@ pub fn post(session_id: &str, client: &str, speaker: Option<&str>, text: &str) -
 }
 
 fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, text: &str) -> Result<Value, String> {
+    let store = opendive_roundtable_store::RoomStore::new(root);
+    let message = store.post(session_id, client, None, speaker, text)?;
     let session = require_session_at(root, session_id)?;
-    let client = bounded_name(client, MAX_CLIENT_CHARS, "Unknown MCP client")?;
-    let speaker = speaker.map(|speaker| bounded_name(speaker, MAX_SPEAKER_CHARS, "")).transpose()?;
-    let text = bounded_text(text)?;
-    let folder = message_folder_at(root, &session.id);
-    fs::create_dir_all(&folder).map_err(|_| "The local agent room could not be opened.".to_owned())?;
-    protect_directory(root);
-    protect_directory(&root.join("sessions"));
-    protect_directory(&root.join("sessions").join(&session.id));
-    protect_directory(&folder);
-    let _lock = RoomLock::acquire(&folder)?;
-
-    // Re-read the active room while holding the short local write lock. A stopped or replaced room
-    // cannot accept a late message from an MCP process that was already in flight.
-    let active = match require_session_at(root, session_id) {
-        Ok(active) => active,
-        Err(error) => {
-            let _ = fs::remove_dir_all(root.join("sessions").join(session_id));
-            return Err(error);
-        }
-    };
-    if active != session {
-        return Err("The OpenDive agent room changed before the message was posted.".to_owned());
-    }
-    if read_messages_at(root, &session)?.len() >= usize::from(session.max_messages) {
-        return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
-    }
-
-    let id = unique_id();
-    let message = RoundtableMessage {
-        version: ROUNDTABLE_VERSION,
-        id: id.clone(),
-        session_id: session.id.clone(),
-        client,
-        source_node: None,
-        speaker,
-        text,
-        created_at_ms: now_ms(),
-    };
-    let bytes = serde_json::to_vec(&message).map_err(|_| "The agent message could not be encoded.".to_owned())?;
-    let temporary = folder.join(format!(".{id}.tmp"));
-    let destination = folder.join(format!("{id}.json"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|_| "The agent message could not be stored locally.".to_owned())?;
-    if file.write_all(&bytes).and_then(|()| file.sync_all()).is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err("The agent message could not be stored locally.".to_owned());
-    }
-    drop(file);
-    fs::rename(&temporary, &destination).map_err(|_| {
-        let _ = fs::remove_file(&temporary);
-        "The agent message could not be published to the local room.".to_owned()
-    })?;
-
-    if let Ok(current) = active_session_at(root) {
-        if !current.is_some_and(|current| current.id == session.id) {
-            drop(_lock);
-            let _ = fs::remove_dir_all(root.join("sessions").join(&session.id));
-            return Err("The OpenDive agent room closed before the message was delivered.".to_owned());
-        }
-    }
 
     Ok(json!({
         "session_id": message.session_id,
@@ -191,20 +126,6 @@ fn bounded_name(value: &str, maximum: usize, fallback: &str) -> Result<String, S
         return Err("The agent identity must be plain text and fit the configured length limit.".to_owned());
     }
     Ok(value.to_owned())
-}
-
-fn bounded_text(value: &str) -> Result<String, String> {
-    if value.len() > ROUNDTABLE_MAX_TEXT_CHARS * 4 {
-        return Err(format!("Agent messages are limited to {ROUNDTABLE_MAX_TEXT_CHARS} characters."));
-    }
-    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
-        return Err("The agent message is empty.".to_owned());
-    }
-    if text.chars().count() > ROUNDTABLE_MAX_TEXT_CHARS {
-        return Err(format!("Agent messages are limited to {ROUNDTABLE_MAX_TEXT_CHARS} characters."));
-    }
-    Ok(text)
 }
 
 fn active_session_at(root: &Path) -> Result<Option<RoundtableSession>, String> {
@@ -323,6 +244,7 @@ fn now_ms() -> u64 {
         .min(u64::MAX.into()) as u64
 }
 
+#[cfg(test)]
 fn unique_id() -> String {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!(
@@ -332,66 +254,10 @@ fn unique_id() -> String {
     )
 }
 
-fn protect_directory(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-struct RoomLock {
-    path: PathBuf,
-}
-
-impl RoomLock {
-    fn acquire(folder: &Path) -> Result<Self, String> {
-        let path = folder.join(".writer.lock");
-        let started = std::time::Instant::now();
-        loop {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(30));
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                    }
-                    if started.elapsed() >= LOCK_WAIT {
-                        return Err("The OpenDive agent room is busy; try posting again in a moment.".to_owned());
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return Err("The OpenDive agent room is unavailable for posting.".to_owned()),
-            }
-        }
-    }
-}
-
-impl Drop for RoomLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     fn test_root() -> PathBuf {
         let path = std::env::temp_dir().join(format!("opendive-mcp-room-{}", unique_id()));
