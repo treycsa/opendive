@@ -14,7 +14,13 @@ use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, Stream, Stream
 use serde_json::json;
 use ureq::Agent;
 
-const ELEVENLABS_VOICE: &str = "cgSgspJ2msm6clMCkdW9"; // Jessica - Playful, Bright, Warm (young)
+const ELEVENLABS_VOICE: &str = "g7LVvkPWALzPxOQbF6OE"; // Jade - Upbeat and Natural
+const LISTEN_IN_VOICES: [&str; 4] = [
+    "OZ0L6eISlOejga3XjDFt", // Talia - Warm Soft Guide
+    "WQP7cQUF5aAS6Axh5yaa", // Elara - Crisp Pro Narrator
+    "BFd5oBc2DDna33pSi4Gf", // Alicia - Polished Global Anchor
+    "QtY3JBOUKEB5xzrRfOKc", // Maisie - Friendly Casual Neighbor
+];
 const ELEVENLABS_MODEL: &str = "eleven_flash_v2_5";
 const ELEVENLABS_RATE: u32 = 24_000;
 const PLAYBACK_BUFFER_LIMIT: usize = ELEVENLABS_RATE as usize * 2;
@@ -66,6 +72,13 @@ pub fn speak(text: &str) -> Result<Speaking, String> {
 /// Starts interruptible speech at a requested rate. Values outside the supported range are
 /// clamped so a bad setting cannot create an unusable output stream.
 pub fn speak_at_speed(text: &str, speed: f32) -> Result<Speaking, String> {
+    speak_with_voice_slot(text, speed, 0)
+}
+
+/// Starts a Listen In utterance using the voice slot assigned to this participant identity.
+/// Slot zero keeps the user's configured default voice; other slots use distinct voices when
+/// ElevenLabs is available and distinct installed system voices when the platform exposes them.
+pub fn speak_with_voice_slot(text: &str, speed: f32, voice_slot: u8) -> Result<Speaking, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("There is no response to speak.".into());
@@ -85,17 +98,18 @@ pub fn speak_at_speed(text: &str, speed: f32) -> Result<Speaking, String> {
     let worker_fallback = local_fallback.clone();
     let text = text.to_owned();
     let speed = if speed.is_finite() { speed.clamp(0.75, 2.0) } else { 1.0 };
+    let voice_slot = voice_slot % (LISTEN_IN_VOICES.len() as u8 + 1);
     thread::Builder::new()
         .name("opendive-speech".into())
         .spawn(move || {
             let key = std::env::var("ELEVENLABS_API_KEY").ok().filter(|key| !key.trim().is_empty());
             let attempted_elevenlabs = key.is_some();
-            let voice = voice_id();
+            let voice = listen_in_voice_id(voice_slot);
             let streamed =
                 key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, speed, &worker_cancelled, &worker_active).unwrap_or(false));
             if !streamed && !worker_cancelled.load(Ordering::Acquire) {
                 worker_fallback.store(attempted_elevenlabs, Ordering::Release);
-                speak_locally(&text, speed, &worker_cancelled, &worker_active);
+                speak_locally(&text, speed, voice_slot, &worker_cancelled, &worker_active);
             }
             worker_active.store(false, Ordering::Release);
             worker_finished.store(true, Ordering::Release);
@@ -136,6 +150,13 @@ fn voice_id() -> String {
         .take(100)
         .collect();
     if safe.is_empty() { ELEVENLABS_VOICE.to_owned() } else { safe }
+}
+
+fn listen_in_voice_id(slot: u8) -> String {
+    if slot == 0 {
+        return voice_id();
+    }
+    LISTEN_IN_VOICES[usize::from(slot - 1) % LISTEN_IN_VOICES.len()].to_owned()
 }
 
 /// Plays the response as it arrives. Returns `true` once any streamed audio has been accepted.
@@ -387,8 +408,10 @@ where
     )
 }
 
-fn speak_locally(text: &str, speed: f32, cancelled: &AtomicBool, active: &AtomicBool) {
-    let Ok(mut child) = local_speech(text, speed) else { return };
+fn speak_locally(text: &str, speed: f32, voice_slot: u8, cancelled: &AtomicBool, active: &AtomicBool) {
+    let Ok(mut child) = local_speech(text, speed, voice_slot) else {
+        return;
+    };
     active.store(true, Ordering::Release);
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -403,7 +426,7 @@ fn speak_locally(text: &str, speed: f32, cancelled: &AtomicBool, active: &Atomic
     }
 }
 
-fn local_speech(text: &str, speed: f32) -> Result<Child, String> {
+fn local_speech(text: &str, speed: f32, voice_slot: u8) -> Result<Child, String> {
     #[cfg(windows)]
     {
         use base64::Engine;
@@ -412,7 +435,7 @@ fn local_speech(text: &str, speed: f32) -> Result<Child, String> {
         let text = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
         let speed = speed.to_string();
         let script = format!(
-            "Add-Type -AssemblyName System.Speech; $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text}')); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; $speaker.Rate = [int]([math]::Round(({speed} - 1.0) * 10)); try {{ $speaker.Speak($text) }} finally {{ $speaker.Dispose() }}"
+            "Add-Type -AssemblyName System.Speech; $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text}')); $speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ({voice_slot} -gt 0) {{ $voices = @($speaker.GetInstalledVoices() | Where-Object {{ $_.Enabled }} | ForEach-Object {{ $_.VoiceInfo.Name }}); if ($voices.Length -gt 0) {{ $speaker.SelectVoice($voices[[int](({voice_slot} - 1) % $voices.Length)]) }} }}; $speaker.Rate = [int]([math]::Round(({speed} - 1.0) * 10)); try {{ $speaker.Speak($text) }} finally {{ $speaker.Dispose() }}"
         );
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
@@ -425,8 +448,14 @@ fn local_speech(text: &str, speed: f32) -> Result<Child, String> {
     #[cfg(target_os = "macos")]
     {
         let rate = ((175.0 * speed).round() as u32).to_string();
-        return Command::new("/usr/bin/say")
-            .args(["-r", &rate, text])
+        let voice = macos_voice(voice_slot);
+        let mut command = Command::new("/usr/bin/say");
+        command.args(["-r", &rate]);
+        if let Some(voice) = voice {
+            command.args(["-v", &voice]);
+        }
+        return command
+            .args([text])
             .spawn()
             .map_err(|error| format!("macOS speech could not start: {error}"));
     }
@@ -438,5 +467,48 @@ fn local_speech(text: &str, speed: f32) -> Result<Child, String> {
             .args(["-r", &rate, text])
             .spawn()
             .map_err(|error| format!("System speech could not start: {error}"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_voice(slot: u8) -> Option<String> {
+    if slot == 0 {
+        return None;
+    }
+    static VOICES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let voices = VOICES.get_or_init(|| {
+        let output = Command::new("/usr/bin/say").arg("-v").arg("?").output().ok();
+        output
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| {
+                        let words: Vec<_> = line.split_whitespace().collect();
+                        let locale = words.iter().position(|word| {
+                            let bytes = word.as_bytes();
+                            bytes.len() == 5
+                                && bytes.get(2) == Some(&b'_')
+                                && bytes.get(0..2).is_some_and(|prefix| prefix.iter().all(u8::is_ascii_alphabetic))
+                        })?;
+                        if locale == 0 { None } else { Some(words[..locale].join(" ")) }
+                    })
+                    .filter(|voice| !voice.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    (!voices.is_empty()).then(|| voices[usize::from(slot - 1) % voices.len()].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LISTEN_IN_VOICES, listen_in_voice_id};
+
+    #[test]
+    fn listen_in_uses_distinct_voice_ids_for_later_speakers() {
+        assert_eq!(LISTEN_IN_VOICES.len(), 4);
+        assert_ne!(listen_in_voice_id(1), listen_in_voice_id(2));
+        assert_ne!(listen_in_voice_id(2), listen_in_voice_id(3));
+        assert_ne!(listen_in_voice_id(3), listen_in_voice_id(4));
     }
 }

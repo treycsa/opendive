@@ -1214,7 +1214,7 @@ fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex
 
             let text = format!("{}: {}", request.identity, request.text);
             let started = Instant::now();
-            let speech = match opendive_platform::speak_at_speed(&text, request.speed.multiplier()) {
+            let speech = match opendive_platform::speak_with_voice_slot(&text, request.speed.multiplier(), request.voice_slot) {
                 Ok(speech) => speech,
                 Err(error) => {
                     log::write(&format!("listen-in speech failed: {}", words::reason(&error)));
