@@ -13,6 +13,7 @@ use opendive_core::roundtable::{
 
 const MAX_SESSION_BYTES: u64 = 16 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
+const MAX_PAGE_BYTES: usize = 12 * 1024;
 const MAX_IDENTITY_CHARS: usize = 80;
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,12 +107,24 @@ impl RoomStore {
             None => 0,
         };
         let limit = limit.clamp(1, usize::from(session.max_messages));
-        let messages = messages.into_iter().skip(start).take(limit).collect::<Vec<_>>();
-        let cursor = messages
+        let mut page = Vec::new();
+        for message in messages.into_iter().skip(start).take(limit) {
+            let mut candidate = page.clone();
+            candidate.push(message.clone());
+            let encoded = serde_json::to_vec(&candidate).map_err(|_| "The agent messages could not be encoded.".to_owned())?;
+            if encoded.len() > MAX_PAGE_BYTES {
+                if page.is_empty() {
+                    return Err("A message could not fit in a bounded OpenDive room sync page.".to_owned());
+                }
+                break;
+            }
+            page.push(message);
+        }
+        let cursor = page
             .last()
             .map(|message| message.id.clone())
             .or_else(|| after_id.map(str::to_owned));
-        Ok(MessagePage { messages, cursor })
+        Ok(MessagePage { messages: page, cursor })
     }
 
     /// Imports a message through an authenticated transport, replacing any supplied node label
@@ -481,6 +494,27 @@ mod tests {
         let second = store.read_after(&session.id, first.cursor.as_deref(), 1).unwrap();
         assert_eq!(second.messages[0].identity(), "origin-node · Muse Code / Reviewer");
         assert_eq!(second.cursor.as_deref(), Some(relayed.id.as_str()));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_pages_stay_under_the_transport_byte_limit_for_maximum_utf8_messages() {
+        let root = temp_root();
+        let session = active_room(&root, 12, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        for _ in 0..8 {
+            store
+                .post(&session.id, "Muse Code", None, None, &"🙂".repeat(ROUNDTABLE_MAX_TEXT_CHARS))
+                .unwrap();
+        }
+
+        let first = store.read_after(&session.id, None, 8).unwrap();
+        let encoded = serde_json::to_vec(&first.messages).unwrap();
+        assert!(!first.messages.is_empty());
+        assert!(encoded.len() <= MAX_PAGE_BYTES);
+        let second = store.read_after(&session.id, first.cursor.as_deref(), 8).unwrap();
+        assert_eq!(first.messages.len() + second.messages.len(), 8);
 
         let _ = fs::remove_dir_all(root);
     }

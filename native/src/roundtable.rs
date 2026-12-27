@@ -152,12 +152,12 @@ impl AgentRoundtable {
             grant: grant.to_owned(),
         };
         if let Some(active) = self.read_active()? {
-            if active.id == session.id && self.heartbeat_is_fresh(&active) {
-                return if locked(&self.state).remote_owner.as_ref() == Some(&owner) {
-                    Ok(false)
-                } else {
-                    Err("Another OpenDive Listen In room is already active on this node.".to_owned())
-                };
+            let live = active.expires_at_ms > now_ms() && self.heartbeat_is_fresh(&active);
+            if live {
+                if active.id == session.id && locked(&self.state).remote_owner.as_ref() == Some(&owner) {
+                    return Ok(false);
+                }
+                return Err("Another OpenDive Listen In room is already active on this node.".to_owned());
             }
             self.remove_if_current(&active.id);
         }
@@ -712,6 +712,7 @@ mod tests {
     fn remote_room_join_is_owned_by_one_node_and_closes_on_stop() {
         let local = temp_root();
         let room = AgentRoundtable::new(&local);
+        let local_session = room.start("Keep the current local room").unwrap();
         let session = RoundtableSession {
             version: ROUNDTABLE_VERSION,
             id: unique_id(),
@@ -722,6 +723,9 @@ mod tests {
         };
         let owner_id = "tailscale-owner-123456789";
         let grant = unique_id();
+        assert!(room.join_remote(&session, owner_id, &grant).is_err());
+        assert!(room.is_active(&local_session.id));
+        room.stop();
         assert!(room.join_remote(&session, owner_id, &grant).unwrap());
         assert!(!room.join_remote(&session, owner_id, &grant).unwrap());
         assert!(!room.is_remote_owner(&session.id, "different-owner-123456", &grant));
