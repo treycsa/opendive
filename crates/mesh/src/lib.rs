@@ -2403,6 +2403,8 @@ impl PairingManager {
         self.paired.values()
     }
 
+    /// Counts unexpired pairing offers that have not completed the controller receipt step.
+    /// Completed receipts are excluded here but continue consuming offer capacity until expiry.
     pub fn pending_count(&self, now: Instant) -> usize {
         self.pending.values().filter(|pairing| now < pairing.expires_at).count()
     }
