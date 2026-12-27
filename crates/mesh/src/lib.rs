@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 pub const DEFAULT_PAIRING_LIFETIME: Duration = Duration::from_secs(120);
 pub const DEFAULT_PAIRING_ATTEMPTS: u8 = 5;
 pub const DEFAULT_MAX_PENDING_OFFERS: usize = 16;
@@ -189,6 +189,26 @@ impl IdentityKeyPair {
             role,
             signature: key_pair.sign(&message).as_ref().to_vec(),
         })
+    }
+
+    /// Signs a final receipt after the controller has verified the companion's acknowledgement.
+    /// The receipt proves acceptance of this exact grant and acknowledgement to the companion.
+    pub fn sign_completion_receipt(
+        &self,
+        grant: &CapabilityGrant,
+        acknowledgement: &PairingSignature,
+    ) -> Result<PairingCompletionReceipt, PairingError> {
+        if grant.transcript.identity_key(PairingRole::Controller) != self.public_key {
+            return Err(PairingError::InvalidCompletionReceipt);
+        }
+        grant.verify_companion_acknowledgement(acknowledgement)?;
+        let message = completion_signing_bytes(grant, acknowledgement)?;
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&self.seed).map_err(|_| PairingError::InvalidIdentityKey)?;
+        let controller_proof = PairingSignature {
+            role: PairingRole::Controller,
+            signature: key_pair.sign(&message).as_ref().to_vec(),
+        };
+        PairingCompletionReceipt::new(grant.pairing_id(), controller_proof)
     }
 }
 
@@ -445,6 +465,73 @@ impl CapabilityGrant {
         self.verify_controller()?;
         verify_grant_signature(&self.transcript, &self.capabilities, acknowledgement)
     }
+}
+
+/// The controller's final proof that it accepted the companion's acknowledgement of the exact
+/// capability grant. The companion must verify this before it displays the node as paired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingCompletionReceipt {
+    pairing_id: PairingId,
+    controller_proof: PairingSignature,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingCompletionReceiptWire {
+    pairing_id: PairingId,
+    controller_proof: PairingSignature,
+}
+
+impl PairingCompletionReceipt {
+    pub fn new(pairing_id: PairingId, controller_proof: PairingSignature) -> Result<Self, PairingError> {
+        if controller_proof.role() != PairingRole::Controller || controller_proof.signature.len() != 64 {
+            return Err(PairingError::InvalidCompletionReceipt);
+        }
+        Ok(Self {
+            pairing_id,
+            controller_proof,
+        })
+    }
+
+    pub fn pairing_id(&self) -> PairingId {
+        self.pairing_id
+    }
+
+    /// Verifies that the controller signed completion for this exact grant and companion ack.
+    pub fn verify_for(&self, grant: &CapabilityGrant, acknowledgement: &PairingSignature) -> Result<(), PairingError> {
+        if self.pairing_id != grant.pairing_id() || self.controller_proof.role() != PairingRole::Controller {
+            return Err(PairingError::InvalidCompletionReceipt);
+        }
+        grant.verify_companion_acknowledgement(acknowledgement)?;
+        let message = completion_signing_bytes(grant, acknowledgement)?;
+        UnparsedPublicKey::new(&ED25519, grant.transcript.controller_key.as_bytes())
+            .verify(&message, &self.controller_proof.signature)
+            .map_err(|_| PairingError::InvalidCompletionReceipt)
+    }
+}
+
+impl<'de> Deserialize<'de> for PairingCompletionReceipt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PairingCompletionReceiptWire::deserialize(deserializer)?;
+        Self::new(wire.pairing_id, wire.controller_proof).map_err(serde::de::Error::custom)
+    }
+}
+
+fn completion_signing_bytes(grant: &CapabilityGrant, acknowledgement: &PairingSignature) -> Result<Vec<u8>, PairingError> {
+    grant.verify_companion_acknowledgement(acknowledgement)?;
+    let grant_bytes = grant.transcript.grant_signing_bytes(&grant.capabilities, PairingRole::Controller)?;
+    let mut bytes =
+        Vec::with_capacity(64 + grant_bytes.len() + grant.controller_signature.signature.len() + acknowledgement.signature.len());
+    bytes.extend_from_slice(b"OpenDive pairing completion receipt\0v1");
+    bytes.extend_from_slice(grant.pairing_id().as_bytes());
+    bytes.extend_from_slice(grant.controller_node_id().as_bytes());
+    bytes.extend_from_slice(grant.companion_node_id().as_bytes());
+    let grant_len = u32::try_from(grant_bytes.len()).map_err(|_| PairingError::InvalidCompletionReceipt)?;
+    bytes.extend_from_slice(&grant_len.to_be_bytes());
+    bytes.extend_from_slice(&grant_bytes);
+    bytes.extend_from_slice(&grant.controller_signature.signature);
+    bytes.extend_from_slice(&acknowledgement.signature);
+    Ok(bytes)
 }
 
 fn verify_grant_signature(
@@ -1514,6 +1601,8 @@ pub enum CompanionPairingState {
     AwaitingGrantApproval,
     /// The companion signed its acknowledgement; the controller has not necessarily received it.
     AcknowledgementSent,
+    /// The companion verified the controller's final signed receipt for the exact grant.
+    Paired,
     Declined,
     Expired,
 }
@@ -1541,6 +1630,7 @@ pub struct CompanionPairingSession {
     state: CompanionPairingState,
     transcript: Option<PairingTranscript>,
     grant: Option<CapabilityGrant>,
+    acknowledgement: Option<PairingSignature>,
 }
 
 impl fmt::Debug for CompanionPairingSession {
@@ -1604,6 +1694,7 @@ impl CompanionPairingSession {
             state: CompanionPairingState::AwaitingLocalConsent,
             transcript: None,
             grant: None,
+            acknowledgement: None,
         })
     }
 
@@ -1616,11 +1707,12 @@ impl CompanionPairingSession {
     pub fn refresh_state(&mut self, now: Instant) -> CompanionPairingState {
         if !matches!(
             self.state,
-            CompanionPairingState::AcknowledgementSent | CompanionPairingState::Declined | CompanionPairingState::Expired
+            CompanionPairingState::Paired | CompanionPairingState::Declined | CompanionPairingState::Expired
         ) && now >= self.expires_at
         {
             self.transcript = None;
             self.grant = None;
+            self.acknowledgement = None;
             self.state = CompanionPairingState::Expired;
         }
         self.state
@@ -1705,8 +1797,26 @@ impl CompanionPairingSession {
         }
         let grant = self.grant.as_ref().ok_or(PairingError::CompanionGrantNotPending)?;
         let acknowledgement = self.identity.sign_grant(grant, PairingRole::Companion)?;
+        self.acknowledgement = Some(acknowledgement.clone());
         self.state = CompanionPairingState::AcknowledgementSent;
         Ok(acknowledgement)
+    }
+
+    /// Accepts the controller's final receipt only after validating the exact grant and signed
+    /// acknowledgement retained by this companion session.
+    pub fn confirm_controller_completion(&mut self, receipt: &PairingCompletionReceipt, now: Instant) -> Result<(), PairingError> {
+        if self.state != CompanionPairingState::AcknowledgementSent {
+            return Err(PairingError::InvalidCompletionReceipt);
+        }
+        if now >= self.expires_at {
+            self.refresh_state(now);
+            return Err(PairingError::Expired);
+        }
+        let grant = self.grant.as_ref().ok_or(PairingError::InvalidCompletionReceipt)?;
+        let acknowledgement = self.acknowledgement.as_ref().ok_or(PairingError::InvalidCompletionReceipt)?;
+        receipt.verify_for(grant, acknowledgement)?;
+        self.state = CompanionPairingState::Paired;
+        Ok(())
     }
 
     /// Declines the pairing or grant review and permanently closes this in-memory session.
@@ -1721,7 +1831,10 @@ impl CompanionPairingSession {
     fn ensure_live(&mut self, now: Instant) -> Result<(), PairingError> {
         if matches!(
             self.state,
-            CompanionPairingState::AcknowledgementSent | CompanionPairingState::Declined | CompanionPairingState::Expired
+            CompanionPairingState::AcknowledgementSent
+                | CompanionPairingState::Paired
+                | CompanionPairingState::Declined
+                | CompanionPairingState::Expired
         ) {
             return Err(PairingError::CompanionSessionClosed);
         }
@@ -1753,6 +1866,15 @@ struct PendingPairing {
     peer: Option<PairingPeer>,
     transcript: Option<PairingTranscript>,
     grant: Option<CapabilityGrant>,
+}
+
+/// Short-lived controller state used to replay a completion receipt after a socket write or
+/// companion process is interrupted. It contains only public signatures and node metadata.
+struct CompletedPairing {
+    paired: PairedNode,
+    acknowledgement: PairingSignature,
+    receipt: PairingCompletionReceipt,
+    expires_at: Instant,
 }
 
 /// A peer whose Ed25519 transcript proof passed verification after the transport asserted a
@@ -1792,6 +1914,7 @@ pub struct PairingManager {
     local_tailnet_id: TailnetNodeId,
     policy: PairingPolicy,
     pending: HashMap<PairingId, PendingPairing>,
+    completed: HashMap<PairingId, CompletedPairing>,
     paired: HashMap<NodeId, PairedNode>,
     revoked: HashSet<NodeId>,
 }
@@ -1800,6 +1923,7 @@ impl fmt::Debug for PairingManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingManager")
             .field("pending_offers", &self.pending.len())
+            .field("replayable_completions", &self.completed.len())
             .field("paired_nodes", &self.paired.len())
             .field("revoked_nodes", &self.revoked.len())
             .field("identity", &self.identity.public_key())
@@ -1878,7 +2002,7 @@ pub enum PairingError {
     InvalidTranscript,
     #[error("the peer signature did not authenticate the pairing transcript")]
     InvalidSignature,
-    #[error("too many pairing offers are already pending")]
+    #[error("too many pairing exchanges or replayable completion receipts are still live")]
     TooManyPendingOffers,
     #[error("the selected candidate is not online")]
     CandidateOffline,
@@ -1900,6 +2024,8 @@ pub enum PairingError {
     SelfPairing,
     #[error("pairing code was already verified")]
     AlreadyVerified,
+    #[error("pairing completion was already recorded with a different acknowledgement")]
+    CompletionAcknowledgementMismatch,
     #[error("pairing offer has no verified peer awaiting approval")]
     NotAwaitingApproval,
     #[error("the peer is already paired")]
@@ -1908,6 +2034,8 @@ pub enum PairingError {
     UnsupportedCapability,
     #[error("the companion acknowledgement does not match the approved capability grant")]
     InvalidGrant,
+    #[error("the controller completion receipt does not match the approved grant and companion acknowledgement")]
+    InvalidCompletionReceipt,
     #[error("the capability grant was already issued for this offer")]
     GrantAlreadyIssued,
     #[error("the companion has not acknowledged the capability grant")]
@@ -1935,6 +2063,7 @@ impl PairingManager {
             local_tailnet_id,
             policy,
             pending: HashMap::new(),
+            completed: HashMap::new(),
             paired: HashMap::new(),
             revoked: HashSet::new(),
         }
@@ -1949,14 +2078,14 @@ impl PairingManager {
             return Err(PairingError::CandidateOffline);
         }
         self.expire(now);
-        if self.pending.len() >= self.policy.max_pending_offers {
+        if self.pending.len() + self.completed.len() >= self.policy.max_pending_offers {
             return Err(PairingError::TooManyPendingOffers);
         }
         let mut id_bytes = [0u8; 16];
         loop {
             random_bytes(&mut id_bytes).map_err(|_| PairingError::RandomUnavailable)?;
             let id = PairingId(id_bytes);
-            if !self.pending.contains_key(&id) {
+            if !self.pending.contains_key(&id) && !self.completed.contains_key(&id) {
                 let code = PairingCode::generate()?;
                 let mut controller_nonce = [0u8; 32];
                 random_bytes(&mut controller_nonce).map_err(|_| PairingError::RandomUnavailable)?;
@@ -2120,7 +2249,7 @@ impl PairingManager {
     }
 
     /// Locally approves exact capabilities and returns a controller-signed grant. The peer is not
-    /// added to the paired set until [`Self::acknowledge_grant`] verifies the companion signature.
+    /// added to the paired set until [`Self::acknowledge_grant_with_receipt`] verifies the companion signature.
     pub fn approve(
         &mut self,
         offer_id: PairingId,
@@ -2166,14 +2295,27 @@ impl PairingManager {
         Ok(grant)
     }
 
-    /// Completes pairing only when the companion proves possession of the transcript identity key
-    /// and acknowledges the exact controller-approved capability set.
-    pub fn acknowledge_grant(
+    /// Verifies the companion's exact grant acknowledgement, records the paired node, and returns
+    /// a controller-signed receipt. Repeating this call with the same offer and acknowledgement
+    /// replays the same receipt until the original offer deadline, so a lost socket write can be
+    /// recovered without generating a second completion.
+    pub fn acknowledge_grant_with_receipt(
         &mut self,
         offer_id: PairingId,
         acknowledgement: PairingSignature,
         now: Instant,
-    ) -> Result<PairedNode, PairingError> {
+    ) -> Result<(PairedNode, PairingCompletionReceipt), PairingError> {
+        if let Some(completed) = self.completed.get(&offer_id) {
+            if now >= completed.expires_at {
+                self.completed.remove(&offer_id);
+                return Err(PairingError::Expired);
+            }
+            if acknowledgement != completed.acknowledgement {
+                return Err(PairingError::CompletionAcknowledgementMismatch);
+            }
+            return Ok((completed.paired.clone(), completed.receipt.clone()));
+        }
+
         let pending = self.pending.get(&offer_id).ok_or(PairingError::UnknownOffer)?;
         if now >= pending.expires_at {
             self.pending.remove(&offer_id);
@@ -2185,21 +2327,16 @@ impl PairingManager {
         if grant.companion_node_id() != peer.node_id() || grant.pairing_id() != offer_id {
             return Err(PairingError::InvalidGrant);
         }
-        let peer = self
-            .pending
-            .remove(&offer_id)
-            .ok_or(PairingError::UnknownOffer)?
-            .peer
-            .ok_or(PairingError::NotAwaitingApproval)?;
         let node_id = peer.node_id();
         if self.paired.contains_key(&node_id) {
             return Err(PairingError::AlreadyPaired);
         }
+        let receipt = self.identity.sign_completion_receipt(&grant, &acknowledgement)?;
         let paired = PairedNode {
             node_id,
             identity_key: peer.identity_key,
-            tailnet_id: peer.tailnet_id,
-            host_label: peer.host_label,
+            tailnet_id: peer.tailnet_id.clone(),
+            host_label: peer.host_label.clone(),
             operating_system: peer.operating_system,
             capabilities: grant.capabilities.clone(),
             // Pairing approval may outlive the socket used for the handshake. Only a later
@@ -2207,9 +2344,20 @@ impl PairingManager {
             status: NodeStatus::Unknown,
             protocol_version: peer.protocol_version,
         };
+        let expires_at = pending.expires_at;
+        self.pending.remove(&offer_id).ok_or(PairingError::UnknownOffer)?;
         self.revoked.remove(&node_id);
         self.paired.insert(node_id, paired.clone());
-        Ok(paired)
+        self.completed.insert(
+            offer_id,
+            CompletedPairing {
+                paired: paired.clone(),
+                acknowledgement,
+                receipt: receipt.clone(),
+                expires_at,
+            },
+        );
+        Ok((paired, receipt))
     }
 
     pub fn deny(&mut self, offer_id: PairingId, now: Instant) -> Result<(), PairingError> {
@@ -2226,6 +2374,7 @@ impl PairingManager {
         let removed = self.paired.remove(&node_id).is_some();
         if removed {
             self.revoked.insert(node_id);
+            self.completed.retain(|_, completion| completion.paired.node_id != node_id);
         }
         removed
     }
@@ -2242,12 +2391,15 @@ impl PairingManager {
         self.paired.values()
     }
 
+    /// Counts unexpired pairing offers that have not completed the controller receipt step.
+    /// Completed receipts are excluded here but continue consuming offer capacity until expiry.
     pub fn pending_count(&self, now: Instant) -> usize {
         self.pending.values().filter(|pairing| now < pairing.expires_at).count()
     }
 
     fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, pairing| now < pairing.expires_at);
+        self.completed.retain(|_, pairing| now < pairing.expires_at);
     }
 }
 
@@ -2370,10 +2522,45 @@ mod pairing_grant_tests {
         assert!(serde_json::from_value::<CapabilityGrant>(wire).is_err());
 
         let acknowledgement = companion.sign_grant(&grant, PairingRole::Companion).unwrap();
-        let paired = manager.acknowledge_grant(offer.id, acknowledgement, now).unwrap();
+        manager.paired.insert(
+            node_id,
+            PairedNode {
+                node_id,
+                identity_key: companion.public_key(),
+                tailnet_id: companion_tailnet.clone(),
+                host_label: "companion".to_owned(),
+                operating_system: OperatingSystem::Macos,
+                capabilities: BTreeSet::new(),
+                status: NodeStatus::Unknown,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        );
+        assert_eq!(
+            manager.acknowledge_grant_with_receipt(offer.id, acknowledgement.clone(), now),
+            Err(PairingError::AlreadyPaired)
+        );
+        assert_eq!(manager.pending_count(now), 1, "an already-paired error must not consume the offer");
+        manager.paired.remove(&node_id);
+
+        let (paired, receipt) = manager
+            .acknowledge_grant_with_receipt(offer.id, acknowledgement.clone(), now)
+            .unwrap();
         assert_eq!(paired.node_id, node_id);
         assert_eq!(&paired.capabilities, grant.capabilities());
         assert!(manager.paired(node_id).is_some());
+        let (replayed_pair, replayed_receipt) = manager
+            .acknowledge_grant_with_receipt(offer.id, acknowledgement, now)
+            .expect("a lost completion receipt can be replayed");
+        assert_eq!(replayed_pair, paired);
+        assert_eq!(replayed_receipt, receipt);
+        let different_acknowledgement = PairingSignature {
+            role: PairingRole::Companion,
+            signature: vec![0; 64],
+        };
+        assert_eq!(
+            manager.acknowledge_grant_with_receipt(offer.id, different_acknowledgement, now),
+            Err(PairingError::CompletionAcknowledgementMismatch)
+        );
     }
 
     #[test]
@@ -2426,7 +2613,7 @@ mod pairing_grant_tests {
 
         let wrong_acknowledgement = companion.sign_transcript(&transcript, PairingRole::Companion).unwrap();
         assert_eq!(
-            manager.acknowledge_grant(offer.id, wrong_acknowledgement, now),
+            manager.acknowledge_grant_with_receipt(offer.id, wrong_acknowledgement, now),
             Err(PairingError::InvalidSignature)
         );
         assert!(manager.paired(grant.companion_node_id()).is_none());
@@ -2844,7 +3031,7 @@ mod companion_pairing_session_tests {
     }
 
     #[test]
-    fn successful_flow_requires_both_local_consents_and_controller_acknowledgement() {
+    fn successful_flow_requires_both_local_consents_and_controller_completion_receipt() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));
         let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
@@ -2865,11 +3052,96 @@ mod companion_pairing_session_tests {
         ));
         assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
 
-        let paired = setup
+        let (paired, receipt) = setup
             .manager
-            .acknowledge_grant(setup.offer.id, acknowledgement, now)
+            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, now)
             .expect("controller verifies exact ack");
         assert_eq!(paired.node_id, grant.companion_node_id());
         assert_eq!(paired.capabilities, [Capability::ScreenRead].into_iter().collect());
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+
+        let encoded = serde_json::to_vec(&receipt).expect("receipt serialization");
+        let decoded: PairingCompletionReceipt = serde_json::from_slice(&encoded).expect("strict receipt round trip");
+        decoded
+            .verify_for(&grant, &setup.session.acknowledgement.clone().expect("stored acknowledgement"))
+            .expect("receipt binds exact grant and acknowledgement");
+        let mut value = serde_json::to_value(&decoded).expect("receipt JSON");
+        value["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<PairingCompletionReceipt>(value).is_err());
+        setup
+            .session
+            .confirm_controller_completion(&decoded, now)
+            .expect("companion verifies final controller receipt");
+        assert_eq!(setup.session.state(), CompanionPairingState::Paired);
+    }
+
+    #[test]
+    fn completion_receipt_rejects_a_different_companion_acknowledgement() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup.session.receive_controller_grant(grant.clone(), now).expect("verified grant");
+        let acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
+        let (_paired, receipt) = setup
+            .manager
+            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement.clone(), now)
+            .expect("controller verifies exact ack");
+        let controller = identity(51);
+        let companion = identity(52);
+        let alternate_capabilities = BTreeSet::new();
+        let alternate_unsigned = CapabilityGrant {
+            transcript: grant.transcript.clone(),
+            capabilities: alternate_capabilities.clone(),
+            controller_signature: PairingSignature {
+                role: PairingRole::Controller,
+                signature: Vec::new(),
+            },
+        };
+        let alternate_grant = CapabilityGrant {
+            transcript: alternate_unsigned.transcript.clone(),
+            capabilities: alternate_capabilities,
+            controller_signature: controller
+                .sign_grant(&alternate_unsigned, PairingRole::Controller)
+                .expect("alternate exact grant signature"),
+        };
+        let alternate_acknowledgement = companion
+            .sign_grant(&alternate_grant, PairingRole::Companion)
+            .expect("valid acknowledgement of the alternate grant");
+        assert_eq!(
+            receipt.verify_for(&alternate_grant, &alternate_acknowledgement),
+            Err(PairingError::InvalidCompletionReceipt)
+        );
+        let wrong_acknowledgement = PairingSignature {
+            role: PairingRole::Companion,
+            signature: vec![0; 64],
+        };
+
+        assert_eq!(
+            receipt.verify_for(&grant, &wrong_acknowledgement),
+            Err(PairingError::InvalidSignature)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+        setup
+            .session
+            .confirm_controller_completion(&receipt, now)
+            .expect("the retained exact acknowledgement still verifies");
+        assert_eq!(setup.session.state(), CompanionPairingState::Paired);
+    }
+
+    #[test]
+    fn companion_acknowledgement_without_controller_receipt_expires() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(1));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup.session.receive_controller_grant(grant, now).expect("verified grant");
+        let _acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
+
+        assert_eq!(
+            setup.session.refresh_state(now + Duration::from_secs(1)),
+            CompanionPairingState::Expired
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
     }
 }
