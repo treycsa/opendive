@@ -18,14 +18,18 @@ app=$out/image/opendive.app
 
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     cargo build --locked --release -p opendive-native --target "$target"
+    cargo build --locked --release -p opendive-mcp --target "$target"
 done
 
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/opendive" \
     target/aarch64-apple-darwin/release/opendive target/x86_64-apple-darwin/release/opendive
+lipo -create -output "$app/Contents/MacOS/opendive-mcp" \
+    target/aarch64-apple-darwin/release/opendive-mcp target/x86_64-apple-darwin/release/opendive-mcp
 cp native/icons/opendive.icns "$app/Contents/Resources/opendive.icns"
 sed "s/VERSION/$version/g" native/installer/Info.plist > "$app/Contents/Info.plist"
+codesign --force --sign - "$app/Contents/MacOS/opendive-mcp"
 codesign --force --sign - "$app"
 
 # Beside the app, the folder to drag it into.

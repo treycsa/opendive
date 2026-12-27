@@ -14,7 +14,7 @@ This server is not connected to OpenDive's embedded Codex provider. That provide
 
 ## Build and configure Codex
 
-Build the executable locally:
+The Windows portable ZIP includes `opendive-mcp.exe` beside `opendive.exe`. The Windows MSI includes it in the stable installation directory. The Apple app includes `opendive-mcp` in `OpenDive.app/Contents/MacOS`. The MSIX package does not include the MCP server because its versioned install path would make saved client configuration stale after updates. Print client-specific config from the installed location with `opendive-mcp.exe --print-config` on Windows or `/Applications/OpenDive.app/Contents/MacOS/opendive-mcp --print-config` on macOS. From source, build it with:
 
 ```powershell
 cargo build --offline -p opendive-mcp

@@ -43,7 +43,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says
 - [x] ChatGPT plan, OpenRouter, OpenAI, Ollama, or any server with the same chat API
-- [x] Optional external MCP access to display metadata and one-shot screen captures
+- [x] Optional external MCP access to display metadata, one-shot screen captures, and user-started agent roundtables
 
 See the [repository integration map](docs/repository-integrations.md) for compatible integration candidates from related projects.
 
@@ -62,8 +62,8 @@ Close any running copy first. The Windows binary is unsigned and the macOS app i
 
 | System | What to do |
 | --- | --- |
-| Windows | Extract the Windows x64 ZIP and launch `opendive.exe` from the extracted folder. |
-| macOS | Extract the Apple silicon ZIP, move `OpenDive.app` to Applications and open it. |
+| Windows | Extract the Windows x64 ZIP and launch `opendive.exe` from the extracted folder. `opendive-mcp.exe` is beside it for MCP clients. |
+| macOS | Extract the Apple silicon ZIP, move `OpenDive.app` to Applications and open it. Its MCP server is inside `OpenDive.app/Contents/MacOS`. |
 
 ## Chrome companion
 
