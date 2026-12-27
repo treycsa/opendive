@@ -12,8 +12,8 @@ use std::sync::Arc;
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
-    VoicePreferences,
+    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved,
+    Shot, Size, Spent, Summon, VoicePreferences,
 };
 
 /// A 1280×720 picture of a 1920×1080 screen. Its JPEG is a stand-in: tests never hold a real one.
@@ -121,6 +121,8 @@ pub struct FakeDesktop {
     pub no_microphone: RefCell<String>,
     /// Whether the voice file must be downloaded before the microphone can be opened.
     pub no_voice: Cell<bool>,
+    /// Whether this companion begins with microphone input muted.
+    pub initially_muted: Cell<bool>,
     /// A goal is open on this side: it has been sent and has not ended.
     goal: Cell<bool>,
     /// The voice file is being downloaded, and has not come yet.
@@ -136,7 +138,10 @@ impl Default for FakeDesktop {
             requests: RefCell::default(),
             spoken: RefCell::default(),
             current: Cell::new(Mode::DryRun),
-            available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
+            available_microphones: RefCell::new(vec![Microphone {
+                id: "test:microphone".to_owned(),
+                name: "Test microphone".to_owned(),
+            }]),
             selected_microphone: RefCell::default(),
             voice_language: RefCell::default(),
             cursor_speed: Cell::new(PointerSpeed::Normal),
@@ -162,6 +167,7 @@ impl Default for FakeDesktop {
             no_saving: RefCell::default(),
             no_microphone: RefCell::default(),
             no_voice: Cell::new(false),
+            initially_muted: Cell::new(false),
             goal: Cell::new(false),
             fetching: Cell::new(false),
             outbox: RefCell::default(),
@@ -277,7 +283,9 @@ impl Desktop for FakeDesktop {
     fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
         self.request(format!(
             "setMicrophone {}",
-            microphone.as_ref().map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
+            microphone
+                .as_ref()
+                .map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
         ));
         if microphone
             .as_ref()
@@ -439,7 +447,10 @@ impl Desktop for FakeDesktop {
 
     fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
         self.request(format!("setPushToTalk {}", keys.unwrap_or("null")));
-        let setting = keys.map(|keys| PushToTalk { keys: keys.to_owned(), taken: false });
+        let setting = keys.map(|keys| PushToTalk {
+            keys: keys.to_owned(),
+            taken: false,
+        });
         *self.push_to_talk.borrow_mut() = setting.clone();
         Ok(setting)
     }
@@ -539,6 +550,10 @@ impl Desktop for FakeDesktop {
             Err(refusal)
         };
         self.answer(Message::Listened(listened));
+    }
+
+    fn start_muted(&self) -> bool {
+        self.initially_muted.get()
     }
 
     fn push_to_talk_down(&self) {

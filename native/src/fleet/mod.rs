@@ -1,8 +1,11 @@
 //! Managed desktop invitations. An enrolled peer can request local review of a
 //! single goal. No screen, microphone, model answer or input command is returned.
+mod camera;
 mod transport;
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+pub(crate) use camera::{CameraInvite, CameraSession};
+
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -28,6 +31,8 @@ enum Request {
     Status,
     StatusV2,
     OpenWall { version: String },
+    CameraPreview { version: String, session: RunId },
+    CameraStop { version: String, session: RunId },
     Invite { version: String, goal: String },
 }
 
@@ -87,6 +92,7 @@ enum Capability {
     FleetGoalReview,
     CctvWall,
     AgentBusHealth,
+    CameraCapture,
 }
 
 impl Capability {
@@ -95,6 +101,7 @@ impl Capability {
             Self::FleetGoalReview => "goal review",
             Self::CctvWall => "CCTV wall",
             Self::AgentBusHealth => "AgentBus health",
+            Self::CameraCapture => "camera preview (local approval required)",
         }
     }
 }
@@ -113,6 +120,7 @@ pub enum State {
     Failed,
     Incompatible,
     NoLocalHub,
+    CameraUnavailable,
     Shown,
 }
 
@@ -130,6 +138,7 @@ impl State {
             Self::Failed => "could not finish",
             Self::Incompatible => "update OpenDive to the same version",
             Self::NoLocalHub => "no local CCTV hub",
+            Self::CameraUnavailable => "camera preview unavailable on this node",
             Self::Shown => "dry run only",
         }
     }
@@ -252,8 +261,7 @@ fn fleet() -> Result<&'static Fleet, String> {
 }
 
 fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals) {
-    let slots = Arc::new(Mutex::new(std::collections::HashSet::new()));
-    let mut recent = std::collections::HashMap::new();
+    let slots = Arc::new(Mutex::new(std::collections::HashMap::new()));
     for incoming in listener.incoming() {
         let Ok(socket) = incoming else {
             thread::sleep(Duration::from_secs(1));
@@ -264,23 +272,36 @@ fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals) {
         if !fleet.peers.iter().any(|p| p.address == ip) {
             continue;
         }
-        if recent
-            .get(&ip)
-            .is_some_and(|last: &Instant| last.elapsed() < Duration::from_millis(400))
-        {
-            continue;
-        }
         let mut active = slots.lock().unwrap_or_else(|e| e.into_inner());
-        if active.len() >= 6 || !active.insert(ip) {
+        if !reserve_connection(&mut active, ip) {
             continue;
         }
         drop(active);
-        recent.insert(ip, Instant::now());
         let (fleet, signals, slots) = (fleet.clone(), signals.clone(), slots.clone());
         thread::spawn(move || {
             let _ = handle(&fleet, socket, &signals);
-            slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
+            release_connection(&mut slots.lock().unwrap_or_else(|e| e.into_inner()), ip);
         });
+    }
+}
+
+fn reserve_connection(slots: &mut std::collections::HashMap<IpAddr, usize>, ip: IpAddr) -> bool {
+    const MAX_PER_PEER: usize = 2;
+    const MAX_TOTAL: usize = 24;
+    let active = slots.values().sum::<usize>();
+    if active >= MAX_TOTAL || slots.get(&ip).copied().unwrap_or_default() >= MAX_PER_PEER {
+        return false;
+    }
+    *slots.entry(ip).or_default() += 1;
+    true
+}
+
+fn release_connection(slots: &mut std::collections::HashMap<IpAddr, usize>, ip: IpAddr) {
+    if let Some(active) = slots.get_mut(&ip) {
+        *active -= 1;
+        if *active == 0 {
+            slots.remove(&ip);
+        }
     }
 }
 
@@ -309,6 +330,9 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
             if bus_status.is_some() {
                 capabilities.push(Capability::AgentBusHealth);
             }
+            if cfg!(target_os = "macos") {
+                capabilities.push(Capability::CameraCapture);
+            }
             let report = Report {
                 version: VERSION.to_owned(),
                 platform: Platform::current(),
@@ -328,6 +352,23 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
                     review_with_action(&node.name, "open CCTV wall".into(), &mut stream, signals, crate::cctv::open_wall)?
                 }
                 _ => send(&mut stream, &State::NoLocalHub)?,
+            }
+        }
+        Request::CameraPreview { version, session } => {
+            if version != VERSION {
+                send(&mut stream, &camera::Event::Incompatible { session })?;
+                return Ok(());
+            }
+            stream.get_mut().set_read_timeout(Some(camera::CAMERA_READ_TIMEOUT))?;
+            camera::serve(node, &fleet.local, session, &mut stream, signals)?;
+        }
+        Request::CameraStop { version, session } => {
+            if version != VERSION {
+                send(&mut stream, &State::Incompatible)?;
+            } else if camera::request_stop(session, &node.name) {
+                send(&mut stream, &State::Stopped)?;
+            } else {
+                send(&mut stream, &State::Failed)?;
             }
         }
         Request::Invite { version, goal } => {
@@ -570,6 +611,7 @@ fn open_wall_on(f: &Fleet, node: &Node, stop: &Stop, individual: &Stop, signals:
 enum Action<'a> {
     Wall,
     RemoteWall(String),
+    RemoteCamera(String),
     Status,
     Invite(&'a str, &'a str),
 }
@@ -590,6 +632,17 @@ fn parse(line: &str) -> Option<Action<'_>> {
                 selector => selector.to_owned(),
             };
             return Some(Action::RemoteWall(selector.trim().to_owned()));
+        }
+    }
+    for prefix in ["open camera preview on ", "open webcam preview on ", "show camera from "] {
+        if let Some(selector) = normalized.strip_prefix(prefix) {
+            let selector = selector.trim();
+            let selector = if matches!(selector, "all nodes" | "all desktops" | "the fleet") {
+                "all"
+            } else {
+                selector
+            };
+            return Some(Action::RemoteCamera(selector.to_owned()));
         }
     }
     match lower.trim_end_matches(['.', '!', '?']).trim() {
@@ -696,6 +749,41 @@ pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) ->
                     results.len()
                 )
             }
+            Action::RemoteCamera(selector) => {
+                let f = fleet()?;
+                if selector.eq_ignore_ascii_case("all") {
+                    return Err("Choose one enrolled camera node by name. OpenDive will preview it only on this desktop.".into());
+                }
+                let nodes = select(f, &selector)?;
+                if nodes.len() != 1 {
+                    return Err("Choose one camera node by name for this preview.".into());
+                }
+                let node = nodes[0];
+                if mode == Mode::DryRun {
+                    note(format!(
+                        "Would ask {} to approve a camera preview sent only to this desktop.",
+                        node.name
+                    ));
+                    return Ok(Ending::Shown);
+                }
+                let state = camera::open_preview(f, node, stop, signals).unwrap_or(State::Failed);
+                if stop.asked() {
+                    return Ok(Ending::Stopped);
+                }
+                match state {
+                    State::Stopped | State::StopRequested => return Ok(Ending::Stopped),
+                    State::Declined => return Err(format!("{} declined the camera preview.", node.name)),
+                    State::Expired => return Err(format!("The camera request to {} expired.", node.name)),
+                    State::Incompatible => return Err(format!("Update {} to the same OpenDive version.", node.name)),
+                    State::CameraUnavailable => return Err(format!("{} does not advertise a supported camera preview.", node.name)),
+                    State::Done => {
+                        return Ok(Ending::Done {
+                            summary: "Camera preview finished.".into(),
+                        });
+                    }
+                    _ => return Err(format!("Could not open the camera preview on {}.", node.name)),
+                }
+            }
             Action::Status => overview().join("\n"),
             Action::Invite(selector, goal) => {
                 if !valid_goal(goal) {
@@ -751,6 +839,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn listener_slots_allow_one_camera_stop_connection_and_stay_bounded() {
+        let first: IpAddr = "100.64.0.1".parse().unwrap();
+        let mut slots = std::collections::HashMap::new();
+        assert!(reserve_connection(&mut slots, first));
+        assert!(reserve_connection(&mut slots, first));
+        assert!(!reserve_connection(&mut slots, first));
+        release_connection(&mut slots, first);
+        assert!(reserve_connection(&mut slots, first));
+        release_connection(&mut slots, first);
+        release_connection(&mut slots, first);
+        assert!(slots.is_empty());
+
+        for suffix in 1..=12 {
+            let peer: IpAddr = format!("100.64.0.{suffix}").parse().unwrap();
+            assert!(reserve_connection(&mut slots, peer));
+            assert!(reserve_connection(&mut slots, peer));
+        }
+        assert_eq!(slots.values().sum::<usize>(), 24);
+        assert!(!reserve_connection(&mut slots, "100.64.1.1".parse().unwrap()));
+    }
+
+    #[test]
     fn spoken_selectors_preserve_the_note() {
         let Some(Action::Invite(names, goal)) = parse("Fleet office and studio to take a note: Call Sam.") else {
             panic!("missing invitation")
@@ -765,6 +875,14 @@ mod tests {
         assert!(matches!(parse("CCTV status."), Some(Action::Status)));
         assert!(matches!(parse("Open the CCTV wall!"), Some(Action::Wall)));
         assert!(matches!(parse("Open CCTV wall on all desktops."), Some(Action::RemoteWall(selector)) if selector == "all"));
+        assert!(matches!(
+            parse("Open camera preview on rjs-macbook-air."),
+            Some(Action::RemoteCamera(selector)) if selector == "rjs-macbook-air"
+        ));
+        assert!(matches!(
+            parse("Open camera preview on all."),
+            Some(Action::RemoteCamera(selector)) if selector == "all"
+        ));
         assert!(matches!(parse("Open the CCTV wall on office!"), Some(Action::RemoteWall(selector)) if selector == "office"));
         assert!(matches!(
             parse("Open CCTV walls on studio and office"),
@@ -777,14 +895,17 @@ mod tests {
         let report = Report {
             version: VERSION.to_owned(),
             platform: Platform::Macos,
-            capabilities: vec![Capability::FleetGoalReview, Capability::CctvWall],
+            capabilities: vec![Capability::FleetGoalReview, Capability::CctvWall, Capability::CameraCapture],
             feeds: vec!["Office: fresh · age 0.2s".into()],
             bus: Some(true),
         };
         let encoded = serde_json::to_vec(&report).unwrap();
         let decoded: Report = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.platform, Platform::Macos);
-        assert_eq!(decoded.capabilities, vec![Capability::FleetGoalReview, Capability::CctvWall]);
+        assert_eq!(
+            decoded.capabilities,
+            vec![Capability::FleetGoalReview, Capability::CctvWall, Capability::CameraCapture]
+        );
 
         let legacy = LegacyReport {
             version: "0.1.42".into(),
@@ -836,6 +957,65 @@ mod tests {
         assert_eq!(desktop.sent("send"), vec!["send take a note for today"]);
         panel.receive(Message::FleetClosed(invite.id));
         assert_eq!(desktop.sent("stop"), vec!["stop"]);
+    }
+
+    #[test]
+    fn camera_share_needs_specific_local_voice_approval_and_voice_stop() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        let mut panel = crate::panel::Panel::new(desktop.clone(), false);
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+        let invite = CameraInvite::new(RunId::from_bytes([9; 16]), "windows-controller".into(), "rj-macbook-air".into());
+        panel.receive(Message::CameraInvite(invite.clone()));
+        panel.receive(Message::Progress(Progress::Heard("yes".into())));
+        assert_eq!(invite.state(), State::Review);
+        panel.receive(Message::Progress(Progress::Heard("allow camera".into())));
+        assert_eq!(invite.state(), State::Running);
+        assert_eq!(panel.camera().map(|session| session.id), Some(invite.id));
+        panel.receive(Message::Progress(Progress::Heard("stop camera".into())));
+        assert!(invite.session.stop_requested());
+        panel.receive(Message::CameraEnded {
+            id: invite.id,
+            state: State::Stopped,
+        });
+        assert!(panel.camera().is_none());
+    }
+
+    #[test]
+    fn start_muted_camera_consent_listens_locally_until_voice_stop() {
+        let desktop = std::rc::Rc::new(crate::fakes::FakeDesktop::default());
+        desktop.initially_muted.set(true);
+        let mut panel = crate::panel::Panel::new(desktop.clone(), true);
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+        assert!(desktop.sent("listen").is_empty());
+
+        let invite = CameraInvite::new(RunId::from_bytes([10; 16]), "controller".into(), "air".into());
+        panel.receive(Message::CameraInvite(invite.clone()));
+        while let Some(message) = desktop.next_message() {
+            panel.receive(message);
+        }
+        assert_eq!(desktop.sent("listen"), vec!["listen"]);
+        panel.receive(Message::Progress(Progress::Heard("yes".into())));
+        assert_eq!(invite.state(), State::Review);
+
+        panel.receive(Message::Progress(Progress::Heard("allow camera".into())));
+        assert_eq!(invite.state(), State::Running);
+        assert!(panel.camera().is_some());
+        assert!(desktop.sent("stopListening").is_empty());
+        panel.receive(Message::Progress(Progress::Heard("open my mail".into())));
+        assert!(desktop.sent("send").is_empty());
+
+        panel.receive(Message::Progress(Progress::Heard("stop camera".into())));
+        assert!(invite.session.stop_requested());
+        assert_eq!(desktop.sent("stopListening"), vec!["stopListening"]);
+        panel.receive(Message::CameraEnded {
+            id: invite.id,
+            state: State::Stopped,
+        });
+        assert!(panel.camera().is_none());
     }
 
     #[test]
