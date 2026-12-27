@@ -420,12 +420,14 @@ impl SettingsView {
 /// How many of the microphone's levels are kept to be drawn: the last few seconds.
 pub const LEVELS: usize = 60;
 const MODEL_INVITE_CONFIRM_WINDOW: Duration = Duration::from_secs(30);
-const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After this message, say start with configured models to confirm within 30 seconds, MCP only to start without them, or no to cancel.";
+const MODEL_INVITE_MAX_WAIT: Duration = Duration::from_secs(90);
+const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After this message finishes, say start with configured models to confirm within 30 seconds, MCP only to start without them, or no to cancel.";
 
 struct PendingModelInvite {
     topic: String,
     max_agent_turns: u8,
-    ready_at: Instant,
+    speech_ticket: Option<u64>,
+    disclosure_finished_at: Option<Instant>,
     expires_at: Instant,
 }
 
@@ -933,20 +935,24 @@ impl Panel {
             return;
         }
         if include_configured_models {
-            let asked_at = Instant::now();
             let speed = self.desktop.voice_preferences().speech_speed;
-            let ready_delay =
-                Duration::from_secs_f32(MODEL_INVITE_DISCLOSURE.split_whitespace().count() as f32 / (2.5 * speed.multiplier()) + 2.0);
-            let ready_at = asked_at + ready_delay;
             self.pending_model_invite = Some(PendingModelInvite {
                 topic: topic.trim().to_owned(),
                 max_agent_turns,
-                ready_at,
-                expires_at: ready_at + MODEL_INVITE_CONFIRM_WINDOW,
+                speech_ticket: None,
+                disclosure_finished_at: None,
+                expires_at: Instant::now() + MODEL_INVITE_MAX_WAIT,
             });
-            self.desktop.speak_at_speed(MODEL_INVITE_DISCLOSURE, speed);
+            let speech_ticket = self.desktop.speak_confirmable(MODEL_INVITE_DISCLOSURE, speed);
+            if let Some(pending) = self.pending_model_invite.as_mut() {
+                pending.speech_ticket = speech_ticket;
+            }
             self.entries.push(Entry::Note {
-                text: format!("Waiting for confirmation before inviting configured models · {}", topic.trim()),
+                text: format!(
+                    "{} Waiting for confirmation before inviting configured models · {}",
+                    MODEL_INVITE_DISCLOSURE,
+                    topic.trim()
+                ),
                 about: None,
             });
             return;
@@ -1469,6 +1475,12 @@ impl Panel {
     }
 
     fn stop_by_voice(&mut self) {
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled.".into(),
+                about: None,
+            });
+        }
         self.decline_fleet();
         self.stop_camera();
         self.awaiting_note = false;
@@ -1481,22 +1493,22 @@ impl Panel {
 
     fn resolve_pending_model_invite(&mut self, response: &str, spoken: bool) -> Option<bool> {
         let pending = self.pending_model_invite.as_ref()?;
-        let command = spoken_command(response);
-        let is_positive_confirmation = matches!(
-            command.as_str(),
-            "yes"
-                | "yeah"
-                | "yep"
-                | "ok"
-                | "okay"
-                | "start with configured models"
-                | "invite configured models"
-                | "yes start with configured models"
+        let (topic, max_agent_turns, speech_ticket, known_finished_at, hard_expires_at) = (
+            pending.topic.clone(),
+            pending.max_agent_turns,
+            pending.speech_ticket,
+            pending.disclosure_finished_at,
+            pending.expires_at,
         );
-        if spoken && Instant::now() < pending.ready_at && is_positive_confirmation {
-            return Some(true);
+        let now = Instant::now();
+        let finished_at = known_finished_at.or_else(|| speech_ticket.filter(|ticket| self.desktop.speech_completed(*ticket)).map(|_| now));
+        if known_finished_at.is_none()
+            && finished_at.is_some()
+            && let Some(pending) = self.pending_model_invite.as_mut()
+        {
+            pending.disclosure_finished_at = finished_at;
         }
-        if Instant::now() >= pending.expires_at {
+        if now >= hard_expires_at || finished_at.is_some_and(|at| now >= at + MODEL_INVITE_CONFIRM_WINDOW) {
             self.pending_model_invite = None;
             self.desktop.speak("Configured model confirmation expired. No room was started.");
             self.entries.push(Entry::Note {
@@ -1505,14 +1517,16 @@ impl Panel {
             });
             return Some(true);
         }
-        let topic = pending.topic.clone();
-        let max_agent_turns = pending.max_agent_turns;
+        let command = spoken_command(response);
         if (!spoken && is_yes(response))
             || matches!(
                 command.as_str(),
                 "start with configured models" | "invite configured models" | "yes start with configured models"
             )
         {
+            if spoken && finished_at.is_none() {
+                return Some(true);
+            }
             self.pending_model_invite = None;
             self.start_listen_in_now(&topic, max_agent_turns, true);
             Some(true)
@@ -1530,6 +1544,8 @@ impl Panel {
                 text: "Configured model invitations cancelled; no room was started.".into(),
                 about: None,
             });
+            Some(true)
+        } else if spoken && finished_at.is_none() {
             Some(true)
         } else {
             Some(false)
@@ -1558,8 +1574,8 @@ impl Panel {
         if self.error == EMPTY_TRANSCRIPT {
             self.error.clear();
         }
-        self.desktop.stop_speaking();
         if self.stopping {
+            self.desktop.stop_speaking();
             return;
         }
         if self.pending_model_invite.is_some() {
@@ -1569,6 +1585,7 @@ impl Panel {
             }
             return;
         }
+        self.desktop.stop_speaking();
         if let Some(speed) = speech_speed_command(words) {
             self.set_speech_speed(speed);
             let label = speech_speed_label(speed);
@@ -2243,6 +2260,12 @@ impl Panel {
     fn toggle_microphone(&mut self) {
         self.awaiting_note = false;
         self.awaiting_note_append = false;
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled because the microphone was toggled.".into(),
+                about: None,
+            });
+        }
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
@@ -2718,6 +2741,7 @@ mod listen_in_command_tests {
         assert!(desktop.roundtables.borrow().is_empty());
         assert!(desktop.spoken.borrow().iter().any(|line| line.contains("may be remote")));
 
+        desktop.disclosure_finished.set(false);
         panel.type_line("yes");
         panel.submit();
         assert!(panel.listen_in_active());
@@ -2729,12 +2753,14 @@ mod listen_in_command_tests {
         let desktop = Rc::new(FakeDesktop::default());
         let mut panel = Panel::new(desktop.clone(), false);
         panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finished.set(false);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.spoken.borrow().len(), 1);
+
+        desktop.disclosure_finished.set(true);
         panel.hear(true, "yes");
         assert!(desktop.roundtables.borrow().is_empty());
-
-        if let Some(pending) = panel.pending_model_invite.as_mut() {
-            pending.ready_at = Instant::now() - Duration::from_secs(1);
-        }
         panel.hear(true, "start with configured models");
         assert_eq!(desktop.roundtables.borrow().len(), 1);
         assert!(desktop.roundtables.borrow()[0].2);
@@ -2743,7 +2769,6 @@ mod listen_in_command_tests {
         let mut panel = Panel::new(desktop.clone(), false);
         panel.start_listen_in("OpenDive parity", 2, true);
         if let Some(pending) = panel.pending_model_invite.as_mut() {
-            pending.ready_at = Instant::now() - Duration::from_secs(1);
             pending.expires_at = Instant::now() - Duration::from_secs(1);
         }
         panel.hear(true, "start with configured models");
@@ -2765,5 +2790,17 @@ mod listen_in_command_tests {
         panel.hear(true, "no");
         assert!(desktop.roundtables.borrow().is_empty());
         assert!(!panel.listen_in_active());
+    }
+
+    #[test]
+    fn stopping_voice_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.stop_by_voice();
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
     }
 }

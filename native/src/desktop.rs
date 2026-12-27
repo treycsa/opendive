@@ -434,6 +434,16 @@ pub trait Desktop {
     fn speak_at_speed(&self, text: &str, _speed: SpeechSpeed) {
         self.speak(text);
     }
+    /// Starts spoken disclosure and returns its completion ticket when playback can be tracked.
+    /// `speech_completed` remains false if playback was interrupted or failed.
+    fn speak_confirmable(&self, text: &str, speed: SpeechSpeed) -> Option<u64> {
+        self.speak_at_speed(text, speed);
+        None
+    }
+    /// Whether a tracked disclosure finished playing on this computer.
+    fn speech_completed(&self, _ticket: u64) -> bool {
+        false
+    }
     /// Queues a short Listen In progress update without interrupting an utterance already playing.
     fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
         self.speak_at_speed(&format!("{identity}: {text}"), speed);

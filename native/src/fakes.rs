@@ -105,6 +105,8 @@ pub struct FakeDesktop {
     /// The setup saved in the app, and the key that goes with it.
     pub saved: RefCell<Option<Saved>>,
     pub voice_preferences: RefCell<VoicePreferences>,
+    /// Whether tracked disclosure audio has finished playing in panel tests.
+    pub disclosure_finished: Cell<bool>,
     /// Controller identities this test desktop will auto-approve for camera previews.
     pub camera_auto_approvals: RefCell<Vec<String>>,
     pub saved_key: RefCell<String>,
@@ -157,6 +159,7 @@ impl Default for FakeDesktop {
             refusal: RefCell::default(),
             saved: RefCell::default(),
             voice_preferences: RefCell::default(),
+            disclosure_finished: Cell::new(true),
             camera_auto_approvals: RefCell::default(),
             saved_key: RefCell::default(),
             codex: RefCell::new(Some(CodexState::Missing)),
@@ -622,6 +625,15 @@ impl Desktop for FakeDesktop {
 
     fn speak(&self, text: &str) {
         self.spoken.borrow_mut().push(text.to_owned());
+    }
+
+    fn speak_confirmable(&self, text: &str, speed: crate::desktop::SpeechSpeed) -> Option<u64> {
+        self.speak_at_speed(text, speed);
+        Some(1)
+    }
+
+    fn speech_completed(&self, ticket: u64) -> bool {
+        ticket == 1 && self.disclosure_finished.get()
     }
 
     fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {

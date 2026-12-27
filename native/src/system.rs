@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -600,6 +600,7 @@ pub struct SystemDesktop {
     keys: Keys,
     speaking: Arc<Mutex<Option<Speaking>>>,
     speaking_active: Arc<Playback>,
+    speech_completed: Arc<AtomicU64>,
     listen_in_speech: ListenInSpeechQueue,
     roundtable: Arc<AgentRoundtable>,
     roundtable_feed_stop: Arc<AtomicBool>,
@@ -639,6 +640,7 @@ impl SystemDesktop {
         });
         let speaking = Arc::new(Mutex::new(None));
         let speaking_active = Arc::new(Playback::default());
+        let speech_completed = Arc::new(AtomicU64::default());
         let listen_in_speech = ListenInSpeechQueue::default();
         start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
         let roundtable_feed_stop = Arc::new(AtomicBool::default());
@@ -669,6 +671,7 @@ impl SystemDesktop {
             keys,
             speaking,
             speaking_active,
+            speech_completed,
             listen_in_speech,
             roundtable,
             roundtable_feed_stop,
@@ -678,6 +681,67 @@ impl SystemDesktop {
             pointer_speed,
             languages: sys_locale::get_locales().collect(),
             remote_audio_allowed,
+        }
+    }
+
+    fn start_speech(&self, text: &str, speed: SpeechSpeed, track_completion: bool) -> Option<u64> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        self.stop_speaking();
+        let started = Instant::now();
+        match opendive_platform::speak_at_speed(text, speed.multiplier()) {
+            Ok(speech) => {
+                let id = speech.id();
+                *locked(&self.speaking) = Some(speech);
+                let speaking = self.speaking.clone();
+                let speaking_active = self.speaking_active.clone();
+                let speech_completed = self.speech_completed.clone();
+                thread::spawn(move || {
+                    let mut fallback_logged = false;
+                    let mut playback_started = false;
+                    loop {
+                        thread::sleep(Duration::from_millis(40));
+                        let mut current = locked(&speaking);
+                        let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
+                            return;
+                        };
+                        if speech.used_local_fallback() && !fallback_logged {
+                            log::write(&format!(
+                                "speech switched to local voice after {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            fallback_logged = true;
+                        }
+                        if speech.is_finished() {
+                            log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
+                            let completed_naturally = speech.completed();
+                            current.take();
+                            if track_completion && completed_naturally {
+                                speech_completed.store(id, Ordering::Release);
+                            }
+                            speaking_active.set(false);
+                            return;
+                        }
+                        let active = speech.is_active();
+                        if active && !playback_started {
+                            log::write(&format!(
+                                "spoken response playback became active in {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            playback_started = true;
+                        }
+                        speaking_active.set(active);
+                    }
+                });
+                Some(id)
+            }
+            Err(error) => {
+                self.speaking_active.set(false);
+                log::write(&format!("spoken response failed: {}", words::reason(&error)));
+                None
+            }
         }
     }
 
@@ -1144,57 +1208,15 @@ impl Desktop for SystemDesktop {
     }
 
     fn speak_at_speed(&self, text: &str, speed: crate::desktop::SpeechSpeed) {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        self.stop_speaking();
-        let started = Instant::now();
-        match opendive_platform::speak_at_speed(text, speed.multiplier()) {
-            Ok(speech) => {
-                let id = speech.id();
-                *locked(&self.speaking) = Some(speech);
-                let speaking = self.speaking.clone();
-                let speaking_active = self.speaking_active.clone();
-                thread::spawn(move || {
-                    let mut fallback_logged = false;
-                    let mut playback_started = false;
-                    loop {
-                        thread::sleep(Duration::from_millis(40));
-                        let mut current = locked(&speaking);
-                        let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
-                            return;
-                        };
-                        if speech.used_local_fallback() && !fallback_logged {
-                            log::write(&format!(
-                                "speech switched to local voice after {} ms",
-                                started.elapsed().as_millis()
-                            ));
-                            fallback_logged = true;
-                        }
-                        if speech.is_finished() {
-                            log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
-                            current.take();
-                            speaking_active.set(false);
-                            return;
-                        }
-                        let active = speech.is_active();
-                        if active && !playback_started {
-                            log::write(&format!(
-                                "spoken response playback became active in {} ms",
-                                started.elapsed().as_millis()
-                            ));
-                            playback_started = true;
-                        }
-                        speaking_active.set(active);
-                    }
-                });
-            }
-            Err(error) => {
-                self.speaking_active.set(false);
-                log::write(&format!("spoken response failed: {}", words::reason(&error)));
-            }
-        }
+        let _ = self.start_speech(text, speed, false);
+    }
+
+    fn speak_confirmable(&self, text: &str, speed: SpeechSpeed) -> Option<u64> {
+        self.start_speech(text, speed, true)
+    }
+
+    fn speech_completed(&self, ticket: u64) -> bool {
+        self.speech_completed.load(Ordering::Acquire) == ticket
     }
 
     fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
