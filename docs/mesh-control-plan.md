@@ -35,6 +35,10 @@ Pair two explicitly selected desktop peers; list them as online/offline; run one
 
 Camera acceptance requires a paired Windows controller and macOS camera node, a visible camera indicator on the Mac, explicit recipient selection, end-to-end session authentication, no recording at rest by default, and a verified stop that ends capture and forwarding. Broad “agentic” analysis must stay within the configured purpose and recipients.
 
+## Tailnet bind policy (crate level, no listener yet)
+
+The `opendive-mesh` crate now carries the bind policy a future companion listener must pass before opening any socket, in `crates/mesh/src/bind.rs`. Loopback remains the default and refuses Tailscale, LAN, and public addresses; tailnet exposure is an explicit opt-in that accepts only Tailscale node addresses (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) and refuses to validate without a configured authentication token; unspecified addresses (`0.0.0.0`, `::`) are refused in every mode. A validated tailnet bind flags that token authentication and per-connection socket peer verification are both required: the future listener must route every accepted connection through the `whois_socket_peer` StableID check for the actual connected socket, complete the signed pairing handshake, and check current controller-side authorization for each session. The policy duplicates the native discovery module's Tailscale-range check because that helper is crate-private; the two must stay in sync. The `opendive-mcp` binary is stdio-only today, so no MCP network bind consumes this policy yet. `CameraCapture` remains a distinct capability: it is never part of the companion's ScreenRead approval, and a mesh test now pins that a ScreenRead grant never includes it. No listener, UI, or camera code exists yet.
+
 ## Local development and release
 
 Use local Rust checks and builds for each slice. Keep GitHub Actions disabled. Publish a release only after the companion and controller versions interoperate and the paired-node path has been exercised on real Windows and macOS desktop nodes.
