@@ -232,7 +232,28 @@ fn status_json() -> Result<Vec<u8>, String> {
 }
 
 fn tailscale_json(arguments: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("tailscale")
+    #[cfg(target_os = "macos")]
+    let executable = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).is_file())
+    .unwrap_or("tailscale");
+    #[cfg(windows)]
+    let executable = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into()))
+        .join("Tailscale")
+        .join("tailscale.exe");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let executable = "tailscale";
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
         .args(arguments)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

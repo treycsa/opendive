@@ -13,9 +13,8 @@ use gpui_kit::component::{IconName, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla,
-    Image, ImageFormat, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role, ScrollHandle,
-    SharedString, Subscription, Window, canvas, div, img, px,
+    FontWeight, Hsla, Image, ImageFormat, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role,
+    ScrollHandle, SharedString, Subscription, Window, canvas, div, img, px,
 };
 use opendive_window::menu::{self, Place};
 
@@ -483,6 +482,62 @@ impl PanelView {
                     self.step_list().into_any_element()
                 }),
         );
+        if let Some(id) = self.panel.review_fleet() {
+            let s = self.style;
+            let approve = push_button(
+                "fleet-accept",
+                "Run here",
+                Kind::Default,
+                self.panel.line().is_empty(),
+                s,
+                self.handle("fleet-accept", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_fleet() == Some(id) {
+                    panel.accept_fleet()
+                }
+            }));
+            let decline = push_button(
+                "fleet-decline",
+                "Decline",
+                Kind::Plain,
+                true,
+                s,
+                self.handle("fleet-decline", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_fleet() == Some(id) {
+                    panel.decline_fleet()
+                }
+            }));
+            body = body
+                .child(controls::note(
+                    "Review the request above. Say “Run fleet goal” or “Decline fleet goal”.",
+                    s.c.secondary,
+                    s,
+                ))
+                .child(div().flex().gap(px(8.)).child(decline).child(approve));
+        }
+        if !self.panel.fleet_targets.is_empty() {
+            let s = self.style;
+            let mut stops = div().flex().flex_wrap().gap(px(6.));
+            for target in &self.panel.fleet_targets {
+                let name = target.name.clone();
+                let id = SharedString::from(format!("stop-fleet-{name}"));
+                let stop = target.stop.clone();
+                let button = push_button(
+                    id.clone(),
+                    format!("Stop {name}"),
+                    Kind::Plain,
+                    !stop.asked(),
+                    s,
+                    self.handle(id, cx).as_ref(),
+                )
+                .on_click(self.on(cx, move |_| stop.ask()));
+                stops = stops.child(button);
+            }
+            body = body.child(stops);
+        }
         if let Some(answer) = self.panel.answer() {
             body = body.child(self.answer(answer, cx));
         }
@@ -1475,6 +1530,39 @@ impl PanelView {
                 card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(problem.to_owned(), c.danger, s)));
             }
         }
+        let checking_fleet = settings.fleet_rows.is_none();
+        let refresh = push_button(
+            "fleet-refresh",
+            if checking_fleet { "Checking…" } else { "Refresh" },
+            Kind::Plain,
+            !checking_fleet,
+            s,
+            self.handle("fleet-refresh", cx).as_ref(),
+        )
+        .on_click(self.on(cx, Panel::refresh_fleet));
+        card = card
+            .child(rule(s))
+            .child(controls::row("Fleet & CCTV", Some("Enrolled desktops · live status".into()), s).child(refresh));
+        if let Some(rows) = &settings.fleet_rows {
+            for row in rows {
+                card = card.child(div().px(px(12.)).pb(px(8.)).child(controls::note(row.clone(), c.secondary, s)));
+            }
+            if rows.iter().any(|r| r.starts_with("CCTV · ")) {
+                let wall = push_button(
+                    "fleet-wall",
+                    "Open wall",
+                    Kind::Plain,
+                    true,
+                    s,
+                    self.handle("fleet-wall", cx).as_ref(),
+                )
+                .on_click(self.on(cx, Panel::open_wall));
+                card = card.child(controls::row("Local CCTV", Some("Opens in your browser".into()), s).child(wall));
+            }
+        }
+        card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+            "Say “Ask the fleet to…” or type “Fleet name, name: goal”. Each desktop reviews its own request. Say “Stop on” and its name, or “Stop” for all.",
+            c.secondary,s)));
         let discovering_peers = settings.mesh_request_id.is_some();
         let refresh_peers = push_button(
             "refresh-mesh-candidates",
@@ -1834,12 +1922,8 @@ const BRAND: Hsla = Hsla {
     a: 1.,
 };
 
-/// What the bare window offers to try: one that shows it working in a moment, and one that helps
-/// opendive. The second names the repo's address, so the model cannot find and star another one.
-const TRY: [&str; 2] = [
-    "Open the calculator and work out 7 × 7",
-    "Open github.com/sourabhsinha396/opendive in the browser and star it",
-];
+/// Fast local examples that work without a vision model.
+const TRY: [&str; 2] = ["Open my latest note", "Fleet status"];
 
 /// Back from the page in front: the settings close, and the model's go back where they were opened from.
 fn go_back(panel: &mut Panel) {

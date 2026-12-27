@@ -169,6 +169,23 @@ impl HttpTransport {
         Self::with_timeouts(SPEECH_TIMEOUT, SPEECH_TIMEOUT)
     }
 
+    /// Speech written down by a server on this computer, at an address already checked to be a
+    /// literal loopback one: no proxy may carry the sound elsewhere, and no redirect is
+    /// followed — a redirect comes back as the answer it is, and is refused by the caller.
+    pub(crate) fn for_loopback_speech() -> Self {
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(SPEECH_TIMEOUT))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+        Self {
+            agent: agent.clone(),
+            local: agent,
+        }
+    }
+
     fn with_timeouts(remote: Duration, local: Duration) -> Self {
         // An error from the server has a message in its body, so it is read like any answer.
         let agent = || Agent::config_builder().http_status_as_error(false);

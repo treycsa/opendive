@@ -1,16 +1,13 @@
-//! Whether a newer version of the app is out. The website says which version is newest for each
-//! system (`web/src/app/version/route.ts`); nothing is downloaded and nothing is installed.
+//! Show updates only when this fork has published a package for the current system.
 
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::Agent;
 
-/// Where the website says which version is newest.
-const NEWEST: &str = "https://opendive.chat/version";
+const NEWEST: &str = "https://api.github.com/repos/treycsa/opendive/releases/latest";
 
-/// Where the newest installer is: the website, which has it on its first page.
-pub const DOWNLOADS: &str = "https://opendive.chat";
+pub const DOWNLOADS: &str = "https://github.com/treycsa/opendive/releases/latest";
 
 /// The app has just opened: a site that does not answer is given up on soon.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +47,32 @@ fn parts(version: &str) -> Option<[u64; 3]> {
 pub fn newer_than(current: &str) -> Option<String> {
     let system = system()?;
     let agent: Agent = Agent::config_builder().timeout_global(Some(TIMEOUT)).build().into();
-    let answer = agent.get(NEWEST).call().ok()?.body_mut().read_to_string().ok()?;
-    newer(&answer, system, current)
+    let release: Value = serde_json::from_str(
+        &agent
+            .get(NEWEST)
+            .header("User-Agent", "OpenDive-desktop")
+            .call()
+            .ok()?
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024)
+            .read_to_string()
+            .ok()?,
+    )
+    .ok()?;
+    let version = release.get("tag_name")?.as_str()?.strip_prefix('v')?;
+    if parts(version)? <= parts(current)? {
+        return None;
+    }
+    let target = match (system, std::env::consts::ARCH) {
+        ("windows", "x86_64") => format!("OpenDive-{version}-windows-x64.zip"),
+        ("macos", "aarch64") => format!("OpenDive-{version}-macos-arm64.zip"),
+        _ => return None,
+    };
+    release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .any(|a| a.get("name").and_then(Value::as_str) == Some(&target) && a.get("state").and_then(Value::as_str) == Some("uploaded"))
+        .then(|| version.to_owned())
 }

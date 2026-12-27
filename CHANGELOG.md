@@ -1,15 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.40 - 2026-12-27
 
-- Add `--print-config` to the `opendive-mcp` binary: it prints the Claude Code, Codex, and Cursor client entries for the binary and exits without starting the server or touching the desktop.
-- Add a mode-escalation guard in `opendive-core`: an agent-originated mode change cannot escalate dry-run into drive; only the local user can enable the acting mode.
+- Add managed desktop enrollment, authenticated fleet requests with local approval, independent stop controls, and CCTV status.
+- Add local portable Windows and Apple silicon releases and update checks for this fork.
+- Add signed terminal notice, retry and cancellation behavior to the ScreenRead protocol.
+- Add `--print-config` to `opendive-mcp` for Claude Code, Codex and Cursor.
+- Prevent agent-originated mode changes from escalating Dry-run to Drive.
+- Add an opt-in tailnet bind policy requiring token authentication and peer verification.
+- Keep CameraCapture separate from ScreenRead grants.
+- Add an opt-in loopback local Whisper speech endpoint.
+- Keep controller completion receipts replayable while paired and retain signed acknowledgements for recovery.
+- Improve saved Chrome group-chip unpin recovery without changing bookmark data during a paused pairing step.
 
-## 0.1.40 - 2026-12-26
-
-- Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
-- Keep controller-side completion receipts replayable while a node remains paired, and retain a signed companion acknowledgement for receipt recovery if delivery outlasts the ten-minute controller acceptance window.
-- Add strict, versioned pairing messages for the signed two-sided handshake, with the one-time code present only in the companion's locally approved response.
+- Check enrolled desktop versions, AgentBus availability and CCTV desktop feed age from Settings or by voice.
+- Request the same goal on several desktops with mutual TLS, Tailscale identity checks, local review, independent results and stop controls.
+- Resolve the bundled Tailscale CLI on macOS, prevent duplicate Mac instances and check for platform-specific updates on this fork.
 
 ## 0.1.39 - 2026-12-26
 

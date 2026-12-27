@@ -25,6 +25,7 @@ mod speech;
 mod spent;
 mod transport;
 pub mod update;
+mod whisper_local;
 
 pub use chat::ChatModel;
 pub use codex::CodexModel;
@@ -36,3 +37,4 @@ pub use settings::{Settings, VisionMode};
 pub use speech::SpeechModel;
 pub use spent::{OnSpent, Spent};
 pub use transport::{Answer, HttpTransport, Transport};
+pub use whisper_local::LocalWhisper;
