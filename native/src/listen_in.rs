@@ -1,6 +1,6 @@
 //! A small interruptible speech queue for Listen In progress updates.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::desktop::SpeechSpeed;
@@ -9,6 +9,8 @@ const MAX_PENDING_UPDATES: usize = 24;
 const MAX_IDENTITY_CHARS: usize = 80;
 const MAX_UPDATE_CHARS: usize = 400;
 const MAX_MESSAGE_CHARS: usize = 600;
+const MAX_SPEAKERS: usize = 24;
+const SPEAKER_VOICE_COUNT: u8 = 5;
 
 #[derive(Clone)]
 pub(crate) struct ListenInSpeechQueue {
@@ -25,6 +27,8 @@ struct State {
     progress_revision: u64,
     pending: VecDeque<SpeechRequest>,
     recent_event_ids: VecDeque<String>,
+    speaker_voice_slots: HashMap<String, u8>,
+    next_speaker_voice_slot: u8,
     closed: bool,
 }
 
@@ -32,6 +36,7 @@ pub(crate) struct SpeechRequest {
     pub identity: String,
     pub text: String,
     pub speed: SpeechSpeed,
+    pub voice_slot: u8,
     pub generation: u64,
     progress_revision: u64,
     progress_key: Option<String>,
@@ -47,6 +52,8 @@ impl Default for ListenInSpeechQueue {
                     progress_revision: 0,
                     pending: VecDeque::new(),
                     recent_event_ids: VecDeque::new(),
+                    speaker_voice_slots: HashMap::new(),
+                    next_speaker_voice_slot: 0,
                     closed: false,
                 }),
                 ready: Condvar::new(),
@@ -85,10 +92,12 @@ impl ListenInSpeechQueue {
         let generation = state.generation;
         state.progress_revision = state.progress_revision.wrapping_add(1);
         let progress_revision = state.progress_revision;
+        let voice_slot = speaker_voice_slot(&mut state, &identity);
         state.pending.push_back(SpeechRequest {
             identity: identity.clone(),
             text,
             speed,
+            voice_slot,
             generation,
             progress_revision,
             progress_key: Some(identity),
@@ -127,10 +136,12 @@ impl ListenInSpeechQueue {
         }
         let generation = state.generation;
         let progress_revision = state.progress_revision;
+        let voice_slot = speaker_voice_slot(&mut state, &identity);
         state.pending.push_back(SpeechRequest {
             identity,
             text,
             speed,
+            voice_slot,
             generation,
             progress_revision,
             progress_key: None,
@@ -176,6 +187,7 @@ impl ListenInSpeechQueue {
                 identity: request.identity.clone(),
                 text: request.text.clone(),
                 speed: request.speed,
+                voice_slot: request.voice_slot,
                 generation: request.generation,
                 progress_revision: request.progress_revision,
                 progress_key: None,
@@ -198,6 +210,7 @@ impl ListenInSpeechQueue {
                 identity: request.identity.clone(),
                 text: request.text.clone(),
                 speed: request.speed,
+                voice_slot: request.voice_slot,
                 generation: request.generation,
                 progress_revision: request.progress_revision,
                 progress_key: Some(request.identity.clone()),
@@ -250,6 +263,26 @@ impl ListenInSpeechQueue {
             .map(|item| (item.identity.clone(), item.text.clone()))
             .collect()
     }
+}
+
+fn speaker_voice_slot(state: &mut State, identity: &str) -> u8 {
+    if let Some(slot) = state.speaker_voice_slots.get(identity) {
+        return *slot;
+    }
+    if state.speaker_voice_slots.len() == MAX_SPEAKERS {
+        return stable_overflow_voice_slot(identity);
+    }
+    let slot = state.next_speaker_voice_slot % SPEAKER_VOICE_COUNT;
+    state.next_speaker_voice_slot = state.next_speaker_voice_slot.wrapping_add(1);
+    state.speaker_voice_slots.insert(identity.to_owned(), slot);
+    slot
+}
+
+fn stable_overflow_voice_slot(identity: &str) -> u8 {
+    identity
+        .bytes()
+        .fold(0x811c_9dc5_u32, |hash, byte| hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)) as u8
+        % SPEAKER_VOICE_COUNT
 }
 
 fn bounded(text: &str, max_chars: usize) -> String {
@@ -392,6 +425,41 @@ mod tests {
 
         assert!(queue.next().is_none());
         assert!(!queue.message("event", "Muse Code", "late", SpeechSpeed::Double));
+    }
+
+    #[test]
+    fn each_listen_in_identity_gets_a_stable_distinct_voice_slot() {
+        let queue = ListenInSpeechQueue::default();
+        assert!(queue.message("1", "Muse", "opening", SpeechSpeed::Double));
+        assert!(queue.message("2", "Claude Code", "challenge", SpeechSpeed::Double));
+        assert!(queue.message("3", "Codex", "reply", SpeechSpeed::Double));
+        assert!(queue.message("4", "Muse", "follow-up", SpeechSpeed::Double));
+
+        let first = queue.next().unwrap();
+        let second = queue.next().unwrap();
+        let third = queue.next().unwrap();
+        let fourth = queue.next().unwrap();
+
+        assert_eq!(first.voice_slot, 0);
+        assert_eq!(second.voice_slot, 1);
+        assert_eq!(third.voice_slot, 2);
+        assert_eq!(fourth.voice_slot, first.voice_slot);
+    }
+
+    #[test]
+    fn voice_slots_remain_stable_after_the_bounded_identity_map_fills() {
+        let queue = ListenInSpeechQueue::default();
+        for index in 0..=MAX_SPEAKERS {
+            let identity = format!("agent-{index}");
+            assert!(queue.message(&index.to_string(), &identity, "reply", SpeechSpeed::Double));
+            queue.next().unwrap();
+        }
+
+        assert!(queue.message("repeat", "agent-24", "follow-up", SpeechSpeed::Double));
+        let first = queue.next().unwrap().voice_slot;
+        assert!(queue.message("repeat-again", "agent-24", "again", SpeechSpeed::Double));
+        let second = queue.next().unwrap().voice_slot;
+        assert_eq!(first, second);
     }
 
     #[test]

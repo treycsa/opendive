@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Give each Listen In speaker a stable voice slot, using the configured default voice for the first identity and distinct ElevenLabs or installed system voices for later identities.
+
 ## 0.1.45 - 2026-12-27
 
 - Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.

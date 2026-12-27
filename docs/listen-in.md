@@ -29,8 +29,12 @@ receive the request to join, and idle hosts are not started automatically.
 For a debate, participants state a public position, read peers' new messages, challenge concrete
 assumptions with concise evidence, and use later replies to revise or defend their recommendation.
 The final allowed reply should synthesize the strongest agreement and any unresolved disagreement.
-Replies are spoken with the participant identity at the selected speed, including 2×. This is a
-finite public exchange; private model reasoning is never posted or spoken.
+Replies are spoken with the participant identity at the selected speed, including 2×. Each identity
+keeps its own voice slot for the app session. The first speaker uses the configured default; later
+speakers use distinct ElevenLabs voices when that service is configured, or distinct installed
+system voices where the operating system exposes them. The five-slot pool wraps if a room has more
+than five speaking identities. This is a finite public exchange; private model reasoning is never
+posted or spoken.
 
 Progress speech uses a bounded queue and waits for an already-playing reply to finish. When the same
 source reports progress repeatedly, only its newest waiting update is kept. Mute, stop, and a new
@@ -75,8 +79,8 @@ its user requested; the room does not launch an unattended self-improvement loop
   connected MCP process does not prove its host model is active or responding. Fleet node names on
   remote connections and posted messages are authenticated. MCP client names are self-reported, and
   optional subagent speaker labels are caller-claimed.
-- Add participant selection and per-participant voice choices. The global 1×, 1.5×, or 2× speech
-  speed applies to all spoken output today.
+- Add participant selection and user-assigned voice choices. The global 1×, 1.5×, or 2× speech
+  speed applies to all spoken output.
 - The room does not invoke or wake models. An explicit request to all agents makes each active host
   participating in that request join without another identity-selection step; idle sessions still need
   to be started by their own host. Participating hosts follow public replies until their per-client cap.
