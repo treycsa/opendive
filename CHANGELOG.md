@@ -4,6 +4,8 @@
 
 - Add `--print-config` to the `opendive-mcp` binary: it prints the Claude Code, Codex, and Cursor client entries for the binary and exits without starting the server or touching the desktop.
 - Add a mode-escalation guard in `opendive-core`: an agent-originated mode change cannot escalate dry-run into drive; only the local user can enable the acting mode.
+- Add a crate-level tailnet bind policy for future mesh listeners: loopback stays the default, a Tailscale-range bind is opt-in and requires a configured authentication token, and unspecified or non-tailnet binds are refused before any socket is opened.
+- Pin down that the CameraCapture capability is separate from ScreenRead and is never included in a ScreenRead pairing grant.
 
 ## 0.1.40 - 2026-12-26
 

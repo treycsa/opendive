@@ -7,6 +7,7 @@
 //! authenticate the socket. [`Candidate`] is only discovery metadata; its contents are never
 //! treated as authenticated capabilities.
 
+pub mod bind;
 pub mod framing;
 pub mod pairing_wire;
 
@@ -1846,7 +1847,10 @@ impl CompanionPairingSession {
     /// Refreshes the local deadline and returns the visible state, transitioning live sessions to
     /// [`CompanionPairingState::Expired`] when their deadline has passed.
     pub fn refresh_state(&mut self, now: Instant) -> CompanionPairingState {
-        if matches!(self.state, CompanionPairingState::Paired | CompanionPairingState::Declined | CompanionPairingState::Expired) {
+        if matches!(
+            self.state,
+            CompanionPairingState::Paired | CompanionPairingState::Declined | CompanionPairingState::Expired
+        ) {
             return self.state;
         }
         let deadline = match self.state {
@@ -3317,10 +3321,15 @@ mod companion_pairing_session_tests {
         let acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
         let after_completion_deadline = now + DEFAULT_PAIRING_COMPLETION_WINDOW + Duration::from_secs(1);
 
-        assert_eq!(setup.session.refresh_state(after_completion_deadline), CompanionPairingState::AcknowledgementSent);
+        assert_eq!(
+            setup.session.refresh_state(after_completion_deadline),
+            CompanionPairingState::AcknowledgementSent
+        );
         assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
         assert_eq!(
-            setup.manager.acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, after_completion_deadline),
+            setup
+                .manager
+                .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, after_completion_deadline),
             Err(PairingError::Expired)
         );
     }
@@ -3466,6 +3475,7 @@ mod companion_pairing_session_tests {
     }
 
     #[test]
+#[test]
     fn ack_after_controller_deadline_is_rejected_then_signed_terminal_clears_the_session() {
         // Window anchors differ (see DEFAULT_PAIRING_COMPLETION_WINDOW): the controller anchors
         // at approve (now, below), the companion at grant receipt (now + 100s). The ack is signed
@@ -3523,7 +3533,7 @@ mod companion_pairing_session_tests {
         assert_eq!(setup.session.acknowledgement_for_retry(), None);
     }
 
-    #[test]
+#[test]
     fn terminal_notice_is_bound_to_kind_grant_and_controller_key() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));
@@ -3566,7 +3576,7 @@ mod companion_pairing_session_tests {
         assert_eq!(setup.session.acknowledgement_for_retry(), None);
     }
 
-    #[test]
+#[test]
     fn local_abandon_exits_acknowledgement_sent_without_changing_controller_state() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(30));
@@ -3591,5 +3601,19 @@ mod companion_pairing_session_tests {
             Err(PairingError::InvalidCompletionReceipt)
         );
         assert_eq!(setup.session.state(), CompanionPairingState::Declined);
+    }
+
+#[test]
+    fn screen_read_grant_never_includes_camera_capture() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        let expected: BTreeSet<Capability> = [Capability::ScreenRead].into_iter().collect();
+        assert_eq!(grant.capabilities(), &expected);
+        assert!(
+            !grant.capabilities().contains(&Capability::CameraCapture),
+            "CameraCapture is a separate capability and is never granted by a ScreenRead pairing"
+        );
     }
 }
