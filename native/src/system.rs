@@ -21,7 +21,8 @@ use opendive_core::{
     Stop, Written,
 };
 use opendive_model::{
-    ChatModel, CodexModel, Config, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
+    ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex,
+    ollama, update,
 };
 use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
@@ -1293,6 +1294,18 @@ impl Desk {
         language: Option<&str>,
         remote_audio_allowed: Arc<AtomicBool>,
     ) -> Result<Option<Writer>, String> {
+        // A Whisper server on this computer, when one is named: the sound never leaves this
+        // computer to reach it, so it is asked before any remote speech is considered, and
+        // like the Whisper on this computer it needs no key. Unnamed, it is off, and nothing
+        // here changes.
+        if let Some(local) = LocalWhisper::from_env(|name| std::env::var(name).ok(), language) {
+            return match local {
+                Ok(local) => Ok(Some(Box::new(move |sound, _purpose| {
+                    local.words(sound).map_err(|error| failed("writing down speech", &error.into()))
+                }))),
+                Err(error) => Err(failed("writing down speech", &error.into())),
+            };
+        }
         let saved = self.saved();
         if let Some(Provider::ChatGpt | Provider::Ollama) = saved.as_ref().map(|settings| settings.provider) {
             return Ok(self.own_writer(languages, language));

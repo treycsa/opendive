@@ -12,6 +12,7 @@
 - Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
 - Keep controller-side completion receipts replayable while a node remains paired, and retain a signed companion acknowledgement for receipt recovery if delivery outlasts the ten-minute controller acceptance window.
 - Add strict, versioned pairing messages for the signed two-sided handshake, with the one-time code present only in the companion's locally approved response.
+- Add an opt-in local Whisper server for speech: set OPENDIVE_WHISPER_LOCAL_URL to a literal loopback address (such as http://127.0.0.1:8178/v1) and speech is written down by that server, with no key, no proxy and no redirects. Unset, it is off and nothing changes.
 
 ## 0.1.39 - 2026-12-26
 

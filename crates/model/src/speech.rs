@@ -12,7 +12,7 @@ use crate::transport::{Answer, HttpTransport, Transport};
 
 /// The line between the parts of the form. It only has to be something the parts never hold,
 /// and sound does not spell out this many letters by chance.
-const BOUNDARY: &str = "opendive-part-7f3a9c41d2e84b06a5c1e97d";
+pub(crate) const BOUNDARY: &str = "opendive-part-7f3a9c41d2e84b06a5c1e97d";
 
 pub struct SpeechModel<T = HttpTransport> {
     config: Config,
@@ -102,7 +102,7 @@ impl<T: Transport> SpeechModel<T> {
 }
 
 /// The form a speech endpoint takes: the name of the model, and the sound as a file.
-fn form(model: &str, wav: &[u8], language: Option<&str>) -> Vec<u8> {
+pub(crate) fn form(model: &str, wav: &[u8], language: Option<&str>) -> Vec<u8> {
     let mut form = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").into_bytes();
     if let Some(language) = language {
         form.extend_from_slice(
