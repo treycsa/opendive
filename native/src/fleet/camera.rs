@@ -22,7 +22,31 @@ const REVIEW: Duration = Duration::from_secs(90);
 pub(super) const CAMERA_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_RETRY_FOR: Duration = Duration::from_secs(15);
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_FAILURE_REASON_BYTES: usize = 256;
 static ACTIVE_SESSIONS: OnceLock<Mutex<HashMap<RunId, (String, CameraSession)>>> = OnceLock::new();
+
+fn bounded_failure_reason(reason: &str) -> String {
+    let mut bounded = String::new();
+    for character in reason.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        if bounded.len() + character.len_utf8() > MAX_FAILURE_REASON_BYTES {
+            break;
+        }
+        bounded.push(character);
+    }
+    if bounded.is_empty() {
+        "Camera capture failed.".to_owned()
+    } else {
+        bounded
+    }
+}
 
 fn active_sessions() -> &'static Mutex<HashMap<RunId, (String, CameraSession)>> {
     ACTIVE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -306,6 +330,7 @@ pub(super) fn serve(
     });
     signals.send(crate::system::Signal::Panel(crate::desktop::Message::CameraInvite(invite.clone())));
     signals.send(crate::system::Signal::Call);
+    let mut failure_reason = None;
     let result = (|| -> anyhow::Result<State> {
         let review_began = Instant::now();
         let state = loop {
@@ -358,7 +383,10 @@ pub(super) fn serve(
         let mut camera = match camera_result {
             Ok(camera) => camera,
             Err(_) if invite.session.stop_requested() => return Ok(State::Stopped),
-            Err(_) => return Err(anyhow::anyhow!("camera capture could not be started")),
+            Err(error) => {
+                failure_reason = Some(error);
+                return Err(anyhow::anyhow!("camera capture could not be started"));
+            }
         };
         if invite.session.stop_requested() {
             drop(camera);
@@ -374,7 +402,13 @@ pub(super) fn serve(
             if invite.session.stop_requested() || began.elapsed() >= super::LIMIT {
                 return Ok(State::Stopped);
             }
-            let (width, height, jpeg) = camera.capture_jpeg().map_err(|_| anyhow::anyhow!("camera capture failed"))?;
+            let (width, height, jpeg) = match camera.capture_jpeg() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    failure_reason = Some(error);
+                    return Err(anyhow::anyhow!("camera capture failed"));
+                }
+            };
             if invite.session.stop_requested() {
                 return Ok(State::Stopped);
             }
@@ -384,6 +418,7 @@ pub(super) fn serve(
                 || height > transport::MAX_CAMERA_HEIGHT
                 || jpeg.len() > transport::MAX_CAMERA_FRAME_BYTES
             {
+                failure_reason = Some("The camera frame exceeded the supported size.".to_owned());
                 return Ok(State::Failed);
             }
             sequence = sequence
@@ -417,6 +452,10 @@ pub(super) fn serve(
         Err(_) if invite.session.stop_requested() => State::Stopped,
         Err(_) => State::Failed,
     };
+    if state == State::Failed {
+        let reason = failure_reason.as_deref().unwrap_or("The camera session or transport failed.");
+        crate::log::write(&format!("camera source failed: {}", bounded_failure_reason(reason)));
+    }
     source_watcher_done.store(true, Ordering::Release);
     let _ = source_stop_watcher.join();
     end_signal.state = state;
@@ -588,6 +627,20 @@ fn stopped_if_cancelled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_failure_reason_is_bounded_and_single_line() {
+        let reason = bounded_failure_reason(&format!("camera\n\u{202e}{}", "é".repeat(200)));
+        assert!(!reason.contains('\n'));
+        assert!(!reason.contains('\u{202e}'));
+        assert!(reason.len() <= MAX_FAILURE_REASON_BYTES);
+        assert!(reason.starts_with("camera"));
+    }
+
+    #[test]
+    fn empty_camera_failure_reason_has_a_safe_fallback() {
+        assert_eq!(bounded_failure_reason("\n\t"), "Camera capture failed.");
+    }
 
     #[test]
     fn permission_wait_can_detect_a_closed_controller_socket() {
