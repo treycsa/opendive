@@ -6,7 +6,7 @@ mod transport;
 pub(crate) use camera::{CameraInvite, CameraSession};
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use transport::{Fleet, Node, PORT, read, send};
 
 use crate::desktop::{Message, Progress};
 use crate::roundtable::AgentRoundtable;
-use crate::system::{Signal, Signals};
+use crate::system::{Counter, Signal, Signals};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REVIEW: Duration = Duration::from_secs(90);
@@ -54,6 +54,17 @@ enum Request {
         version: String,
         session: RoundtableSession,
         grant: String,
+    },
+    RoundtableModelInvite {
+        version: String,
+        session_id: String,
+        grant: String,
+        model_grant: String,
+    },
+    RoundtableModelGrantCheck {
+        version: String,
+        session_id: String,
+        model_grant: String,
     },
     RoundtableGrantCheck {
         version: String,
@@ -283,8 +294,9 @@ impl Invitation {
     }
 }
 
-pub(crate) fn start(local: &Path, signals: Signals, roundtable: Arc<AgentRoundtable>) {
+pub(crate) fn start(local: &Path, settings_path: &Path, participant_counter: Counter, signals: Signals, roundtable: Arc<AgentRoundtable>) {
     let folder = local.to_path_buf();
+    let settings_path = settings_path.to_path_buf();
     thread::spawn(move || {
         let connect = || -> Result<_, &'static str> {
             let fleet = Fleet::load(&folder).map_err(|_| "Check this desktop’s enrollment and Tailscale connection.")?;
@@ -302,7 +314,7 @@ pub(crate) fn start(local: &Path, signals: Signals, roundtable: Arc<AgentRoundta
                 Ok((listener, fleet)) => {
                     if ACTIVE.set(fleet.clone()).is_ok() {
                         crate::log::write(&format!("OpenDive fleet ready · {} enrolled peers · {VERSION}", fleet.peers.len()));
-                        listen(listener, fleet, signals, roundtable);
+                        listen(listener, fleet, settings_path, participant_counter, signals, roundtable);
                     }
                     return;
                 }
@@ -327,7 +339,14 @@ fn fleet() -> Result<&'static Fleet, String> {
         .ok_or_else(|| STARTUP.lock().unwrap_or_else(|e| e.into_inner()).to_string())
 }
 
-fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals, roundtable: Arc<AgentRoundtable>) {
+fn listen(
+    listener: TcpListener,
+    fleet: Arc<Fleet>,
+    settings_path: PathBuf,
+    participant_counter: Counter,
+    signals: Signals,
+    roundtable: Arc<AgentRoundtable>,
+) {
     let slots = Arc::new(Mutex::new(std::collections::HashMap::new()));
     for incoming in listener.incoming() {
         let Ok(socket) = incoming else {
@@ -344,9 +363,16 @@ fn listen(listener: TcpListener, fleet: Arc<Fleet>, signals: Signals, roundtable
             continue;
         }
         drop(active);
-        let (fleet, signals, slots, roundtable) = (fleet.clone(), signals.clone(), slots.clone(), roundtable.clone());
+        let (fleet, settings_path, participant_counter, signals, slots, roundtable) = (
+            fleet.clone(),
+            settings_path.clone(),
+            participant_counter.clone(),
+            signals.clone(),
+            slots.clone(),
+            roundtable.clone(),
+        );
         thread::spawn(move || {
-            let _ = handle(&fleet, socket, &signals, &roundtable);
+            let _ = handle(&fleet, socket, &settings_path, &participant_counter, &signals, &roundtable);
             release_connection(&mut slots.lock().unwrap_or_else(|e| e.into_inner()), ip);
         });
     }
@@ -372,7 +398,14 @@ fn release_connection(slots: &mut std::collections::HashMap<IpAddr, usize>, ip: 
     }
 }
 
-fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals, roundtable: &Arc<AgentRoundtable>) -> anyhow::Result<()> {
+fn handle(
+    fleet: &Fleet,
+    socket: TcpStream,
+    settings_path: &Path,
+    participant_counter: &Counter,
+    signals: &Signals,
+    roundtable: &Arc<AgentRoundtable>,
+) -> anyhow::Result<()> {
     let (node, mut stream) = fleet.accept(socket)?;
     match read(&mut stream)? {
         Request::Status => {
@@ -454,6 +487,50 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals, roundtable: &Arc<
             }
             send(&mut stream, &State::Running)?;
             start_remote_room(fleet.clone(), owner, session, grant, roundtable.clone());
+        }
+        Request::RoundtableModelInvite {
+            version,
+            session_id,
+            grant,
+            model_grant,
+        } => {
+            if version != VERSION || !roundtable.is_remote_owner(&session_id, node.id.as_str(), &grant) {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            }
+            let Some(owner) = fleet.peers.iter().find(|peer| peer.id == node.id).cloned() else {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            };
+            if !confirm_model_grant_at_owner(fleet, &owner, &session_id, &model_grant) {
+                send(&mut stream, &State::Declined)?;
+                return Ok(());
+            }
+            let result = roundtable
+                .active_session(&session_id)
+                .ok_or_else(|| "The OpenDive Listen In room is no longer active.".to_owned())
+                .and_then(|session| {
+                    crate::system::start_configured_model_participant(
+                        roundtable.clone(),
+                        settings_path,
+                        Some(fleet.local.name.clone()),
+                        session,
+                        participant_counter.clone(),
+                    )
+                    .map(|_| ())
+                });
+            send(&mut stream, &if result.is_ok() { State::Running } else { State::Failed })?;
+            if let Err(error) = result {
+                crate::log::write(&format!("configured model invite from {} was declined: {error}", node.name));
+            }
+        }
+        Request::RoundtableModelGrantCheck {
+            version,
+            session_id,
+            model_grant,
+        } => {
+            let allowed = version == VERSION && roundtable.claim_model_grant(&session_id, node.id.as_str(), &model_grant);
+            send(&mut stream, &if allowed { State::Running } else { State::Declined })?;
         }
         Request::RoundtableGrantCheck {
             version,
@@ -578,7 +655,7 @@ fn fleet_report(include_listen_in_roster: bool) -> Report {
     }
 }
 
-pub(crate) fn start_listen_in(session: RoundtableSession, roundtable: Arc<AgentRoundtable>) {
+pub(crate) fn start_listen_in(session: RoundtableSession, roundtable: Arc<AgentRoundtable>, include_configured_models: bool) {
     thread::spawn(move || {
         let fleet = loop {
             if !roundtable.is_active(&session.id) {
@@ -595,13 +672,19 @@ pub(crate) fn start_listen_in(session: RoundtableSession, roundtable: Arc<AgentR
                 let fleet = fleet.clone();
                 let session = session.clone();
                 let roundtable = roundtable.clone();
-                scope.spawn(move || start_listen_in_on(&fleet, &node, &session, roundtable));
+                scope.spawn(move || start_listen_in_on(&fleet, &node, &session, roundtable, include_configured_models));
             }
         });
     });
 }
 
-fn start_listen_in_on(fleet: &Fleet, node: &Node, session: &RoundtableSession, roundtable: Arc<AgentRoundtable>) {
+fn start_listen_in_on(
+    fleet: &Fleet,
+    node: &Node,
+    session: &RoundtableSession,
+    roundtable: Arc<AgentRoundtable>,
+    include_configured_models: bool,
+) {
     if !roundtable.is_active(&session.id) {
         return;
     }
@@ -618,6 +701,11 @@ fn start_listen_in_on(fleet: &Fleet, node: &Node, session: &RoundtableSession, r
     let Ok(grant) = roundtable.grant_to_node(&session.id, node.id.as_str()) else {
         return;
     };
+    let model_grant = if include_configured_models {
+        roundtable.grant_model_to_node(&session.id, node.id.as_str()).ok()
+    } else {
+        None
+    };
     let Ok(mut stream) = fleet.connect(node) else { return };
     if send(
         &mut stream,
@@ -629,8 +717,25 @@ fn start_listen_in_on(fleet: &Fleet, node: &Node, session: &RoundtableSession, r
     )
     .is_ok()
     {
-        if read::<State>(&mut stream).is_ok_and(|state| state == State::Running) && supports_roster {
-            start_remote_presence_on(fleet.clone(), node.clone(), session.clone(), grant, roundtable);
+        if read::<State>(&mut stream).is_ok_and(|state| state == State::Running) {
+            if supports_roster {
+                start_remote_presence_on(fleet.clone(), node.clone(), session.clone(), grant.clone(), roundtable.clone());
+            }
+            if let Some(model_grant) = model_grant
+                && let Ok(mut invite) = fleet.connect(node)
+                && send(
+                    &mut invite,
+                    &Request::RoundtableModelInvite {
+                        version: VERSION.to_owned(),
+                        session_id: session.id.clone(),
+                        grant,
+                        model_grant,
+                    },
+                )
+                .is_ok()
+            {
+                let _ = read::<State>(&mut invite);
+            }
         }
     }
 }
@@ -694,6 +799,22 @@ fn confirm_grant_at_owner(fleet: &Fleet, owner: &Node, session_id: &str, grant: 
             version: VERSION.to_owned(),
             session_id: session_id.to_owned(),
             grant: grant.to_owned(),
+        },
+    )
+    .is_ok()
+        && read::<State>(&mut stream).is_ok_and(|state| state == State::Running)
+}
+
+fn confirm_model_grant_at_owner(fleet: &Fleet, owner: &Node, session_id: &str, model_grant: &str) -> bool {
+    let Ok(mut stream) = fleet.connect_with_timeout(owner, Duration::from_secs(2)) else {
+        return false;
+    };
+    send(
+        &mut stream,
+        &Request::RoundtableModelGrantCheck {
+            version: VERSION.to_owned(),
+            session_id: session_id.to_owned(),
+            model_grant: model_grant.to_owned(),
         },
     )
     .is_ok()
@@ -1275,6 +1396,20 @@ pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_model_invite_has_its_own_room_grant() {
+        let invite = serde_json::to_value(Request::RoundtableModelInvite {
+            version: VERSION.to_owned(),
+            session_id: "room-1234567890abcdef".to_owned(),
+            grant: "sync-grant-1234567890".to_owned(),
+            model_grant: "model-grant-1234567890".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(invite["request"], "roundtable_model_invite");
+        assert_eq!(invite["grant"], "sync-grant-1234567890");
+        assert_eq!(invite["model_grant"], "model-grant-1234567890");
+    }
 
     #[test]
     fn listener_slots_allow_one_camera_stop_connection_and_stay_bounded() {

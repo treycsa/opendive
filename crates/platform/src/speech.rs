@@ -32,6 +32,7 @@ pub struct Speaking {
     cancelled: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
     local_fallback: Arc<AtomicBool>,
 }
 
@@ -42,6 +43,11 @@ impl Speaking {
 
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    /// True only after output played to its natural end. Interrupted or failed speech is not complete.
+    pub fn completed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
     }
 
     pub fn is_active(&self) -> bool {
@@ -91,10 +97,12 @@ pub fn speak_with_voice_slot(text: &str, speed: f32, voice_slot: u8) -> Result<S
     let cancelled = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicBool::new(false));
     let local_fallback = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
     let worker_active = active.clone();
     let worker_finished = finished.clone();
+    let worker_completed = completed.clone();
     let worker_fallback = local_fallback.clone();
     let text = text.to_owned();
     let speed = if speed.is_finite() { speed.clamp(0.75, 2.0) } else { 1.0 };
@@ -107,9 +115,16 @@ pub fn speak_with_voice_slot(text: &str, speed: f32, voice_slot: u8) -> Result<S
             let voice = listen_in_voice_id(voice_slot);
             let streamed =
                 key.is_some_and(|key| stream_elevenlabs(&key, &voice, &text, speed, &worker_cancelled, &worker_active).unwrap_or(false));
-            if !streamed && !worker_cancelled.load(Ordering::Acquire) {
+            let completed_output = if streamed {
+                !worker_cancelled.load(Ordering::Acquire)
+            } else if !worker_cancelled.load(Ordering::Acquire) {
                 worker_fallback.store(attempted_elevenlabs, Ordering::Release);
-                speak_locally(&text, speed, voice_slot, &worker_cancelled, &worker_active);
+                speak_locally(&text, speed, voice_slot, &worker_cancelled, &worker_active)
+            } else {
+                false
+            };
+            if completed_output && !worker_cancelled.load(Ordering::Acquire) {
+                worker_completed.store(true, Ordering::Release);
             }
             worker_active.store(false, Ordering::Release);
             worker_finished.store(true, Ordering::Release);
@@ -121,6 +136,7 @@ pub fn speak_with_voice_slot(text: &str, speed: f32, voice_slot: u8) -> Result<S
         cancelled,
         active,
         finished,
+        completed,
         local_fallback,
     })
 }
@@ -212,7 +228,7 @@ fn stream_elevenlabs(
         }
         let read = match reader.read(&mut bytes) {
             Ok(read) => read,
-            Err(_) if accepted_audio => break,
+            Err(_) if accepted_audio => return Err("ElevenLabs audio ended before the disclosure finished.".into()),
             Err(_) => return Err("ElevenLabs audio stream ended before playback started.".into()),
         };
         if read == 0 {
@@ -408,19 +424,20 @@ where
     )
 }
 
-fn speak_locally(text: &str, speed: f32, voice_slot: u8, cancelled: &AtomicBool, active: &AtomicBool) {
+fn speak_locally(text: &str, speed: f32, voice_slot: u8, cancelled: &AtomicBool, active: &AtomicBool) -> bool {
     let Ok(mut child) = local_speech(text, speed, voice_slot) else {
-        return;
+        return false;
     };
     active.store(true, Ordering::Release);
     loop {
         if cancelled.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            return;
+            return false;
         }
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
             Ok(None) => thread::sleep(Duration::from_millis(20)),
         }
     }

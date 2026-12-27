@@ -3,7 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Frame, Model, ModelError, Scale};
+use opendive_core::{Ask, Frame, Model, ModelError, Scale, Stop, TextModel};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -167,6 +167,83 @@ impl<T: Transport> Model for ChatModel<T> {
     }
 }
 
+impl<T: Transport + Send> TextModel for ChatModel<T> {
+    fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        let request = json!({
+            "model": self.config.model,
+            "stream": true,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": prompt },
+            ],
+        });
+        let bytes = request.to_string();
+        let mut stream = SseReply::default();
+        let mut parse_error = None;
+        let answer = self
+            .transport
+            .post_stream_until(
+                &self.config.url,
+                self.config.key(),
+                JSON,
+                bytes.as_bytes(),
+                &mut |chunk| {
+                    if parse_error.is_none()
+                        && let Err(error) = stream.push(chunk, &mut |_| {})
+                    {
+                        parse_error = Some(error);
+                    }
+                    parse_error.is_none() && !stream.done
+                },
+                &mut || stop.asked(),
+            )
+            .map_err(ModelError::Unreachable)?
+            .ok_or(ModelError::Stopped)?;
+
+        if let Some(error) = parse_error {
+            return Err(error);
+        }
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        if !(200..300).contains(&answer.status) {
+            return match answer.json() {
+                Err(error) => Err(error),
+                Ok(_) => Err(answer.unreadable()),
+            };
+        }
+        if !stream.saw_sse && !answer.body.is_empty() {
+            let body = answer.json()?;
+            if let Some(spent) = Spent::on(&body, self.config.provider) {
+                (self.on_spent)(spent);
+            }
+            let reply = reply_text(&body).ok_or_else(|| answer.unreadable())?;
+            return if reply.trim().is_empty() {
+                Err(ModelError::Blank)
+            } else {
+                Ok(reply)
+            };
+        }
+        stream.finish(&mut |_| {})?;
+        if let Some(body) = stream.usage.as_ref()
+            && let Some(spent) = Spent::on(body, self.config.provider)
+        {
+            (self.on_spent)(spent);
+        }
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        if stream.reply.trim().is_empty() {
+            Err(ModelError::Blank)
+        } else {
+            Ok(stream.reply)
+        }
+    }
+}
+
 /// A small SSE decoder. It buffers bytes until complete lines so UTF-8 code points may span
 /// network reads without being corrupted. Only complete `data:` events reach the UI.
 #[derive(Default)]
@@ -218,7 +295,10 @@ impl SseReply {
         if self.data.is_empty() {
             if self.event_name == "error" {
                 self.event_name.clear();
-                return Err(ModelError::Refused { status: 200, message: "the server sent an empty error event".to_owned() });
+                return Err(ModelError::Refused {
+                    status: 200,
+                    message: "the server sent an empty error event".to_owned(),
+                });
             }
             self.event_name.clear();
             return Ok(());
@@ -243,8 +323,15 @@ impl SseReply {
             return Ok(());
         }
         let body: Value = serde_json::from_str(&data).map_err(|error| ModelError::Unreadable(error.to_string()))?;
-        if let Some(message) = body.get("error").and_then(|error| error.get("message").or(Some(error))).and_then(Value::as_str) {
-            return Err(ModelError::Refused { status: 200, message: message.to_owned() });
+        if let Some(message) = body
+            .get("error")
+            .and_then(|error| error.get("message").or(Some(error)))
+            .and_then(Value::as_str)
+        {
+            return Err(ModelError::Refused {
+                status: 200,
+                message: message.to_owned(),
+            });
         }
         if let Some(text) = delta_text(&body) {
             if !text.is_empty() {

@@ -6,6 +6,7 @@
 //! never waits, and a test can tell it exactly what happened in exactly that order.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -434,6 +435,16 @@ pub trait Desktop {
     fn speak_at_speed(&self, text: &str, _speed: SpeechSpeed) {
         self.speak(text);
     }
+    /// Starts spoken disclosure and returns its completion ticket when playback can be tracked.
+    /// `speech_completed` remains false if playback was interrupted or failed.
+    fn speak_confirmable(&self, text: &str, speed: SpeechSpeed) -> Option<u64> {
+        self.speak_at_speed(text, speed);
+        None
+    }
+    /// When a tracked disclosure finished playing on this computer. Cancelled and failed speech has none.
+    fn speech_completed_at(&self, _ticket: u64) -> Option<Instant> {
+        None
+    }
     /// Queues a short Listen In progress update without interrupting an utterance already playing.
     fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
         self.speak_at_speed(&format!("{identity}: {text}"), speed);
@@ -445,7 +456,7 @@ pub trait Desktop {
         true
     }
     /// Opens the temporary room that connected OpenDive MCP clients can post into.
-    fn start_roundtable(&self, _topic: &str, _max_agent_turns: u8) -> Result<(), String> {
+    fn start_roundtable(&self, _topic: &str, _max_agent_turns: u8, _include_configured_models: bool) -> Result<(), String> {
         Ok(())
     }
     /// Closes the temporary room and removes its messages from this computer.

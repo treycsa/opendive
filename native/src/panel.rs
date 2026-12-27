@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use opendive_core::roundtable::{ROUNDTABLE_DEFAULT_AGENT_TURNS, ROUNDTABLE_MAX_AGENT_TURNS};
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
@@ -58,7 +59,7 @@ fn spoken_command(words: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed>)> {
+fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed>, bool)> {
     let mut words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
     let mut speed = None;
     for (suffix, value) in [
@@ -85,25 +86,36 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
     let lower = words.to_ascii_lowercase();
     [
         "have all agents debate about ",
+        "have all models and agents debate about ",
+        "let all models and agents debate about ",
         "let all agents debate about ",
         "have all agents and subagents debate about ",
         "let all agents and subagents debate about ",
         "have all ais and subagents debate about ",
         "let all ais and subagents debate about ",
+        "have all ais and agents debate about ",
+        "let all ais and agents debate about ",
         "have all agents talk to each other about ",
         "let all agents talk to each other about ",
+        "have all models and agents talk to each other about ",
+        "let all models and agents talk to each other about ",
         "have all ais and subagents talk to each other about ",
         "let all ais and subagents talk to each other about ",
         "have all agents discuss ",
         "let all agents discuss ",
+        "have all models and agents discuss ",
+        "let all models and agents discuss ",
         "have all ais and subagents discuss ",
         "let all ais and subagents discuss ",
         "have all agents argue about ",
         "let all agents argue about ",
+        "have all models and agents argue about ",
+        "let all models and agents argue about ",
         "have all ais and subagents argue about ",
         "let all ais and subagents argue about ",
         "start a live conversation between all agents about ",
         "start a live conversation between all ais and subagents about ",
+        "start a live conversation between all ais, agents, and subagents about ",
         "start a live agent debate about ",
         "start agent debate about ",
         "start debate about ",
@@ -121,19 +133,22 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
         if topic.is_empty() {
             return None;
         }
+        let include_configured_models = prefix.starts_with("have all ")
+            || prefix.starts_with("let all ")
+            || prefix.starts_with("start a live conversation between all ");
         let lower_topic = topic.to_ascii_lowercase();
         let Some(index) = lower_topic.rfind(" for ") else {
-            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed));
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
         };
         let count = topic[index + 5..].trim().to_ascii_lowercase();
         let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
-            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed));
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
         };
         let topic = topic[..index]
             .trim()
             .trim_end_matches(|character: char| ",.!?".contains(character))
             .trim();
-        (!topic.is_empty()).then_some((topic, roundtable_count(count), speed))
+        (!topic.is_empty()).then_some((topic, roundtable_count(count), speed, include_configured_models))
     })
 }
 
@@ -404,6 +419,17 @@ impl SettingsView {
 
 /// How many of the microphone's levels are kept to be drawn: the last few seconds.
 pub const LEVELS: usize = 60;
+const MODEL_INVITE_CONFIRM_WINDOW: Duration = Duration::from_secs(30);
+const MODEL_INVITE_MAX_WAIT: Duration = Duration::from_secs(90);
+const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After this message finishes, say start with configured models to confirm within 30 seconds, MCP only to start without them, or no to cancel.";
+
+struct PendingModelInvite {
+    topic: String,
+    max_agent_turns: u8,
+    speech_ticket: Option<u64>,
+    disclosure_finished_at: Option<Instant>,
+    expires_at: Instant,
+}
 
 pub struct Panel {
     desktop: Rc<dyn Desktop>,
@@ -480,6 +506,8 @@ pub struct Panel {
     fleet_checking: bool,
     /// Live, user-started audio for updates emitted by actual OpenDive runs.
     listen_in_active: bool,
+    /// A configured-model room waits here until the user confirms provider disclosure.
+    pending_model_invite: Option<PendingModelInvite>,
     /// Pauses live update audio without ending an active fleet or desktop run.
     listen_in_muted: bool,
     /// Last roster announced during the current room, for change-only voice and transcript updates.
@@ -555,6 +583,7 @@ impl Panel {
             fleet_request: 0,
             fleet_checking: false,
             listen_in_active: false,
+            pending_model_invite: None,
             listen_in_muted: false,
             listen_in_roster: None,
         }
@@ -877,6 +906,14 @@ impl Panel {
     }
 
     pub fn toggle_listen_in(&mut self) {
+        if self.pending_model_invite.take().is_some() {
+            self.desktop.speak("Configured model invitations cancelled; no room was started.");
+            self.entries.push(Entry::Note {
+                text: "Configured model invitations cancelled; no room was started.".into(),
+                about: None,
+            });
+            return;
+        }
         if self.listen_in_active {
             self.listen_in_active = false;
             self.listen_in_muted = false;
@@ -890,14 +927,44 @@ impl Panel {
             return;
         }
 
-        self.start_listen_in("OpenDive agent roundtable", ROUNDTABLE_DEFAULT_AGENT_TURNS);
+        self.start_listen_in("OpenDive agent roundtable", ROUNDTABLE_DEFAULT_AGENT_TURNS, false);
     }
 
-    fn start_listen_in(&mut self, topic: &str, max_agent_turns: u8) {
+    fn start_listen_in(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
         if self.listen_in_active {
             return;
         }
-        if let Err(problem) = self.desktop.start_roundtable(topic, max_agent_turns) {
+        if include_configured_models {
+            let speed = self.desktop.voice_preferences().speech_speed;
+            self.pending_model_invite = Some(PendingModelInvite {
+                topic: topic.trim().to_owned(),
+                max_agent_turns,
+                speech_ticket: None,
+                disclosure_finished_at: None,
+                expires_at: Instant::now() + MODEL_INVITE_MAX_WAIT,
+            });
+            let speech_ticket = self.desktop.speak_confirmable(MODEL_INVITE_DISCLOSURE, speed);
+            if let Some(pending) = self.pending_model_invite.as_mut() {
+                pending.speech_ticket = speech_ticket;
+            }
+            self.entries.push(Entry::Note {
+                text: format!(
+                    "{} Waiting for confirmation before inviting configured models · {}",
+                    MODEL_INVITE_DISCLOSURE,
+                    topic.trim()
+                ),
+                about: None,
+            });
+            return;
+        }
+        self.start_listen_in_now(topic, max_agent_turns, false);
+    }
+
+    fn start_listen_in_now(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
+        if self.listen_in_active {
+            return;
+        }
+        if let Err(problem) = self.desktop.start_roundtable(topic, max_agent_turns, include_configured_models) {
             self.entries.push(Entry::Note {
                 text: problem,
                 about: None,
@@ -908,12 +975,25 @@ impl Panel {
         self.listen_in_muted = false;
         self.listen_in_roster = None;
         let speed = self.desktop.voice_preferences().speech_speed;
+        let model_notice = if include_configured_models {
+            " Configured models on enrolled nodes may send the topic and public room text to their selected providers, which may be remote. No screen, microphone, or camera is sent to those models."
+        } else {
+            " Microphone audio and camera frames stay local."
+        };
         self.desktop.speak_at_speed(
-            &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed. Microphone audio and camera frames stay local. Press M to mute, or say stop listen-in."),
+            &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed.{model_notice} Press M to mute, or say stop listen-in."),
             speed,
         );
         self.entries.push(Entry::Note {
-            text: format!("Listen-in on · {} · {max_agent_turns} replies per participant", topic.trim()),
+            text: format!(
+                "Listen-in on · {} · {max_agent_turns} replies per participant{}",
+                topic.trim(),
+                if include_configured_models {
+                    " · configured models invited; providers may be remote"
+                } else {
+                    ""
+                }
+            ),
             about: None,
         });
     }
@@ -1346,6 +1426,12 @@ impl Panel {
                 self.voice = Voice::Off;
                 self.camera_command_listening = false;
                 self.levels.clear();
+                if self.pending_model_invite.take().is_some() {
+                    self.entries.push(Entry::Note {
+                        text: "Configured model confirmation cancelled because microphone input failed.".into(),
+                        about: None,
+                    });
+                }
                 self.desktop.stop_speaking();
                 self.error = message.clone();
                 self.desktop.speak(&message);
@@ -1395,6 +1481,12 @@ impl Panel {
     }
 
     fn stop_by_voice(&mut self) {
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled.".into(),
+                about: None,
+            });
+        }
         self.decline_fleet();
         self.stop_camera();
         self.awaiting_note = false;
@@ -1402,6 +1494,67 @@ impl Panel {
         if self.busy && !self.stopping {
             self.stopping = true;
             self.desktop.stop();
+        }
+    }
+
+    fn resolve_pending_model_invite(&mut self, response: &str, spoken: bool) -> Option<bool> {
+        let pending = self.pending_model_invite.as_ref()?;
+        let (topic, max_agent_turns, speech_ticket, known_finished_at, hard_expires_at) = (
+            pending.topic.clone(),
+            pending.max_agent_turns,
+            pending.speech_ticket,
+            pending.disclosure_finished_at,
+            pending.expires_at,
+        );
+        let now = Instant::now();
+        let finished_at = known_finished_at.or_else(|| speech_ticket.and_then(|ticket| self.desktop.speech_completed_at(ticket)));
+        if known_finished_at.is_none()
+            && finished_at.is_some()
+            && let Some(pending) = self.pending_model_invite.as_mut()
+        {
+            pending.disclosure_finished_at = finished_at;
+        }
+        if now >= hard_expires_at || finished_at.is_some_and(|at| now >= at + MODEL_INVITE_CONFIRM_WINDOW) {
+            self.pending_model_invite = None;
+            self.desktop.speak("Configured model confirmation expired. No room was started.");
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation expired; no room was started.".into(),
+                about: None,
+            });
+            return Some(true);
+        }
+        let command = spoken_command(response);
+        if (!spoken && is_yes(response))
+            || matches!(
+                command.as_str(),
+                "start with configured models" | "invite configured models" | "yes start with configured models"
+            )
+        {
+            if spoken && finished_at.is_none() {
+                return Some(true);
+            }
+            self.pending_model_invite = None;
+            self.start_listen_in_now(&topic, max_agent_turns, true);
+            Some(true)
+        } else if matches!(
+            command.as_str(),
+            "mcp only" | "start mcp only" | "agents only" | "start with agents only"
+        ) {
+            self.pending_model_invite = None;
+            self.start_listen_in_now(&topic, max_agent_turns, false);
+            Some(true)
+        } else if is_no(response) || matches!(command.as_str(), "cancel" | "cancel listen in" | "stop") {
+            self.pending_model_invite = None;
+            self.desktop.speak("Configured model invitations cancelled.");
+            self.entries.push(Entry::Note {
+                text: "Configured model invitations cancelled; no room was started.".into(),
+                about: None,
+            });
+            Some(true)
+        } else if spoken && finished_at.is_none() {
+            Some(true)
+        } else {
+            Some(false)
         }
     }
 
@@ -1427,10 +1580,18 @@ impl Panel {
         if self.error == EMPTY_TRANSCRIPT {
             self.error.clear();
         }
-        self.desktop.stop_speaking();
         if self.stopping {
+            self.desktop.stop_speaking();
             return;
         }
+        if self.pending_model_invite.is_some() {
+            if self.resolve_pending_model_invite(words, true) == Some(false) {
+                self.desktop
+                    .speak("Say start with configured models to confirm, MCP only to start without them, or no to cancel.");
+            }
+            return;
+        }
+        self.desktop.stop_speaking();
         if let Some(speed) = speech_speed_command(words) {
             self.set_speech_speed(speed);
             let label = speech_speed_label(speed);
@@ -1441,12 +1602,12 @@ impl Panel {
             });
             return;
         }
-        if let Some((topic, max_agent_turns, speed)) = roundtable_topic(words) {
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
             if let Some(max_agent_turns) = max_agent_turns {
                 if let Some(speed) = speed {
                     self.set_speech_speed(speed);
                 }
-                self.start_listen_in(topic, max_agent_turns);
+                self.start_listen_in(topic, max_agent_turns, include_configured_models);
             } else {
                 self.desktop.speak("Choose between one and six agent replies per participant.");
             }
@@ -1937,6 +2098,15 @@ impl Panel {
         if !self.can_send() {
             return;
         }
+        if self.pending_model_invite.is_some() {
+            let words = self.line.trim().to_owned();
+            match self.resolve_pending_model_invite(&words, false) {
+                Some(true) => self.line.clear(),
+                Some(false) => self.error = "Say or type Start with configured models, MCP only, or No.".into(),
+                None => {}
+            }
+            return;
+        }
         if spoken_command(&self.line) == "forget camera approvals" {
             self.line.clear();
             self.forget_camera_approvals();
@@ -1996,6 +2166,10 @@ impl Panel {
 
     /// The Yes of the quick answers.
     pub fn press_yes(&mut self) {
+        if self.pending_model_invite.is_some() {
+            self.resolve_pending_model_invite("yes", false);
+            return;
+        }
         match self.answer() {
             Some(Answer::Approval(id)) => self.approve(id),
             Some(Answer::Question) => {
@@ -2007,6 +2181,10 @@ impl Panel {
 
     /// The No of the quick answers.
     pub fn press_no(&mut self) {
+        if self.pending_model_invite.is_some() {
+            self.resolve_pending_model_invite("no", false);
+            return;
+        }
         if self.answer().is_some() {
             self.steer("No");
         }
@@ -2088,6 +2266,12 @@ impl Panel {
     fn toggle_microphone(&mut self) {
         self.awaiting_note = false;
         self.awaiting_note_append = false;
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled because the microphone was toggled.".into(),
+                about: None,
+            });
+        }
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
@@ -2271,11 +2455,13 @@ impl Panel {
         }
     }
 
-    pub fn minimize(&self) {
+    pub fn minimize(&mut self) {
+        self.pending_model_invite = None;
         self.desktop.minimize();
     }
 
-    pub fn close(&self) {
+    pub fn close(&mut self) {
+        self.pending_model_invite = None;
         self.desktop.close();
     }
 
@@ -2349,6 +2535,12 @@ impl Panel {
     /// Shows these pages. A page that comes in front starts again from what is saved, as a new one would.
     fn show_pages(&mut self, pages: Vec<Page>) {
         if !pages.is_empty() {
+            if self.pending_model_invite.take().is_some() {
+                self.entries.push(Entry::Note {
+                    text: "Configured model confirmation cancelled because the panel page changed.".into(),
+                    about: None,
+                });
+            }
             self.decline_fleet();
             self.decline_camera();
         }
@@ -2446,7 +2638,11 @@ impl Panel {
 
 #[cfg(test)]
 mod listen_in_command_tests {
-    use super::{SpeechSpeed, listen_in_command, roundtable_topic};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use super::{Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, listen_in_command, roundtable_topic};
+    use crate::fakes::FakeDesktop;
 
     #[test]
     fn direct_listen_in_phrases_start_the_shared_agent_room() {
@@ -2488,7 +2684,7 @@ mod listen_in_command_tests {
         ] {
             assert_eq!(
                 roundtable_topic(phrase),
-                Some(("how to reduce OpenDive voice latency", Some(2), Some(SpeechSpeed::Double))),
+                Some(("how to reduce OpenDive voice latency", Some(2), Some(SpeechSpeed::Double), true)),
                 "not recognized: {phrase}"
             );
         }
@@ -2499,7 +2695,7 @@ mod listen_in_command_tests {
         let phrase = "Have all AIs and subagents talk to each other about faster public review loops for six rounds at 2x speed";
         assert_eq!(
             roundtable_topic(phrase),
-            Some(("faster public review loops", Some(6), Some(SpeechSpeed::Double)))
+            Some(("faster public review loops", Some(6), Some(SpeechSpeed::Double), true))
         );
     }
 
@@ -2507,15 +2703,138 @@ mod listen_in_command_tests {
     fn documented_agent_discussion_phrases_and_invalid_reply_limit_are_handled() {
         assert_eq!(
             roundtable_topic("Let all agents discuss OpenDive parity at 2x"),
-            Some(("OpenDive parity", Some(2), Some(SpeechSpeed::Double)))
+            Some(("OpenDive parity", Some(2), Some(SpeechSpeed::Double), true))
         );
         assert_eq!(
             roundtable_topic("Start agent debate about OpenDive parity for six rounds at 2x speed"),
-            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double)))
+            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double), false))
         );
         assert_eq!(
             roundtable_topic("Have all agents discuss OpenDive parity for seven rounds"),
-            Some(("OpenDive parity", None, None))
+            Some(("OpenDive parity", None, None, true))
         );
+    }
+
+    #[test]
+    fn explicit_all_models_and_agents_invites_configured_node_models() {
+        assert_eq!(
+            roundtable_topic("Start a live conversation between all AIs, agents, and subagents about OpenDive parity at 2x speed"),
+            Some((
+                "OpenDive parity",
+                Some(ROUNDTABLE_DEFAULT_AGENT_TURNS),
+                Some(SpeechSpeed::Double),
+                true
+            ))
+        );
+        assert_eq!(
+            roundtable_topic("Start agent debate about OpenDive parity at 2x speed"),
+            Some((
+                "OpenDive parity",
+                Some(ROUNDTABLE_DEFAULT_AGENT_TURNS),
+                Some(SpeechSpeed::Double),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn configured_model_room_waits_for_spoken_or_typed_confirmation() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 3, true);
+
+        assert!(!panel.listen_in_active());
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(desktop.spoken.borrow().iter().any(|line| line.contains("may be remote")));
+
+        desktop.disclosure_finished.set(false);
+        panel.type_line("yes");
+        panel.submit();
+        assert!(panel.listen_in_active());
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 3, true)]);
+    }
+
+    #[test]
+    fn spoken_confirmation_needs_the_specific_phrase_and_expires() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finished.set(false);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.spoken.borrow().len(), 1);
+
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "yes");
+        assert!(desktop.roundtables.borrow().is_empty());
+        panel.hear(true, "start with configured models");
+        assert_eq!(desktop.roundtables.borrow().len(), 1);
+        assert!(desktop.roundtables.borrow()[0].2);
+
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        if let Some(pending) = panel.pending_model_invite.as_mut() {
+            pending.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn spoken_consent_expires_thirty_seconds_after_playback_completion() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finish_time.set(Some(Instant::now() - Duration::from_secs(31)));
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn mcp_only_starts_without_models_and_no_cancels_before_room_creation() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.hear(true, "MCP only");
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 2, false)]);
+
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.hear(true, "no");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(!panel.listen_in_active());
+    }
+
+    #[test]
+    fn stopping_voice_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.stop_by_voice();
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn microphone_failure_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.progress(Progress::MicrophoneFailed("Input failed.".into()));
+
+        assert!(panel.pending_model_invite.is_none());
+        assert!(panel.entries.iter().any(|entry| matches!(
+            entry,
+            super::Entry::Note { text, .. } if text.contains("microphone input failed")
+        )));
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
     }
 }

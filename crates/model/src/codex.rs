@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Model, ModelError, Scale, Stop};
+use opendive_core::{Ask, Model, ModelError, Scale, Stop, TextModel};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -209,6 +209,24 @@ impl<W: Wire> Model for CodexModel<W> {
     }
 }
 
+impl<W: Wire + Send> TextModel for CodexModel<W> {
+    fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        self.stop = stop.clone();
+        let (mut client, model) = match self.running.take() {
+            Some(running) => running,
+            None => self.connect()?,
+        };
+        let reply = client.ask_text(&model, system, prompt, stop);
+        if reply.is_ok() {
+            self.running = Some((client, model));
+        }
+        reply
+    }
+}
+
 /// What Codex is signed in with.
 enum Account {
     ChatGpt,
@@ -327,6 +345,45 @@ impl<W: Wire> Client<W> {
         let reply = self.reply(&thread, stop);
         if reply.is_err() {
             // It may still be at work. Codex is let go next, so nobody waits for the answer.
+            self.sent += 1;
+            let params = json!({ "threadId": thread, "turnId": turn });
+            let _ = self.send(&json!({ "id": self.sent, "method": "turn/interrupt", "params": params }));
+        }
+        reply
+    }
+
+    /// One public conversation answer with no image or computer environment.
+    fn ask_text(&mut self, model: &str, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        let servers = self.servers_off(stop)?;
+        let started = self.request(
+            "thread/start",
+            json!({
+                "model": model,
+                "modelProvider": "openai",
+                "baseInstructions": system,
+                "ephemeral": true,
+                "environments": [],
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "config": { "mcp_servers": servers },
+            }),
+            stop,
+        )?;
+        let thread = id_in(&started, "thread")?;
+        let started = self.request(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "effort": "low",
+                "input": [
+                    { "type": "text", "text": prompt, "text_elements": [] },
+                ],
+            }),
+            stop,
+        )?;
+        let turn = id_in(&started, "turn")?;
+        let reply = self.reply(&thread, stop);
+        if reply.is_err() {
             self.sent += 1;
             let params = json!({ "threadId": thread, "turnId": turn });
             let _ = self.send(&json!({ "id": self.sent, "method": "turn/interrupt", "params": params }));

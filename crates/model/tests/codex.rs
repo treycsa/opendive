@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Size, Stop, Turn};
+use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Size, Stop, TextModel, Turn};
 use opendive_model::CodexModel;
 use opendive_model::codex::{LOCKED, Offered, Process, State, Wire, find_in, state_of};
 use opendive_model::fakes::FakeCodex;
@@ -46,6 +46,29 @@ fn the_reply_is_what_codex_wrote() {
     let codex = FakeCodex::replying("click 10 20\nwait 100");
 
     assert_eq!(ask(&mut model(&codex, None)).unwrap(), "click 10 20\nwait 100");
+}
+
+#[test]
+fn text_conversation_sends_only_public_text_with_all_codex_tools_disabled() {
+    let codex = FakeCodex::replying("A concise public answer.");
+    let mut model = model(&codex, None);
+
+    assert_eq!(
+        model
+            .answer_text("public participant rules", "Topic and public transcript", &Stop::default())
+            .unwrap(),
+        "A concise public answer."
+    );
+    let thread = &codex.asked("thread/start")[0];
+    assert_eq!(thread["baseInstructions"], "public participant rules");
+    assert_eq!(thread["environments"], json!([]));
+    assert_eq!(thread["sandbox"], "read-only");
+    assert_eq!(thread["approvalPolicy"], "never");
+    assert_eq!(thread["config"]["mcp_servers"]["files"]["enabled"], false);
+    let input = &codex.asked("turn/start")[0]["input"];
+    assert_eq!(input.as_array().unwrap().len(), 1);
+    assert_eq!(input[0]["text"], "Topic and public transcript");
+    assert!(input.to_string().find("image").is_none());
 }
 
 #[test]
