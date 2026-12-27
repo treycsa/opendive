@@ -1273,6 +1273,8 @@ fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, sto
     if thread::Builder::new()
         .name("opendive-agent-room-feed".to_owned())
         .spawn(move || {
+            let mut last_roster = None;
+            let mut roster_checked_at = Instant::now() - Duration::from_secs(1);
             while !stop.load(Ordering::Acquire) {
                 for message in roundtable.poll() {
                     if stop.load(Ordering::Acquire) {
@@ -1284,6 +1286,23 @@ fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, sto
                         identity,
                         text: message.text,
                     });
+                }
+                if roster_checked_at.elapsed() >= Duration::from_secs(1) {
+                    roster_checked_at = Instant::now();
+                    if let Ok(roster) = roundtable.roster_labels() {
+                        if roster != last_roster {
+                            let (active, connected, observed) = match &roster {
+                                Some((connected, observed)) => (true, connected.clone(), observed.clone()),
+                                None => (false, Vec::new(), Vec::new()),
+                            };
+                            signals.tell(Progress::AgentRoster {
+                                active,
+                                connected,
+                                observed,
+                            });
+                            last_roster = roster;
+                        }
+                    }
                 }
                 thread::sleep(Duration::from_millis(120));
             }

@@ -350,6 +350,41 @@ impl AgentRoundtable {
         messages
     }
 
+    /// Returns short-lived MCP presence and public speakers for the active room.
+    pub fn roster_labels(&self) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
+        let Some(session) = self.read_active()? else {
+            return Ok(None);
+        };
+        if session.expires_at_ms <= now_ms() || !self.heartbeat_is_fresh(&session) {
+            return Ok(None);
+        }
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        let mut connected = store
+            .connected_clients(&session.id)?
+            .into_iter()
+            .map(|client| format!("{} (local MCP)", client.name))
+            .chain(
+                store
+                    .connected_remote_clients(&session.id)?
+                    .into_iter()
+                    .map(|client| match client.source_node {
+                        Some(node) => format!("{node} · {} (mesh MCP)", client.name),
+                        None => format!("{} (mesh MCP)", client.name),
+                    }),
+            )
+            .collect::<Vec<_>>();
+        connected.sort();
+        connected.dedup();
+        let mut observed = self
+            .read_messages(&session)
+            .into_iter()
+            .map(|message| message.identity())
+            .collect::<Vec<_>>();
+        observed.sort();
+        observed.dedup();
+        Ok(Some((connected, observed)))
+    }
+
     fn read_active(&self) -> Result<Option<RoundtableSession>, String> {
         let path = self.root.join("active.json");
         let metadata = match fs::metadata(&path) {

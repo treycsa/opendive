@@ -52,9 +52,11 @@ its user requested; the room does not launch an unattended self-improvement loop
 
 - `roundtable.status` separates identities observed after a post from MCP stdio connections with a
   fresh heartbeat on the local node and same-version enrolled nodes that support the roster
-  capability. A connected MCP process does not prove its host model is active or responding. Fleet
-  node names on remote connections and posted messages are authenticated. MCP client names are
-  self-reported, and optional subagent speaker labels are caller-claimed.
+  capability. The desktop panel shows roster changes and speaks newly connected clients, while
+  labeling client names as self-reported presence; it also lists identities that have posted. A
+  connected MCP process does not prove its host model is active or responding. Fleet node names on
+  remote connections and posted messages are authenticated. MCP client names are self-reported, and
+  optional subagent speaker labels are caller-claimed.
 - Add participant selection and per-participant voice choices. The global 1×, 1.5×, or 2× speech
   speed applies to all spoken output today.
 - The room does not invoke or wake models. Ask each participant through its own host to join the

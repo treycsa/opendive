@@ -103,6 +103,36 @@ fn roundtable_count(value: &str) -> Option<u8> {
     }
 }
 
+fn roster_names(values: &[String]) -> String {
+    const VISIBLE: usize = 6;
+    let shown = values.iter().take(VISIBLE).cloned().collect::<Vec<_>>();
+    let rest = values.len().saturating_sub(shown.len());
+    let summary = if shown.is_empty() { "none".to_owned() } else { shown.join(", ") };
+    if rest == 0 {
+        summary
+    } else {
+        format!("{summary}, and {rest} more")
+    }
+}
+
+fn listen_in_roster_update(connected: &[String], observed: &[String]) -> String {
+    format!(
+        "Connected MCP clients (self-reported names; presence only): {}. Participants who have posted: {}.",
+        roster_names(connected),
+        roster_names(observed)
+    )
+}
+
+fn listen_in_connection_update(connected: &[String]) -> String {
+    if connected.is_empty() {
+        return "No MCP clients are connected yet. Ask each agent host to join this Listen In room.".to_owned();
+    }
+    format!(
+        "MCP clients connected: {}. This confirms the MCP server is present, not that an AI is responding.",
+        roster_names(connected)
+    )
+}
+
 pub(crate) fn voice_stop(words: &str) -> bool {
     matches!(
         spoken_command(words).as_str(),
@@ -355,6 +385,8 @@ pub struct Panel {
     listen_in_active: bool,
     /// Pauses live update audio without ending an active fleet or desktop run.
     listen_in_muted: bool,
+    /// Last roster announced during the current room, for change-only voice and transcript updates.
+    listen_in_roster: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl Panel {
@@ -427,6 +459,7 @@ impl Panel {
             fleet_checking: false,
             listen_in_active: false,
             listen_in_muted: false,
+            listen_in_roster: None,
         }
     }
 
@@ -739,10 +772,20 @@ impl Panel {
         self.listen_in_muted
     }
 
+    pub fn listen_in_roster_status(&self) -> Option<String> {
+        self.listen_in_active.then(|| {
+            self.listen_in_roster.as_ref().map_or_else(
+                || "Checking connected MCP clients…".to_owned(),
+                |(connected, observed)| listen_in_roster_update(connected, observed),
+            )
+        })
+    }
+
     pub fn toggle_listen_in(&mut self) {
         if self.listen_in_active {
             self.listen_in_active = false;
             self.listen_in_muted = false;
+            self.listen_in_roster = None;
             self.desktop.stop_roundtable();
             self.desktop.stop_speaking();
             self.entries.push(Entry::Note {
@@ -768,6 +811,7 @@ impl Panel {
         }
         self.listen_in_active = true;
         self.listen_in_muted = false;
+        self.listen_in_roster = None;
         let speed = self.desktop.voice_preferences().speech_speed;
         self.desktop.speak_at_speed(
             &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed. Microphone audio and camera frames stay local. Press M to mute, or say stop listen-in."),
@@ -1158,6 +1202,37 @@ impl Panel {
                     text: format!("{identity}: {text}"),
                     about: None,
                 });
+            }
+            Progress::AgentRoster {
+                active,
+                connected,
+                observed,
+            } => {
+                if !self.listen_in_active {
+                    return;
+                }
+                if !active {
+                    self.listen_in_active = false;
+                    self.listen_in_muted = false;
+                    self.listen_in_roster = None;
+                    self.desktop.stop_roundtable();
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in ended because its room expired or stopped on another OpenDive node.".into(),
+                        about: None,
+                    });
+                    return;
+                }
+                let next = (connected, observed);
+                if self.listen_in_roster.as_ref() == Some(&next) {
+                    return;
+                }
+                let connected_changed = self.listen_in_roster.as_ref().is_none_or(|(previous, _)| previous != &next.0);
+                self.listen_in_roster = Some(next.clone());
+                if connected_changed {
+                    let update = listen_in_connection_update(&next.0);
+                    self.speak_live_update("OpenDive", &update);
+                }
             }
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {

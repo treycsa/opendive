@@ -1116,6 +1116,7 @@ impl PanelView {
         });
 
         let (note, failed) = panel.note();
+        let roster_status = panel.listen_in_roster_status();
         let note_color = if failed {
             c.danger
         } else if panel.mode() == Mode::Drive {
@@ -1124,7 +1125,7 @@ impl PanelView {
             c.tertiary
         };
         let focused = self.command.read(cx).focus_handle(cx).is_focused(window);
-        let card = group(s)
+        let mut card = group(s)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_note(paths, window, cx)))
             .rounded(px(16.))
             .p(px(8.))
@@ -1140,6 +1141,17 @@ impl PanelView {
                     .child(bare_field(&self.command, "Command", s)),
             )
             .child(buttons);
+        if let Some(status) = roster_status {
+            card = card.child(
+                div()
+                    .id("listen-in-roster")
+                    .test_support()
+                    .px(px(4.))
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .child(controls::note(status, c.secondary, s)),
+            );
+        }
         div().flex_shrink_0().flex().flex_col().gap(px(8.)).child(card).child(
             div()
                 .px(px(6.))
