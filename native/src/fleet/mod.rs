@@ -26,6 +26,7 @@ static STARTUP: Mutex<&str> = Mutex::new("Checking desktop enrollment. Try again
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Status,
+    OpenWall { version: String },
     Invite { version: String, goal: String },
 }
 
@@ -224,6 +225,13 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
             };
             send(&mut stream, &report)?;
         }
+        Request::OpenWall { version } => {
+            if version != VERSION {
+                send(&mut stream, &State::Incompatible)?;
+                return Ok(());
+            }
+            review(&node.name, "open CCTV wall".into(), &mut stream, signals)?;
+        }
         Request::Invite { version, goal } => {
             if version != VERSION {
                 send(&mut stream, &State::Incompatible)?;
@@ -233,34 +241,38 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
                 send(&mut stream, &State::Declined)?;
                 return Ok(());
             }
-            let invite = Invitation {
-                id: RunId::random()?,
-                from: node.name.clone(),
-                goal,
-                received: Instant::now(),
-                state: Arc::new(Mutex::new(State::Review)),
-            };
-            signals.send(Signal::Panel(Message::FleetInvite(invite.clone())));
-            signals.send(Signal::Call);
-            let outcome = (|| -> anyhow::Result<()> {
-                loop {
-                    if invite.received.elapsed() >= REVIEW && invite.state() == State::Review {
-                        invite.decide(State::Expired);
-                    }
-                    let state = invite.state();
-                    send(&mut stream, &state)?;
-                    if !state.active() || invite.received.elapsed() >= LIMIT || !read::<bool>(&mut stream)? {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(())
-            })();
-            invite.disconnect(signals);
-            outcome?;
+            review(&node.name, goal, &mut stream, signals)?;
         }
     }
     Ok(())
+}
+
+fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &mut S, signals: &Signals) -> anyhow::Result<()> {
+    let invite = Invitation {
+        id: RunId::random()?,
+        from: node.to_owned(),
+        goal,
+        received: Instant::now(),
+        state: Arc::new(Mutex::new(State::Review)),
+    };
+    signals.send(Signal::Panel(Message::FleetInvite(invite.clone())));
+    signals.send(Signal::Call);
+    let outcome = (|| -> anyhow::Result<()> {
+        loop {
+            if invite.received.elapsed() >= REVIEW && invite.state() == State::Review {
+                invite.decide(State::Expired);
+            }
+            let state = invite.state();
+            send(stream, &state)?;
+            if !state.active() || invite.received.elapsed() >= LIMIT || !read::<bool>(stream)? {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    })();
+    invite.disconnect(signals);
+    outcome
 }
 
 fn valid_goal(goal: &str) -> bool {
@@ -368,8 +380,35 @@ fn task(f: &Fleet, node: &Node, goal: &str, stop: &Stop, individual: &Stop, sign
     }
 }
 
+fn open_wall_on(f: &Fleet, node: &Node, stop: &Stop, individual: &Stop, signals: &Signals) -> anyhow::Result<State> {
+    let mut stream = f.connect(node)?;
+    send(&mut stream, &Request::OpenWall { version: VERSION.into() })?;
+    let began = Instant::now();
+    let mut last = None;
+    loop {
+        let state: State = read(&mut stream)?;
+        if !state.active() {
+            return Ok(state);
+        }
+        if last != Some(state) {
+            last = Some(state);
+            signals.send(Signal::Panel(Message::Progress(Progress::LocalNote(format!(
+                "{} · CCTV wall · {}",
+                node.name,
+                state.label()
+            )))));
+        }
+        let keep = !stop.asked() && !individual.asked() && began.elapsed() < LIMIT;
+        send(&mut stream, &keep)?;
+        if !keep {
+            return Ok(State::StopRequested);
+        }
+    }
+}
+
 enum Action<'a> {
     Wall,
+    RemoteWall(String),
     Status,
     Invite(&'a str, &'a str),
 }
@@ -377,6 +416,21 @@ enum Action<'a> {
 fn parse(line: &str) -> Option<Action<'_>> {
     let line = line.trim();
     let lower = line.to_ascii_lowercase();
+    let normalized = lower.trim_end_matches(['.', '!', '?']).trim();
+    for prefix in [
+        "open cctv wall on ",
+        "open the cctv wall on ",
+        "open cctv walls on ",
+        "open the cctv walls on ",
+    ] {
+        if let Some(selector) = normalized.strip_prefix(prefix) {
+            let selector = match selector.trim() {
+                "all desktops" | "all nodes" | "the fleet" => "all".to_owned(),
+                selector => selector.to_owned(),
+            };
+            return Some(Action::RemoteWall(selector.trim().to_owned()));
+        }
+    }
     match lower.trim_end_matches(['.', '!', '?']).trim() {
         "fleet status" | "mesh status" | "check the fleet" | "check my fleet" | "check cctv" | "cctv status" | "check the cameras"
         | "camera status" => return Some(Action::Status),
@@ -439,6 +493,47 @@ pub(crate) fn command(line: &str, mode: Mode, stop: &Stop, signals: &Signals) ->
                 }
                 crate::cctv::open_wall()?;
                 "Opened the local CCTV wall.".to_string()
+            }
+            Action::RemoteWall(selector) => {
+                let f = fleet()?;
+                let nodes = select(f, &selector)?;
+                let names = nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>().join(", ");
+                if mode == Mode::DryRun {
+                    note(format!("Would request local approval to open the CCTV wall on {names}."));
+                    return Ok(Ending::Shown);
+                }
+                let targets: Vec<_> = nodes
+                    .iter()
+                    .map(|node| Target {
+                        name: node.name.clone(),
+                        stop: Stop::default(),
+                    })
+                    .collect();
+                signals.send(Signal::Panel(Message::FleetTargets(targets.clone())));
+                let results = thread::scope(|scope| {
+                    nodes
+                        .into_iter()
+                        .zip(&targets)
+                        .map(|(node, target)| {
+                            scope.spawn(move || {
+                                let state = open_wall_on(f, node, stop, &target.stop, signals).unwrap_or(State::Failed);
+                                note(format!("{} · {}", node.name, state.label()));
+                                state
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|run| run.join().unwrap_or(State::Failed))
+                        .collect::<Vec<_>>()
+                });
+                if stop.asked() {
+                    return Ok(Ending::Stopped);
+                }
+                let opened = results.iter().filter(|state| **state == State::Done).count();
+                format!(
+                    "The CCTV wall opened on {opened} of {} desktops after local approval.",
+                    results.len()
+                )
             }
             Action::Status => overview().join("\n"),
             Action::Invite(selector, goal) => {
@@ -508,6 +603,12 @@ mod tests {
         ));
         assert!(matches!(parse("CCTV status."), Some(Action::Status)));
         assert!(matches!(parse("Open the CCTV wall!"), Some(Action::Wall)));
+        assert!(matches!(parse("Open CCTV wall on all desktops."), Some(Action::RemoteWall(selector)) if selector == "all"));
+        assert!(matches!(parse("Open the CCTV wall on office!"), Some(Action::RemoteWall(selector)) if selector == "office"));
+        assert!(matches!(
+            parse("Open CCTV walls on studio and office"),
+            Some(Action::RemoteWall(selector)) if selector == "studio and office"
+        ));
     }
 
     #[test]
