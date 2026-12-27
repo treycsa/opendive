@@ -84,8 +84,15 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
     }
     let lower = words.to_ascii_lowercase();
     [
+        "have all agents debate about ",
+        "let all agents debate about ",
+        "have all ais and subagents debate about ",
+        "let all ais and subagents debate about ",
+        "start a live agent debate about ",
         "start agent debate about ",
         "start debate about ",
+        "start agent listen in about ",
+        "start live roundtable about ",
         "start roundtable about ",
         "start listen in about ",
     ]
@@ -112,6 +119,19 @@ fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed
             .trim();
         (!topic.is_empty()).then_some((topic, roundtable_count(count), speed))
     })
+}
+
+fn listen_in_command(words: &str) -> bool {
+    matches!(
+        spoken_command(words).as_str(),
+        "listen in"
+            | "start listen in"
+            | "start agent listen in"
+            | "listen to all agents"
+            | "listen in on all agents"
+            | "start listen in on all agents"
+            | "start live listen in"
+    )
 }
 
 fn roundtable_count(value: &str) -> Option<u8> {
@@ -1447,13 +1467,13 @@ impl Panel {
             }
             return;
         }
-        match spoken_command(words).as_str() {
-            "listen in" | "start listen in" | "start agent listen in" => {
-                if !self.listen_in_active {
-                    self.toggle_listen_in();
-                }
-                return;
+        if listen_in_command(words) {
+            if !self.listen_in_active {
+                self.toggle_listen_in();
             }
+            return;
+        }
+        match spoken_command(words).as_str() {
             "stop listen in" | "end listen in" | "stop agent listen in" => {
                 if self.listen_in_active {
                     self.toggle_listen_in();
@@ -2404,6 +2424,37 @@ impl Panel {
     pub fn leave_model_settings(&mut self) {
         if self.page() == Some(Page::Model) {
             self.leave_model(Done { changed: false });
+        }
+    }
+}
+
+#[cfg(test)]
+mod listen_in_command_tests {
+    use super::{SpeechSpeed, listen_in_command, roundtable_topic};
+
+    #[test]
+    fn direct_listen_in_phrases_start_the_shared_agent_room() {
+        for phrase in [
+            "listen in",
+            "start agent listen in",
+            "listen to all agents",
+            "listen in on all agents",
+            "start live listen in",
+        ] {
+            assert!(listen_in_command(phrase), "not recognized: {phrase}");
+        }
+        assert!(!listen_in_command("stop listen in"));
+    }
+
+    #[test]
+    fn natural_all_agent_debate_phrases_keep_the_topic_and_two_times_speed() {
+        for prefix in ["Have all agents debate about ", "Let all AIs and subagents debate about "] {
+            let phrase = format!("{prefix}how to reduce OpenDive voice latency at 2x speed");
+            assert_eq!(
+                roundtable_topic(&phrase),
+                Some(("how to reduce OpenDive voice latency", Some(2), Some(SpeechSpeed::Double))),
+                "not recognized: {phrase}"
+            );
         }
     }
 }
