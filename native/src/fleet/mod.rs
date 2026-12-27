@@ -1439,7 +1439,7 @@ mod tests {
         panel.receive(Message::CameraInvite(invite.clone()));
         panel.receive(Message::Progress(Progress::Heard("yes".into())));
         assert_eq!(invite.state(), State::Review);
-        panel.receive(Message::Progress(Progress::Heard("allow camera".into())));
+        panel.receive(Message::Progress(Progress::Heard("allow camera once".into())));
         assert_eq!(invite.state(), State::Running);
         assert_eq!(panel.camera().map(|session| session.id), Some(invite.id));
         panel.receive(Message::Progress(Progress::Heard("stop camera".into())));
@@ -1475,7 +1475,7 @@ mod tests {
         panel.receive(Message::Progress(Progress::Heard("yes".into())));
         assert_eq!(invite.state(), State::Review);
 
-        panel.receive(Message::Progress(Progress::Heard("allow camera".into())));
+        panel.receive(Message::Progress(Progress::Heard("allow camera once".into())));
         assert_eq!(invite.state(), State::Running);
         assert!(panel.camera().is_some());
         assert!(desktop.sent("stopListening").is_empty());
@@ -1507,7 +1507,7 @@ mod tests {
             "rj-macbook-air".into(),
         );
         panel.receive(Message::CameraInvite(approved.clone()));
-        panel.receive(Message::Progress(Progress::Heard("always allow camera".into())));
+        panel.receive(Message::Progress(Progress::Heard("allow camera".into())));
         assert_eq!(approved.state(), State::Running);
         assert_eq!(&*desktop.camera_auto_approvals.borrow(), &["controller-node-id"]);
 
