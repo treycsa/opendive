@@ -299,6 +299,22 @@ pub trait Desktop {
     fn save_voice_preferences(&self, _settings: VoicePreferences) -> Result<(), String> {
         Ok(())
     }
+    /// Whether this enrolled mesh controller has a locally saved camera-preview approval.
+    fn camera_auto_approved(&self, _controller_id: &str) -> bool {
+        false
+    }
+    /// Number of saved camera-preview controller approvals on this computer.
+    fn camera_auto_approval_count(&self) -> usize {
+        0
+    }
+    /// Remembers one enrolled controller for future camera previews on this computer.
+    fn remember_camera_controller(&self, _controller_id: &str) -> Result<(), String> {
+        Err("Saved camera approvals are unavailable on this desktop.".to_owned())
+    }
+    /// Removes every saved camera-preview approval on this computer.
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        Err("Saved camera approvals are unavailable on this desktop.".to_owned())
+    }
     /// Saves a setup, or says why it was not saved.
     fn save_settings(&self, change: Change) -> Result<(), String>;
     /// Deletes the saved setup, key and all.

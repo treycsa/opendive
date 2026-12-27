@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -21,8 +22,7 @@ use opendive_core::{
     Stop, Written,
 };
 use opendive_model::{
-    ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex,
-    ollama, update,
+    ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
 };
 use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
@@ -36,6 +36,9 @@ use crate::log;
 /// What the app is known as to the system, and the folder its settings, its key and the voice file
 /// are kept under. Versions before this one used it too, so those carry over.
 pub const IDENTIFIER: &str = "com.opendive.app";
+
+const MAX_CAMERA_APPROVALS: usize = 12;
+const MAX_CAMERA_APPROVALS_BYTES: u64 = 8 * 1024;
 
 /// How finely the panel's copy of the picture is kept, from 1 to 100.
 const PREVIEW_QUALITY: u8 = 72;
@@ -193,6 +196,90 @@ impl Folders {
         self.config.join("settings.json")
     }
 
+    fn camera_approvals(&self) -> PathBuf {
+        self.config.join("camera-approvals.json")
+    }
+
+    fn saved_camera_approvals(&self) -> Vec<String> {
+        let file = self.camera_approvals();
+        let Ok(metadata) = fs::metadata(&file) else {
+            return Vec::new();
+        };
+        if metadata.len() > MAX_CAMERA_APPROVALS_BYTES {
+            return Vec::new();
+        }
+        let saved = fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .unwrap_or_default();
+        let mut approvals = Vec::new();
+        for id in saved {
+            if valid_camera_controller_id(&id) && !approvals.iter().any(|saved| saved == &id) {
+                approvals.push(id);
+                if approvals.len() == MAX_CAMERA_APPROVALS {
+                    break;
+                }
+            }
+        }
+        approvals
+    }
+
+    pub fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        valid_camera_controller_id(controller_id) && self.saved_camera_approvals().iter().any(|saved| saved == controller_id)
+    }
+
+    pub fn camera_auto_approval_count(&self) -> usize {
+        self.saved_camera_approvals().len()
+    }
+
+    pub fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        if !valid_camera_controller_id(controller_id) {
+            return Err("The camera controller identity is invalid.".to_owned());
+        }
+        let mut approvals = self.saved_camera_approvals();
+        if approvals.iter().any(|saved| saved == controller_id) {
+            return Ok(());
+        }
+        if approvals.len() >= MAX_CAMERA_APPROVALS {
+            return Err("The saved camera-approval list is full. Forget old approvals first.".to_owned());
+        }
+        approvals.push(controller_id.to_owned());
+        let path = self.camera_approvals();
+        fs::create_dir_all(&self.config).map_err(|_| "The camera approval folder could not be created.".to_owned())?;
+        let bytes =
+            serde_json::to_vec_pretty(&approvals).map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            let mut file = options
+                .open(&path)
+                .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|_| "The camera approval could not be protected on this computer.".to_owned())?;
+            file.set_len(0)
+                .and_then(|()| file.write_all(&bytes))
+                .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        }
+        #[cfg(not(unix))]
+        options
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        Ok(())
+    }
+
+    pub fn clear_camera_approvals(&self) -> Result<(), String> {
+        match fs::remove_file(self.camera_approvals()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Saved camera approvals could not be removed from this computer.".to_owned()),
+        }
+    }
+
     fn microphone(&self) -> PathBuf {
         self.config.join("microphone")
     }
@@ -235,6 +322,13 @@ impl Folders {
             .and_then(|bytes| std::fs::write(&file, bytes))
             .map_err(|error| format!("Voice activity settings could not be saved: {error}"))
     }
+}
+
+fn valid_camera_controller_id(controller_id: &str) -> bool {
+    !controller_id.is_empty()
+        && controller_id.len() <= 256
+        && controller_id.trim() == controller_id
+        && !controller_id.chars().any(char::is_control)
 }
 
 /// The local model to prewarm, only when the saved local setup names a model Ollama lists here.
@@ -356,6 +450,52 @@ mod warmup_tests {
         assert_eq!(local_model_to_warm(Provider::Ollama, Some("qwen-cloud"), &installed), None);
         assert_eq!(local_model_to_warm(Provider::ChatGpt, Some("qwen3.5:9b"), &installed), None);
         assert_eq!(local_model_to_warm(Provider::Ollama, None, &installed), None);
+    }
+}
+
+#[cfg(test)]
+mod camera_approval_tests {
+    use super::Folders;
+
+    fn folders(name: &str) -> Folders {
+        let config = std::env::temp_dir().join(format!("opendive-camera-approval-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        Folders {
+            local: config.join("local"),
+            config,
+        }
+    }
+
+    #[test]
+    fn saved_camera_approval_is_exactly_scoped_and_can_be_removed() {
+        let folders = folders("scope");
+        folders.remember_camera_controller("controller-node-id").unwrap();
+
+        assert!(folders.camera_auto_approved("controller-node-id"));
+        assert!(!folders.camera_auto_approved("another-controller"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(folders.camera_approvals()).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+
+        folders.clear_camera_approvals().unwrap();
+        assert!(!folders.camera_auto_approved("controller-node-id"));
+        let _ = std::fs::remove_dir_all(folders.config);
+    }
+
+    #[test]
+    fn camera_approval_list_rejects_bad_ids_and_stays_bounded() {
+        let folders = folders("limit");
+        assert!(folders.remember_camera_controller("bad\nnode").is_err());
+        for number in 0..12 {
+            folders.remember_camera_controller(&format!("controller-{number}")).unwrap();
+        }
+        assert!(folders.remember_camera_controller("controller-13").is_err());
+        let _ = std::fs::remove_dir_all(folders.config);
     }
 }
 
@@ -665,6 +805,22 @@ impl Desktop for SystemDesktop {
         self.desk.folders.save_voice_preferences(settings)?;
         self.remote_audio_allowed.store(settings.allow_remote_audio, Ordering::Release);
         Ok(())
+    }
+
+    fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        self.desk.folders.camera_auto_approved(controller_id)
+    }
+
+    fn camera_auto_approval_count(&self) -> usize {
+        self.desk.folders.camera_auto_approval_count()
+    }
+
+    fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        self.desk.folders.remember_camera_controller(controller_id)
+    }
+
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        self.desk.folders.clear_camera_approvals()
     }
 
     fn save_settings(&self, change: Change) -> Result<(), String> {

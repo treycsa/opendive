@@ -220,6 +220,8 @@ pub struct CameraInvite {
     pub id: RunId,
     /// The enrolled desktop that requested the preview.
     pub from: String,
+    /// The authenticated controller's stable Tailscale identity, never displayed as a label.
+    pub(crate) from_id: String,
     /// The only recipient, the requester's local OpenDive preview.
     pub recipient: String,
     received: Instant,
@@ -244,11 +246,12 @@ impl PartialEq for CameraInvite {
 }
 
 impl CameraInvite {
-    pub(super) fn new(id: RunId, from: String, source: String) -> Self {
+    pub(super) fn new(id: RunId, from: String, from_id: String, source: String) -> Self {
         let session = CameraSession::new(id, source, from.clone());
         Self {
             id,
             from,
+            from_id,
             recipient: session.recipient.clone(),
             received: Instant::now(),
             state: Arc::new(Mutex::new(State::Review)),
@@ -305,7 +308,12 @@ pub(super) fn serve(
     stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     signals: &crate::system::Signals,
 ) -> anyhow::Result<()> {
-    let invite = CameraInvite::new(session_id, controller.name.clone(), source.name.clone());
+    let invite = CameraInvite::new(
+        session_id,
+        controller.name.clone(),
+        controller.id.as_str().to_owned(),
+        source.name.clone(),
+    );
     anyhow::ensure!(
         register_session(&invite.session, &controller.name),
         "camera session id is already active"
@@ -660,7 +668,12 @@ mod tests {
 
     #[test]
     fn camera_invite_requires_one_local_decision_and_has_one_named_recipient() {
-        let invite = CameraInvite::new(RunId::from_bytes([7; 16]), "windows-controller".into(), "rj-mac".into());
+        let invite = CameraInvite::new(
+            RunId::from_bytes([7; 16]),
+            "windows-controller".into(),
+            "windows-controller-id".into(),
+            "rj-mac".into(),
+        );
         assert_eq!(invite.state(), State::Review);
         assert_eq!(invite.session.source, "rj-mac");
         assert_eq!(invite.recipient, "windows-controller");
@@ -671,7 +684,12 @@ mod tests {
 
     #[test]
     fn local_stop_is_shared_with_the_capture_worker() {
-        let invite = CameraInvite::new(RunId::from_bytes([8; 16]), "controller".into(), "camera-node".into());
+        let invite = CameraInvite::new(
+            RunId::from_bytes([8; 16]),
+            "controller".into(),
+            "controller-id".into(),
+            "camera-node".into(),
+        );
         let worker = invite.session.clone();
         invite.session.request_stop();
         assert!(worker.stop_requested());

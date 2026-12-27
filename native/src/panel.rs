@@ -192,6 +192,8 @@ pub struct SettingsView {
     pub shortcut: ShortcutSetting,
     pub voice_preferences: VoicePreferences,
     pub voice_preferences_problem: String,
+    /// Saved source-local camera preview approvals.
+    pub camera_auto_approval_count: usize,
     pub push_to_talk: PushToTalkSetting,
     pub cursor_speed: CursorSpeedSetting,
     /// Local Chrome companion pairing state, when available on this desktop.
@@ -716,16 +718,31 @@ impl Panel {
                     invite.decide(false);
                     return;
                 }
+                let auto_approved = self.desktop.camera_auto_approved(&invite.from_id);
                 self.entries.push(Entry::Asked(format!(
                     "{} asks to preview {}. Frames go only to {}.",
                     invite.from, invite.session.source, invite.recipient
                 )));
                 self.pending_camera = Some(invite);
-                if self.voice == Voice::Off {
-                    self.start_camera_command_listening();
+                if auto_approved {
+                    let controller = self
+                        .pending_camera
+                        .as_ref()
+                        .map_or("the saved controller", |invite| invite.from.as_str());
+                    self.entries.push(Entry::Note {
+                        text: format!("Camera request from {controller} was approved by this computer's saved setting."),
+                        about: None,
+                    });
+                    if self.voice == Voice::Off {
+                        self.start_camera_command_listening(false);
+                    }
+                    self.accept_camera();
+                } else if self.voice == Voice::Off {
+                    self.start_camera_command_listening(true);
                 } else {
-                    self.desktop
-                        .speak("A camera preview request is waiting. Say allow camera or decline camera.");
+                    self.desktop.speak(
+                        "A camera preview request is waiting. Say allow camera once, always allow camera to remember this controller, or decline camera.",
+                    );
                 }
             }
             Message::CameraStarted(session) => {
@@ -1099,11 +1116,18 @@ impl Panel {
         if self.stopping {
             return;
         }
+        if spoken_command(words) == "forget camera approvals" {
+            self.forget_camera_approvals();
+            return;
+        }
         if self.pending_camera.is_some() {
             match spoken_command(words).as_str() {
                 "allow camera" | "approve camera" | "start camera preview" => self.accept_camera(),
+                "always allow camera" | "remember camera controller" => self.always_allow_camera(),
                 "decline camera" | "reject camera" | "stop camera" | "cancel camera" | "stop" | "cancel" => self.decline_camera(),
-                _ => self.desktop.speak("Say allow camera or decline camera for the named preview."),
+                _ => self
+                    .desktop
+                    .speak("Say allow camera once, always allow camera for this controller, or decline camera for the named preview."),
             }
             return;
         }
@@ -1367,20 +1391,76 @@ impl Panel {
     }
 
     pub fn accept_camera(&mut self) {
+        let _ = self.accept_pending_camera();
+    }
+
+    fn accept_pending_camera(&mut self) -> Option<crate::fleet::CameraSession> {
         if !self.pages.is_empty() {
+            return None;
+        }
+        let invite = self.pending_camera.take()?;
+        if !invite.decide(true) {
+            self.error = "The camera request is no longer active.".into();
+            self.end_camera_command_listening();
+            return None;
+        }
+        let session = invite.session.clone();
+        self.camera = Some(session.clone());
+        self.error.clear();
+        self.desktop.speak(
+            "Camera sharing is starting. Approve the system camera permission. Say stop camera to end sharing; your audio stays on this Mac.",
+        );
+        Some(session)
+    }
+
+    pub fn always_allow_camera(&mut self) {
+        let Some(invite) = self.pending_camera.as_ref() else {
+            return;
+        };
+        let controller_id = invite.from_id.clone();
+        let controller_name = invite.from.clone();
+        let invite_id = invite.id;
+        let Some(session) = self.accept_pending_camera() else {
+            return;
+        };
+        if session.id != invite_id {
             return;
         }
-        if let Some(invite) = self.pending_camera.take() {
-            if !invite.decide(true) {
-                self.error = "The camera request is no longer active.".into();
-                self.end_camera_command_listening();
-                return;
+        match self.desktop.remember_camera_controller(&controller_id) {
+            Ok(()) => {
+                self.entries.push(Entry::Note {
+                    text: format!("Saved camera auto-approval for {controller_name}. Say “forget camera approvals” to revoke it."),
+                    about: None,
+                });
+                self.accept_camera();
             }
-            self.camera = Some(invite.session.clone());
-            self.error.clear();
-            self.desktop.speak(
-                "Camera sharing is starting. Approve the system camera permission. Say stop camera to end sharing; your audio stays on this Mac.",
-            );
+            Err(problem) => {
+                self.error = message_of(&problem);
+                self.desktop.speak(
+                    "This camera preview is running for this request, but automatic approval was not saved. Say stop camera to end it.",
+                );
+            }
+        }
+    }
+
+    pub fn forget_camera_approvals(&mut self) {
+        self.stop_camera();
+        match self.desktop.clear_camera_approvals() {
+            Ok(()) => {
+                self.error.clear();
+                if let Some(settings) = self.settings_mut() {
+                    settings.camera_auto_approval_count = 0;
+                }
+                self.entries.push(Entry::Note {
+                    text: "Saved camera auto-approvals were cleared.".into(),
+                    about: None,
+                });
+                self.desktop.speak("Saved camera approvals cleared.");
+            }
+            Err(problem) => {
+                self.error = message_of(&problem);
+                self.desktop.speak("Saved camera approvals could not be cleared.");
+            }
         }
     }
 
@@ -1406,7 +1486,7 @@ impl Panel {
         self.end_camera_command_listening();
     }
 
-    fn start_camera_command_listening(&mut self) {
+    fn start_camera_command_listening(&mut self, announce_request: bool) {
         if self.voice != Voice::Off {
             return;
         }
@@ -1415,9 +1495,11 @@ impl Panel {
         self.voice = Voice::Listening;
         self.levels.clear();
         self.desktop.listen();
-        self.desktop.speak(
-            "I am listening only for this camera session on this Mac. Say allow camera or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
-        );
+        if announce_request {
+            self.desktop.speak(
+                "I am listening only for this camera session on this Mac. Say allow camera once, always allow camera for this controller, or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
+            );
+        }
     }
 
     fn end_camera_command_listening(&mut self) {
@@ -1480,6 +1562,11 @@ impl Panel {
         if !self.can_send() {
             return;
         }
+        if spoken_command(&self.line) == "forget camera approvals" {
+            self.line.clear();
+            self.forget_camera_approvals();
+            return;
+        }
         if self.pending_invite.is_some() {
             match spoken_command(&self.line).as_str() {
                 "accept fleet goal" | "run fleet goal" => {
@@ -1500,11 +1587,19 @@ impl Panel {
                     self.line.clear();
                     self.accept_camera();
                 }
+                "always allow camera" | "remember camera controller" => {
+                    self.line.clear();
+                    self.always_allow_camera();
+                }
+                "forget camera approvals" => {
+                    self.line.clear();
+                    self.forget_camera_approvals();
+                }
                 "decline camera" | "reject camera" | "stop camera" => {
                     self.line.clear();
                     self.decline_camera();
                 }
-                _ => self.error = "Choose Allow camera or Decline camera before sending another task.".into(),
+                _ => self.error = "Choose Allow camera, Always allow camera, or Decline camera before sending another task.".into(),
             }
             return;
         }
@@ -1886,6 +1981,7 @@ impl Panel {
                 voice_language: VoiceLanguageSetting::new(Rc::clone(&self.desktop)),
                 voice_preferences: self.desktop.voice_preferences(),
                 voice_preferences_problem: String::new(),
+                camera_auto_approval_count: self.desktop.camera_auto_approval_count(),
                 push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
                 chrome_companion: self.desktop.chrome_companion_status(),
                 chrome_companion_reset_pending: false,
