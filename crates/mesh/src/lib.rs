@@ -26,6 +26,16 @@ use zeroize::Zeroize;
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
 pub const DEFAULT_PAIRING_LIFETIME: Duration = Duration::from_secs(120);
 /// Time allowed to finish a controller-signed grant after the one-time pairing offer is approved.
+///
+/// The two sides anchor this window differently, and the signed grant carries no deadline, so
+/// the companion cannot derive the controller's deadline from the grant: the controller anchors
+/// its acceptance window at the local `Instant` of [`PairingManager::approve`], while the
+/// companion anchors its grant-review window at the local `Instant` of
+/// [`CompanionPairingSession::receive_controller_grant`]. Slow grant delivery therefore lets the
+/// companion sign an acknowledgement inside its own window that the controller is already
+/// guaranteed to reject on first arrival. That rejection is fail-closed; the companion then exits
+/// `AcknowledgementSent` via a controller-signed [`PairingTerminalNotice`] or its explicit local
+/// abandon transition, never by silently expiring.
 pub const DEFAULT_PAIRING_COMPLETION_WINDOW: Duration = Duration::from_secs(600);
 pub const DEFAULT_PAIRING_ATTEMPTS: u8 = 5;
 pub const DEFAULT_MAX_PENDING_OFFERS: usize = 16;
@@ -212,6 +222,27 @@ impl IdentityKeyPair {
             signature: key_pair.sign(&message).as_ref().to_vec(),
         };
         PairingCompletionReceipt::new(grant.pairing_id(), controller_proof)
+    }
+
+    /// Signs a terminal notice for a grant this identity issued as controller. Callers must only
+    /// issue `Expired` after their own acceptance window passed without accepting the companion
+    /// acknowledgement, and `Revoked` only after revoking the paired node.
+    pub fn sign_pairing_terminal(
+        &self,
+        grant: &CapabilityGrant,
+        kind: PairingTerminalKind,
+    ) -> Result<PairingTerminalNotice, PairingError> {
+        if grant.transcript.identity_key(PairingRole::Controller) != self.public_key {
+            return Err(PairingError::InvalidTerminalNotice);
+        }
+        grant.verify_controller()?;
+        let message = terminal_signing_bytes(grant, kind);
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&self.seed).map_err(|_| PairingError::InvalidIdentityKey)?;
+        let controller_proof = PairingSignature {
+            role: PairingRole::Controller,
+            signature: key_pair.sign(&message).as_ref().to_vec(),
+        };
+        PairingTerminalNotice::new(grant.pairing_id(), kind, controller_proof)
     }
 }
 
@@ -535,6 +566,100 @@ fn completion_signing_bytes(grant: &CapabilityGrant, acknowledgement: &PairingSi
     bytes.extend_from_slice(&grant.controller_signature.signature);
     bytes.extend_from_slice(&acknowledgement.signature);
     Ok(bytes)
+}
+
+/// Why a pairing attempt ended on the controller side, as attested by a [`PairingTerminalNotice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingTerminalKind {
+    /// The controller's acceptance window passed without it accepting the acknowledgement.
+    Expired,
+    /// The controller revoked the paired node.
+    Revoked,
+}
+
+impl PairingTerminalKind {
+    fn wire_byte(self) -> u8 {
+        match self {
+            Self::Expired => 1,
+            Self::Revoked => 2,
+        }
+    }
+}
+
+/// The controller's signed terminal statement for one pairing attempt: the attempt expired
+/// unaccepted, or the paired node was revoked. This is the ONLY remote message that may clear a
+/// companion session out of `AcknowledgementSent`; the unsigned wire `Decline` message never
+/// does. The signature binds the pairing ID, both node IDs, and the terminal kind, and is
+/// verified against the controller key in the companion's retained grant transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingTerminalNotice {
+    pairing_id: PairingId,
+    kind: PairingTerminalKind,
+    controller_proof: PairingSignature,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingTerminalNoticeWire {
+    pairing_id: PairingId,
+    kind: PairingTerminalKind,
+    controller_proof: PairingSignature,
+}
+
+impl PairingTerminalNotice {
+    pub fn new(
+        pairing_id: PairingId,
+        kind: PairingTerminalKind,
+        controller_proof: PairingSignature,
+    ) -> Result<Self, PairingError> {
+        if controller_proof.role() != PairingRole::Controller || controller_proof.signature.len() != 64 {
+            return Err(PairingError::InvalidTerminalNotice);
+        }
+        Ok(Self {
+            pairing_id,
+            kind,
+            controller_proof,
+        })
+    }
+
+    pub fn pairing_id(&self) -> PairingId {
+        self.pairing_id
+    }
+
+    pub fn kind(&self) -> PairingTerminalKind {
+        self.kind
+    }
+
+    /// Verifies that the controller named by this exact grant signed the terminal kind for this
+    /// pairing. The grant itself is re-verified first, so a notice cannot ride on a forged grant.
+    pub fn verify_for(&self, grant: &CapabilityGrant) -> Result<(), PairingError> {
+        if self.pairing_id != grant.pairing_id() || self.controller_proof.role() != PairingRole::Controller {
+            return Err(PairingError::InvalidTerminalNotice);
+        }
+        grant.verify_controller().map_err(|_| PairingError::InvalidTerminalNotice)?;
+        let message = terminal_signing_bytes(grant, self.kind);
+        UnparsedPublicKey::new(&ED25519, grant.transcript.controller_key.as_bytes())
+            .verify(&message, &self.controller_proof.signature)
+            .map_err(|_| PairingError::InvalidTerminalNotice)
+    }
+}
+
+impl<'de> Deserialize<'de> for PairingTerminalNotice {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PairingTerminalNoticeWire::deserialize(deserializer)?;
+        Self::new(wire.pairing_id, wire.kind, wire.controller_proof).map_err(serde::de::Error::custom)
+    }
+}
+
+fn terminal_signing_bytes(grant: &CapabilityGrant, kind: PairingTerminalKind) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(b"OpenDive pairing terminal notice\0v1");
+    bytes.extend_from_slice(grant.pairing_id().as_bytes());
+    bytes.extend_from_slice(grant.controller_node_id().as_bytes());
+    bytes.extend_from_slice(grant.companion_node_id().as_bytes());
+    bytes.push(kind.wire_byte());
+    bytes
 }
 
 fn verify_grant_signature(
@@ -1807,6 +1932,9 @@ impl CompanionPairingSession {
         {
             return Err(PairingError::InvalidGrant);
         }
+        // Companion-side anchor of the completion window: this local grant-receipt instant. The
+        // controller anchors its own acceptance window earlier, at its `approve` instant, and
+        // the signed grant carries no deadline — see DEFAULT_PAIRING_COMPLETION_WINDOW.
         let completion_expires_at = now
             .checked_add(DEFAULT_PAIRING_COMPLETION_WINDOW)
             .ok_or(PairingError::PairingLifetimeOutOfRange)?;
@@ -1846,7 +1974,55 @@ impl CompanionPairingSession {
         Ok(())
     }
 
+    /// Clears `AcknowledgementSent` on the controller's signed terminal notice — the only remote
+    /// message allowed to do so. The notice is verified against the controller key in the
+    /// retained grant's transcript and must name this exact grant's pairing. The unsigned wire
+    /// `Decline` message is never accepted here and can never clear this state. On success the
+    /// retained grant and acknowledgement are dropped and the session is terminally `Expired`
+    /// for both kinds: locally the attempt is over either way, and any later re-pairing is a new
+    /// session. Returns the verified terminal kind so the caller can tell expiry from revocation.
+    pub fn accept_controller_terminal(
+        &mut self,
+        notice: &PairingTerminalNotice,
+    ) -> Result<PairingTerminalKind, PairingError> {
+        if self.state != CompanionPairingState::AcknowledgementSent {
+            return Err(PairingError::InvalidTerminalNotice);
+        }
+        let grant = self.grant.as_ref().ok_or(PairingError::InvalidTerminalNotice)?;
+        notice.verify_for(grant)?;
+        let kind = notice.kind();
+        self.transcript = None;
+        self.grant = None;
+        self.acknowledgement = None;
+        self.completion_expires_at = None;
+        self.state = CompanionPairingState::Expired;
+        Ok(kind)
+    }
+
+    /// Explicitly abandons this session locally from `AcknowledgementSent`, clearing the retained
+    /// grant and acknowledgement and terminating the session as `Declined`.
+    ///
+    /// This makes NO claim about controller state: the controller may already have accepted the
+    /// acknowledgement and may still consider this node paired, and this call does not reach it.
+    /// Pairing authorization lives controller-side — to actually end a pairing the owner must
+    /// also revoke (or let expire) on the controller. This transition exists so the companion
+    /// owner is never trapped in `AcknowledgementSent` when no controller terminal notice or
+    /// completion receipt ever arrives.
+    pub fn abandon_acknowledgement_locally(&mut self) -> Result<(), PairingError> {
+        if self.state != CompanionPairingState::AcknowledgementSent {
+            return Err(PairingError::CompanionSessionClosed);
+        }
+        self.transcript = None;
+        self.grant = None;
+        self.acknowledgement = None;
+        self.completion_expires_at = None;
+        self.state = CompanionPairingState::Declined;
+        Ok(())
+    }
+
     /// Declines the pairing or grant review and permanently closes this in-memory session.
+    /// Not reachable from `AcknowledgementSent` (this session has already signed): from that
+    /// state use [`Self::accept_controller_terminal`] or [`Self::abandon_acknowledgement_locally`].
     pub fn decline(&mut self, now: Instant) -> Result<(), PairingError> {
         self.ensure_live(now)?;
         self.transcript = None;
@@ -2069,6 +2245,8 @@ pub enum PairingError {
     InvalidGrant,
     #[error("the controller completion receipt does not match the approved grant and companion acknowledgement")]
     InvalidCompletionReceipt,
+    #[error("the controller terminal notice does not match the approved grant")]
+    InvalidTerminalNotice,
     #[error("the capability grant was already issued for this offer")]
     GrantAlreadyIssued,
     #[error("the companion has not acknowledged the capability grant")]
@@ -2326,6 +2504,9 @@ impl PairingManager {
             capabilities: granted_capabilities,
             controller_signature,
         };
+        // Controller-side anchor of the completion window: this local grant-issuance instant.
+        // The companion anchors its review window later, at its grant-receipt instant, and the
+        // signed grant carries no deadline — see DEFAULT_PAIRING_COMPLETION_WINDOW.
         let completion_expires_at = now
             .checked_add(DEFAULT_PAIRING_COMPLETION_WINDOW)
             .ok_or(PairingError::PairingLifetimeOutOfRange)?;
@@ -2394,6 +2575,22 @@ impl PairingManager {
             },
         );
         Ok((paired, receipt))
+    }
+
+    /// Signs a terminal notice for a grant this controller issued, so a companion stuck in
+    /// `AcknowledgementSent` can clear its recovery state against authenticated evidence instead
+    /// of waiting forever. Issue [`PairingTerminalKind::Expired`] only after this controller's
+    /// acceptance window (anchored at [`Self::approve`]) passed without accepting the
+    /// acknowledgement, and [`PairingTerminalKind::Revoked`] only after [`Self::revoke`]. The
+    /// caller supplies the exact grant it issued; this manager does not retain grants after an
+    /// offer expires or completes, so the future listener must keep the grant (or rebuild this
+    /// notice at expiry/revocation time) to be able to sign it later.
+    pub fn sign_terminal_notice(
+        &self,
+        grant: &CapabilityGrant,
+        kind: PairingTerminalKind,
+    ) -> Result<PairingTerminalNotice, PairingError> {
+        self.identity.sign_pairing_terminal(grant, kind)
     }
 
     pub fn deny(&mut self, offer_id: PairingId, now: Instant) -> Result<(), PairingError> {
@@ -3266,5 +3463,133 @@ mod companion_pairing_session_tests {
             .confirm_controller_completion(&receipt)
             .expect("late receipt still completes the already-approved pairing");
         assert_eq!(setup.session.state(), CompanionPairingState::Paired);
+    }
+
+    #[test]
+    fn ack_after_controller_deadline_is_rejected_then_signed_terminal_clears_the_session() {
+        // Window anchors differ (see DEFAULT_PAIRING_COMPLETION_WINDOW): the controller anchors
+        // at approve (now, below), the companion at grant receipt (now + 100s). The ack is signed
+        // at now + 200s — inside the companion window (ends now + 700s) — but first arrives at
+        // the controller after its deadline (now + 600s).
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(120));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup
+            .session
+            .receive_controller_grant(grant.clone(), now + Duration::from_secs(100))
+            .expect("verified grant for review");
+        let acknowledgement = setup
+            .session
+            .approve_grant(now + Duration::from_secs(200))
+            .expect("ack signed inside the companion-anchored window");
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+
+        let after_controller_deadline = now + DEFAULT_PAIRING_COMPLETION_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            setup.manager.acknowledge_grant_with_receipt(setup.offer.id, acknowledgement.clone(), after_controller_deadline),
+            Err(PairingError::Expired),
+            "first arrival after the controller-anchored deadline is rejected"
+        );
+        // The companion is not silently expired: it keeps the exact ack retryable.
+        assert_eq!(
+            setup.session.refresh_state(after_controller_deadline),
+            CompanionPairingState::AcknowledgementSent
+        );
+        assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
+
+        // An unsigned wire Decline, even round-tripped, changes nothing: no session API consumes
+        // it, and the state and retryable ack survive it.
+        let decline = crate::pairing_wire::PairingWireMessage::Decline {
+            pairing_id: setup.offer.id,
+        };
+        let encoded = serde_json::to_string(&decline).expect("serialize unsigned decline");
+        let decoded: crate::pairing_wire::PairingWireMessage =
+            serde_json::from_str(&encoded).expect("deserialize unsigned decline");
+        assert_eq!(decoded.pairing_id(), setup.offer.id);
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+        assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
+
+        // The controller's signed terminal notice is the remote exit.
+        let notice = setup
+            .manager
+            .sign_terminal_notice(&grant, PairingTerminalKind::Expired)
+            .expect("controller signs terminal expiry for its own grant");
+        assert_eq!(
+            setup.session.accept_controller_terminal(&notice),
+            Ok(PairingTerminalKind::Expired)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
+        assert_eq!(setup.session.acknowledgement_for_retry(), None);
+    }
+
+    #[test]
+    fn terminal_notice_is_bound_to_kind_grant_and_controller_key() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup.session.receive_controller_grant(grant.clone(), now).expect("verified grant");
+        let _acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
+
+        let notice = setup
+            .manager
+            .sign_terminal_notice(&grant, PairingTerminalKind::Revoked)
+            .expect("controller signs revocation for its own grant");
+        notice.verify_for(&grant).expect("notice verifies against the exact grant");
+
+        // Re-labelling the kind without re-signing fails: the kind is inside the signing bytes.
+        let relabelled = PairingTerminalNotice::new(
+            notice.pairing_id(),
+            PairingTerminalKind::Expired,
+            notice.controller_proof.clone(),
+        )
+        .expect("structurally valid notice");
+        assert_eq!(relabelled.verify_for(&grant), Err(PairingError::InvalidTerminalNotice));
+        assert_eq!(
+            setup.session.accept_controller_terminal(&relabelled),
+            Err(PairingError::InvalidTerminalNotice)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+
+        // A non-controller key cannot sign a terminal notice for this grant at all.
+        assert!(matches!(
+            identity(59).sign_pairing_terminal(&grant, PairingTerminalKind::Expired),
+            Err(PairingError::InvalidTerminalNotice)
+        ));
+
+        assert_eq!(
+            setup.session.accept_controller_terminal(&notice),
+            Ok(PairingTerminalKind::Revoked)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
+        assert_eq!(setup.session.acknowledgement_for_retry(), None);
+    }
+
+    #[test]
+    fn local_abandon_exits_acknowledgement_sent_without_changing_controller_state() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(30));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, now);
+        setup.session.receive_controller_grant(grant, now).expect("verified grant");
+        let acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
+        assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+
+        setup.session.abandon_acknowledgement_locally().expect("explicit local abandon");
+        assert_eq!(setup.session.state(), CompanionPairingState::Declined);
+        assert_eq!(setup.session.acknowledgement_for_retry(), None);
+
+        // The abandon made no claim about the controller: it can still accept the exact ack and
+        // complete the pairing on its side, and the abandoned session rejects that late receipt.
+        let (_paired, receipt) = setup
+            .manager
+            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, now)
+            .expect("controller state is untouched by the companion's local abandon");
+        assert_eq!(
+            setup.session.confirm_controller_completion(&receipt),
+            Err(PairingError::InvalidCompletionReceipt)
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Declined);
     }
 }
