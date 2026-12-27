@@ -2249,7 +2249,7 @@ impl PairingManager {
     }
 
     /// Locally approves exact capabilities and returns a controller-signed grant. The peer is not
-    /// added to the paired set until [`Self::acknowledge_grant`] verifies the companion signature.
+    /// added to the paired set until [`Self::acknowledge_grant_with_receipt`] verifies the companion signature.
     pub fn approve(
         &mut self,
         offer_id: PairingId,
