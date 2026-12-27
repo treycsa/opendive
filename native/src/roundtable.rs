@@ -141,6 +141,29 @@ impl AgentRoundtable {
             .is_some_and(|session| session.id == session_id && session.expires_at_ms > now_ms() && self.heartbeat_is_fresh(&session))
     }
 
+    pub fn local_mcp_clients(&self, session_id: &str) -> Result<Vec<opendive_roundtable_store::McpClientSummary>, String> {
+        if !self.is_active(session_id) {
+            return Err("The OpenDive Listen In room is no longer active.".to_owned());
+        }
+        opendive_roundtable_store::RoomStore::new(&self.root).connected_client_summaries(session_id)
+    }
+
+    pub fn update_remote_mcp_clients(
+        &self,
+        session_id: &str,
+        authenticated_node: &str,
+        clients: &[opendive_roundtable_store::McpClientSummary],
+    ) -> Result<(), String> {
+        if !self.is_active(session_id) {
+            return Err("The OpenDive Listen In room is no longer active.".to_owned());
+        }
+        opendive_roundtable_store::RoomStore::new(&self.root).replace_remote_presence(session_id, authenticated_node, clients)
+    }
+
+    pub fn clear_remote_mcp_clients(&self, session_id: &str, authenticated_node: &str) {
+        opendive_roundtable_store::RoomStore::new(&self.root).remove_remote_presence(session_id, authenticated_node);
+    }
+
     pub fn active_session_id(&self) -> Option<String> {
         let state = locked(&self.state);
         state.active_id.clone()

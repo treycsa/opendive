@@ -6777,6 +6777,7 @@ name = "opendive-roundtable-store"
 version = "0.1.45"
 dependencies = [
  "opendive-core",
+ "serde",
  "serde_json",
 ]
 

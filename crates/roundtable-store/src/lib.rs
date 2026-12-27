@@ -1,6 +1,7 @@
 //! Shared, bounded storage for the desktop and local MCP room writers.
 
-use std::fs::{self, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,13 +12,21 @@ use opendive_core::roundtable::{
     ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage,
     RoundtableSession,
 };
+use serde::{Deserialize, Serialize};
 
 const MAX_SESSION_BYTES: u64 = 16 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
 const MAX_PAGE_BYTES: usize = 12 * 1024;
 const MAX_IDENTITY_CHARS: usize = 80;
+const MAX_PRESENCE_BYTES: u64 = 2 * 1024;
+const MAX_REMOTE_PRESENCE_BYTES: u64 = 12 * 1024;
+const MAX_CONNECTED_CLIENTS: usize = 64;
+const MAX_REMOTE_CLIENTS: usize = 24;
+const MAX_REMOTE_NODES: usize = 12;
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+const PRESENCE_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_PRESENCE_TIMEOUT: Duration = Duration::from_secs(6);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -29,6 +38,34 @@ pub struct RoomStore {
 pub struct MessagePage {
     pub messages: Vec<RoundtableMessage>,
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedClient {
+    pub name: String,
+    pub connections: usize,
+    pub last_seen_at_ms: u64,
+    pub source_node: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpClientSummary {
+    pub name: String,
+    pub connections: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresenceLease {
+    client_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemotePresenceSnapshot {
+    node_name: String,
+    clients: Vec<McpClientSummary>,
 }
 
 impl RoomStore {
@@ -133,6 +170,276 @@ impl RoomStore {
             .map(|message| message.id.clone())
             .or_else(|| after_id.map(str::to_owned));
         Ok(MessagePage { messages: page, cursor })
+    }
+
+    /// Refreshes a short-lived lease for one connected MCP process in the active room.
+    /// The client name is self-reported and is not an authenticated agent identity.
+    pub fn heartbeat_presence(&self, session_id: &str, connection_id: &str, client_name: &str) -> Result<(), String> {
+        let session = self.require_session(session_id)?;
+        if !valid_id(connection_id) {
+            return Err("The MCP connection id is invalid.".to_owned());
+        }
+        let client_name = bounded_identity(client_name, "Unknown MCP client")?;
+        let folder = presence_folder(&self.root, session_id);
+        fs::create_dir_all(&folder).map_err(|_| "The local agent room presence could not be opened.".to_owned())?;
+        protect_directory(&self.root);
+        protect_directory(&self.root.join("sessions"));
+        protect_directory(&self.root.join("sessions").join(session_id));
+        protect_directory(&folder);
+        let lock = RoomLock::acquire(&folder)?;
+        prune_presence(&folder);
+
+        let path = presence_path(&self.root, session_id, connection_id);
+        if !path.exists() {
+            if fresh_presence_count(&folder) >= MAX_CONNECTED_CLIENTS {
+                return Err("This OpenDive room reached its connected MCP client limit.".to_owned());
+            }
+            let bytes = serde_json::to_vec(&PresenceLease {
+                client_name: client_name.clone(),
+            })
+            .map_err(|_| "The MCP connection lease could not be encoded.".to_owned())?;
+            if bytes.len() as u64 > MAX_PRESENCE_BYTES {
+                return Err("The MCP connection lease exceeds its size limit.".to_owned());
+            }
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&path)
+                .map_err(|_| "The MCP connection lease could not be stored.".to_owned())?;
+            file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|_| {
+                let _ = fs::remove_file(&path);
+                "The MCP connection lease could not be stored.".to_owned()
+            })?;
+        } else {
+            let metadata = fs::metadata(&path).map_err(|_| "The MCP connection lease could not be read.".to_owned())?;
+            if metadata.len() > MAX_PRESENCE_BYTES {
+                let _ = fs::remove_file(&path);
+                return Err("The MCP connection lease exceeds its size limit.".to_owned());
+            }
+            let bytes = fs::read(&path).map_err(|_| "The MCP connection lease could not be read.".to_owned())?;
+            let existing: PresenceLease =
+                serde_json::from_slice(&bytes).map_err(|_| "The MCP connection lease uses an unsupported format.".to_owned())?;
+            if existing.client_name != client_name {
+                return Err("The MCP connection lease identity changed unexpectedly.".to_owned());
+            }
+        }
+
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|_| "The MCP connection lease could not be refreshed.".to_owned())?;
+        file.set_times(FileTimes::new().set_modified(SystemTime::now()))
+            .map_err(|_| "The MCP connection lease could not be refreshed.".to_owned())?;
+        drop(lock);
+        if self.require_session(session_id)? != session {
+            let _ = fs::remove_file(path);
+            return Err("The OpenDive agent room changed while MCP presence was refreshed.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Returns bounded, fresh MCP process leases for an active room, grouped by self-reported name.
+    pub fn connected_clients(&self, session_id: &str) -> Result<Vec<ConnectedClient>, String> {
+        self.require_session(session_id)?;
+        let folder = presence_folder(&self.root, session_id);
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err("The connected MCP clients could not be listed.".to_owned()),
+        };
+        let mut connected = BTreeMap::<String, (usize, u64)>::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&path) else { continue };
+            if metadata.len() > MAX_PRESENCE_BYTES || !presence_is_fresh(&metadata) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(lease) = serde_json::from_slice::<PresenceLease>(&bytes) else {
+                continue;
+            };
+            if bounded_identity(&lease.client_name, "").is_err() {
+                continue;
+            }
+            let last_seen_at_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |duration| duration.as_millis().min(u64::MAX.into()) as u64);
+            let entry = connected.entry(lease.client_name).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.max(last_seen_at_ms);
+        }
+        Ok(connected
+            .into_iter()
+            .take(MAX_CONNECTED_CLIENTS)
+            .map(|(name, (connections, last_seen_at_ms))| ConnectedClient {
+                name,
+                connections,
+                last_seen_at_ms,
+                source_node: None,
+            })
+            .collect())
+    }
+
+    /// Returns bounded summaries suitable for a grant-authenticated Fleet roster reply.
+    pub fn connected_client_summaries(&self, session_id: &str) -> Result<Vec<McpClientSummary>, String> {
+        Ok(self
+            .connected_clients(session_id)?
+            .into_iter()
+            .map(|client| McpClientSummary {
+                name: client.name,
+                connections: client.connections,
+            })
+            .take(MAX_REMOTE_CLIENTS)
+            .collect())
+    }
+
+    /// Replaces one node's roster snapshot after the caller authenticates that Fleet peer.
+    pub fn replace_remote_presence(&self, session_id: &str, authenticated_node: &str, clients: &[McpClientSummary]) -> Result<(), String> {
+        let session = self.require_session(session_id)?;
+        let node_name = bounded_identity(authenticated_node, "")?;
+        if node_name.is_empty() || !node_name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err("The authenticated Fleet node name is invalid.".to_owned());
+        }
+        if clients.len() > MAX_REMOTE_CLIENTS
+            || clients.iter().any(|client| {
+                client.name.trim().is_empty()
+                    || bounded_identity(&client.name, "").is_err()
+                    || client.connections == 0
+                    || client.connections > MAX_CONNECTED_CLIENTS
+            })
+            || clients.iter().map(|client| client.connections).sum::<usize>() > MAX_CONNECTED_CLIENTS
+        {
+            return Err("The remote MCP connection roster exceeds its limits.".to_owned());
+        }
+        let snapshot = RemotePresenceSnapshot {
+            node_name: node_name.clone(),
+            clients: clients.to_vec(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|_| "The remote MCP connection roster could not be encoded.".to_owned())?;
+        if bytes.len() as u64 > MAX_REMOTE_PRESENCE_BYTES {
+            return Err("The remote MCP connection roster exceeds its size limit.".to_owned());
+        }
+        let folder = remote_presence_folder(&self.root, session_id);
+        fs::create_dir_all(&folder).map_err(|_| "The remote MCP connection roster could not be stored.".to_owned())?;
+        protect_directory(&self.root);
+        protect_directory(&self.root.join("sessions"));
+        protect_directory(&self.root.join("sessions").join(session_id));
+        protect_directory(&folder);
+        let _lock = RoomLock::acquire(&folder)?;
+        prune_remote_presence(&folder);
+        let path = folder.join(format!("{node_name}.json"));
+        if !path.exists() && remote_presence_count(&folder) >= MAX_REMOTE_NODES {
+            return Err("This OpenDive room reached its enrolled node roster limit.".to_owned());
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|_| "The remote MCP connection roster could not be stored.".to_owned())?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "The remote MCP connection roster could not be stored.".to_owned())?;
+        let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
+        drop(file);
+        if self.require_session(session_id)? != session {
+            let _ = fs::remove_file(path);
+            return Err("The OpenDive agent room changed while the remote roster was updated.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Reads unexpired snapshots. Node names in the returned rows came from the authenticated Fleet transport.
+    pub fn connected_remote_clients(&self, session_id: &str) -> Result<Vec<ConnectedClient>, String> {
+        self.require_session(session_id)?;
+        let folder = remote_presence_folder(&self.root, session_id);
+        match fs::metadata(&folder) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err("Remote connected MCP clients could not be listed.".to_owned()),
+        }
+        let _lock = RoomLock::acquire(&folder)?;
+        prune_remote_presence(&folder);
+        let entries = fs::read_dir(&folder).map_err(|_| "Remote connected MCP clients could not be listed.".to_owned())?;
+        let mut clients = Vec::new();
+        for entry in entries.flatten().take(MAX_REMOTE_NODES) {
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&path) else { continue };
+            if metadata.len() > MAX_REMOTE_PRESENCE_BYTES
+                || !metadata
+                    .modified()
+                    .ok()
+                    .is_some_and(|modified| SystemTime::now().duration_since(modified).unwrap_or_default() <= REMOTE_PRESENCE_TIMEOUT)
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(snapshot) = serde_json::from_slice::<RemotePresenceSnapshot>(&bytes) else {
+                continue;
+            };
+            if path.file_stem().and_then(|value| value.to_str()) != Some(snapshot.node_name.as_str())
+                || snapshot.clients.len() > MAX_REMOTE_CLIENTS
+                || snapshot.node_name.is_empty()
+                || !snapshot.node_name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || snapshot.clients.iter().any(|client| {
+                    client.name.trim().is_empty()
+                        || bounded_identity(&client.name, "").is_err()
+                        || client.connections == 0
+                        || client.connections > MAX_CONNECTED_CLIENTS
+                })
+                || snapshot.clients.iter().map(|client| client.connections).sum::<usize>() > MAX_CONNECTED_CLIENTS
+            {
+                continue;
+            }
+            let last_seen_at_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |duration| duration.as_millis().min(u64::MAX.into()) as u64);
+            clients.extend(snapshot.clients.into_iter().map(|client| ConnectedClient {
+                name: client.name,
+                connections: client.connections,
+                last_seen_at_ms,
+                source_node: Some(snapshot.node_name.clone()),
+            }));
+        }
+        clients.sort_by(|left, right| left.source_node.cmp(&right.source_node).then_with(|| left.name.cmp(&right.name)));
+        Ok(clients)
+    }
+
+    /// Clears one previously authenticated node's snapshot after the Fleet lease ends.
+    pub fn remove_remote_presence(&self, session_id: &str, authenticated_node: &str) {
+        if valid_id(session_id)
+            && !authenticated_node.is_empty()
+            && authenticated_node.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            let path = remote_presence_folder(&self.root, session_id).join(format!("{authenticated_node}.json"));
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Removes a process lease when its MCP stdio connection closes.
+    pub fn remove_presence(&self, session_id: &str, connection_id: &str) {
+        if valid_id(session_id) && valid_id(connection_id) {
+            let _ = fs::remove_file(presence_path(&self.root, session_id, connection_id));
+        }
     }
 
     /// Imports a message through an authenticated transport, replacing any supplied node label
@@ -241,6 +548,93 @@ impl RoomStore {
             .is_some_and(|age| age <= HEARTBEAT_TIMEOUT);
         Ok(fresh.then_some(session))
     }
+}
+
+fn presence_folder(root: &Path, session_id: &str) -> PathBuf {
+    root.join("sessions").join(session_id).join("participants")
+}
+
+fn presence_path(root: &Path, session_id: &str, connection_id: &str) -> PathBuf {
+    presence_folder(root, session_id).join(format!("{connection_id}.json"))
+}
+
+fn remote_presence_folder(root: &Path, session_id: &str) -> PathBuf {
+    root.join("sessions").join(session_id).join("remote_presence")
+}
+
+fn prune_remote_presence(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let valid = fs::metadata(&path).is_ok_and(|metadata| {
+            metadata.len() <= MAX_REMOTE_PRESENCE_BYTES
+                && metadata
+                    .modified()
+                    .ok()
+                    .is_some_and(|modified| SystemTime::now().duration_since(modified).unwrap_or_default() <= REMOTE_PRESENCE_TIMEOUT)
+        }) && fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RemotePresenceSnapshot>(&bytes).ok())
+            .is_some_and(|snapshot| {
+                path.file_stem().and_then(|value| value.to_str()) == Some(snapshot.node_name.as_str())
+                    && !snapshot.node_name.is_empty()
+                    && snapshot.node_name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    && snapshot.clients.len() <= MAX_REMOTE_CLIENTS
+                    && snapshot.clients.iter().all(|client| {
+                        !client.name.trim().is_empty()
+                            && bounded_identity(&client.name, "").is_ok()
+                            && client.connections > 0
+                            && client.connections <= MAX_CONNECTED_CLIENTS
+                    })
+                    && snapshot.clients.iter().map(|client| client.connections).sum::<usize>() <= MAX_CONNECTED_CLIENTS
+            });
+        if !valid {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn remote_presence_count(folder: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(folder) else { return 0 };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .count()
+}
+
+fn presence_is_fresh(metadata: &fs::Metadata) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .is_some_and(|modified| SystemTime::now().duration_since(modified).unwrap_or_default() <= PRESENCE_TIMEOUT)
+}
+
+fn prune_presence(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let fresh = fs::metadata(&path).is_ok_and(|metadata| metadata.len() <= MAX_PRESENCE_BYTES && presence_is_fresh(&metadata));
+        if !fresh {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn fresh_presence_count(folder: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(folder) else { return 0 };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter(|path| fs::metadata(path).is_ok_and(|metadata| metadata.len() <= MAX_PRESENCE_BYTES && presence_is_fresh(&metadata)))
+        .count()
 }
 
 fn same_participant(message: &RoundtableMessage, client: &str, speaker: Option<&str>) -> bool {
@@ -472,6 +866,143 @@ mod tests {
     }
 
     #[test]
+    fn connected_clients_group_same_name_processes_and_remove_closed_leases() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+
+        store
+            .heartbeat_presence(&session.id, "00000000000000000000000000000001", "Codex")
+            .unwrap();
+        store
+            .heartbeat_presence(&session.id, "00000000000000000000000000000002", "Codex")
+            .unwrap();
+        store
+            .heartbeat_presence(&session.id, "00000000000000000000000000000003", "Muse Code")
+            .unwrap();
+
+        let clients = store.connected_clients(&session.id).unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].name, "Codex");
+        assert_eq!(clients[0].connections, 2);
+        assert!(clients[0].last_seen_at_ms <= now_ms());
+        assert_eq!(clients[1].name, "Muse Code");
+        assert_eq!(clients[1].connections, 1);
+
+        store.remove_presence(&session.id, "00000000000000000000000000000001");
+        assert_eq!(store.connected_clients(&session.id).unwrap()[0].connections, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connected_clients_ignore_crashed_process_leases_after_the_ttl() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let connection_id = "00000000000000000000000000000001";
+        store.heartbeat_presence(&session.id, connection_id, "Claude Code").unwrap();
+
+        let path = presence_path(&root, &session.id, connection_id);
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - PRESENCE_TIMEOUT - Duration::from_secs(1)))
+            .unwrap();
+
+        assert!(store.connected_clients(&session.id).unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connected_client_leases_are_only_accepted_for_the_active_room() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms().saturating_sub(1));
+        let store = RoomStore::new(&root);
+
+        assert!(
+            store
+                .heartbeat_presence(&session.id, "00000000000000000000000000000001", "Codex")
+                .is_err()
+        );
+        assert!(store.connected_clients(&session.id).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_presence_is_attributed_to_the_authenticated_fleet_node_and_expires() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let remote_clients = vec![McpClientSummary {
+            name: "Muse Code".to_owned(),
+            connections: 2,
+        }];
+
+        store.replace_remote_presence(&session.id, "rjs-air", &remote_clients).unwrap();
+        let connected = store.connected_remote_clients(&session.id).unwrap();
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].name, "Muse Code");
+        assert_eq!(connected[0].connections, 2);
+        assert_eq!(connected[0].source_node.as_deref(), Some("rjs-air"));
+
+        let path = remote_presence_folder(&root, &session.id).join("rjs-air.json");
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - REMOTE_PRESENCE_TIMEOUT - Duration::from_secs(1)))
+            .unwrap();
+        assert!(store.connected_remote_clients(&session.id).unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_presence_prunes_stale_nodes_before_applying_the_fleet_limit() {
+        let root = temp_root();
+        let session = active_room(&root, 4, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        store
+            .replace_remote_presence(
+                &session.id,
+                "rjs-air",
+                &[McpClientSummary {
+                    name: "Muse Code".to_owned(),
+                    connections: 1,
+                }],
+            )
+            .unwrap();
+        let folder = remote_presence_folder(&root, &session.id);
+        for index in 0..MAX_REMOTE_NODES + 1 {
+            let node_name = format!("stale-{index}");
+            let path = folder.join(format!("{node_name}.json"));
+            fs::write(
+                &path,
+                serde_json::to_vec(&RemotePresenceSnapshot {
+                    node_name,
+                    clients: vec![McpClientSummary {
+                        name: "Old MCP client".to_owned(),
+                        connections: 1,
+                    }],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(SystemTime::now() - REMOTE_PRESENCE_TIMEOUT - Duration::from_secs(1)))
+                .unwrap();
+        }
+
+        let connected = store.connected_remote_clients(&session.id).unwrap();
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].source_node.as_deref(), Some("rjs-air"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn expired_room_rejects_posts() {
         let root = temp_root();
         let session = active_room(&root, 2, now_ms().saturating_sub(1));
@@ -524,9 +1055,16 @@ mod tests {
         let root = temp_root();
         let session = active_room(&root, 12, now_ms() + 60_000);
         let store = RoomStore::new(&root);
-        for _ in 0..8 {
+        for index in 0..8 {
+            let speaker = format!("Subagent {index}");
             store
-                .post(&session.id, "Muse Code", None, None, &"🙂".repeat(ROUNDTABLE_MAX_TEXT_CHARS))
+                .post(
+                    &session.id,
+                    "Muse Code",
+                    None,
+                    Some(&speaker),
+                    &"🙂".repeat(ROUNDTABLE_MAX_TEXT_CHARS),
+                )
                 .unwrap();
         }
 

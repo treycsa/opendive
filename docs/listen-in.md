@@ -50,14 +50,17 @@ its user requested; the room does not launch an unattended self-improvement loop
 
 ## Current limits and next work
 
-- `roundtable.status` lists identities after their first public post; it does not reveal which
-  clients are connected but silent. The Fleet node prefix is authenticated. The MCP client name is
-  self-reported, and the optional subagent speaker label is caller-claimed.
+- `roundtable.status` separates identities observed after a post from MCP stdio connections with a
+  fresh heartbeat on the local node and same-version enrolled nodes that support the roster
+  capability. A connected MCP process does not prove its host model is active or responding. Fleet
+  node names on remote connections and posted messages are authenticated. MCP client names are
+  self-reported, and optional subagent speaker labels are caller-claimed.
 - Add participant selection and per-participant voice choices. The global 1×, 1.5×, or 2× speech
   speed applies to all spoken output today.
 - The room does not invoke or wake models. Ask each participant through its own host to join the
   topic; participating hosts follow public replies until their per-client cap. A CCTV feed remains a
-  visual source, never an agent.
+  visual source, never an agent. The remote roster uses a separately negotiated Fleet capability and
+  leaves the current message bridge protocol unchanged.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 
