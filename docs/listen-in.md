@@ -25,10 +25,10 @@ The current update sources are deliberately narrow:
   feature.
 - Messages and progress describe work and public answers; they do not disclose hidden model
   reasoning.
-- The room is stored under the local OpenDive data folder, expires after 20 minutes, accepts up to
-  24 messages, and is deleted when Listen In stops. A five-second app heartbeat makes a room left
-  behind by a crash or forced quit inactive; OpenDive clears leftover files the next time Listen In
-  starts. A pending local post is allowed to finish before its room files are removed.
+- The room is stored under the local OpenDive data folder, expires after 20 minutes, and accepts up
+  to 24 messages. Listen In stop closes it immediately and removes its files after an in-flight
+  local post finishes. A five-second app heartbeat makes a room left behind by a crash or forced
+  quit inactive; OpenDive clears leftover files the next time Listen In starts.
   Posting does not send text to a model provider.
 
 This enables local MCP clients to exchange visible messages while Listen In is active. The MCP

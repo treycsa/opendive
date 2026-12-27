@@ -153,6 +153,14 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
         "The agent message could not be published to the local room.".to_owned()
     })?;
 
+    if let Ok(current) = active_session_at(root) {
+        if !current.is_some_and(|current| current.id == session.id) {
+            drop(_lock);
+            let _ = fs::remove_dir_all(root.join("sessions").join(&session.id));
+            return Err("The OpenDive agent room closed before the message was delivered.".to_owned());
+        }
+    }
+
     Ok(json!({
         "session_id": message.session_id,
         "message_id": message.id,
