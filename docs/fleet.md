@@ -9,8 +9,8 @@ Each enrolled desktop can request a task on any other member. A person at the re
 | Fleet status | Checks the other desktops in parallel and shows versions, AgentBus availability and feed age where available. Settings → Fleet & CCTV has a Refresh button. |
 | CCTV status | Runs the same checks, including the local hub. |
 | Open CCTV wall | Opens the existing browser viewer on the hub computer. |
-| Open CCTV wall on office | Requests local approval, then opens the viewer on that enrolled desktop. |
-| Open CCTV wall on all desktops | Requests approval separately on each enrolled desktop and reports each result. |
+| Open CCTV wall on office | Checks for a local CCTV hub first, then requests local approval and opens that viewer. A desktop without its own hub reports that immediately and does not show an approval prompt. |
+| Open CCTV wall on all desktops | Checks each enrolled desktop independently and reports which ones have a local hub, then opens each available viewer after that desktop's approval. |
 | Ask the fleet to take a note for tomorrow | Requests the same goal on every enrolled peer, excluding the sender. |
 | Fleet studio and office to take a note for tomorrow | Requests the goal on two named peers. The typed form is `Fleet studio, office: take a note for tomorrow`. |
 | Run fleet goal / Decline fleet goal | Responds to the waiting request on this desktop with hands-free listening enabled. |
@@ -18,7 +18,7 @@ Each enrolled desktop can request a task on any other member. A person at the re
 
 Dry-run on the sender previews the list without sending. A name that does not match cancels the whole selection. Direct input commands, nested fleet requests and goals over 1,024 UTF-8 bytes are rejected. A review expires after 90 seconds. An interrupted connection or a 15-minute session limit requests a stop on the target. There is no automatic retry. Check that desktop if the final result could not be delivered.
 
-Remote CCTV wall requests use the same authenticated connection and ask each target owner before opening that computer's local browser viewer. The controller receives per-node completion state. This opens the viewer only; it does not send camera frames to the controller or a model.
+Remote CCTV wall requests use the same authenticated connection. A target must already have a local CCTV hub with at least one feed; only then does OpenDive ask that desktop's owner for approval. Approval opens the viewer on that target and the controller receives per-node completion state. A target without a hub returns `no local CCTV hub` without asking for approval. The central Windows hub at `127.0.0.1:8899` is loopback-only, so a Mac cannot open the Windows viewer through its own `127.0.0.1`. This opens a viewer only; it does not send camera frames to the controller or a model.
 
 Fleet status reads a bounded list from the hub's existing `http://127.0.0.1:8899/status.json`. Feed labels, freshness and age are visible to enrolled peers. Fresh means that the hub reports a frame within ten seconds. The local viewer button opens `http://127.0.0.1:8899/`. A desktop feed does not indicate an active webcam. No camera stream, input channel, screen, audio or model response is sent over this protocol. A target's own configured model may still receive its screen when a goal is accepted.
 
