@@ -740,7 +740,7 @@ impl Desktop for SystemDesktop {
         self.on_a_thread(
             move |_| Message::MeshCandidates {
                 request_id,
-                result: crate::mesh_discovery::discover(),
+                result: crate::mesh_discovery::discover_with_addresses(),
             },
             move |_| Message::MeshCandidates {
                 request_id,

@@ -1508,19 +1508,19 @@ impl PanelView {
             }
             Some(Ok(candidates)) => {
                 for candidate in candidates {
-                    let operating_system = match candidate.operating_system {
+                    let operating_system = match candidate.candidate.operating_system {
                         opendive_mesh::OperatingSystem::Windows => "Windows",
                         opendive_mesh::OperatingSystem::Macos => "macOS",
                         opendive_mesh::OperatingSystem::Linux => "Linux",
                         opendive_mesh::OperatingSystem::Unknown => "Unknown OS",
                     };
-                    let reachability = match candidate.reachability {
+                    let reachability = match candidate.candidate.reachability {
                         opendive_mesh::Reachability::Online => "Tailscale reports online",
                         opendive_mesh::Reachability::Offline => "Tailscale reports offline",
                         opendive_mesh::Reachability::Unknown => "Tailscale reachability unknown",
                     };
                     card = card.child(controls::row(
-                        format!("{} · {operating_system}", candidate.host_label),
+                        format!("{} · {operating_system}", candidate.candidate.host_label),
                         Some(format!("{reachability} · Not paired").into()),
                         s,
                     ));

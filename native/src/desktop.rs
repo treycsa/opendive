@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::agentbus::AgentBusStatus;
 pub use crate::chrome_companion::ChromeCompanionStatus;
+pub use crate::mesh_discovery::DiscoveredPeer as MeshCandidate;
 pub use opendive_core::{Display, Ending, Mode, NoiseFilter, PhrasePause, PhraseSettings, Point, Size, SpeechThreshold, Spot, Step};
 pub use opendive_core::Sound;
-pub use opendive_mesh::Candidate as MeshCandidate;
 pub use opendive_model::codex::{Offered, State as CodexState};
 pub use opendive_model::ollama::State as OllamaState;
 pub use opendive_model::{Provider, Spent, VisionMode};
@@ -220,7 +220,8 @@ pub enum Message {
     Codex(CodexState),
     /// The answer to [`Desktop::ask_ollama`].
     Ollama(OllamaState),
-    /// Tailscale peer candidates. These are discovery metadata and are not paired or authorized.
+    /// Tailscale peer candidates with filtered but untrusted route hints.
+    /// None are paired or authorized.
     MeshCandidates {
         request_id: u64,
         result: Result<Vec<MeshCandidate>, String>,
@@ -298,7 +299,8 @@ pub trait Desktop {
     fn get_update(&self) -> Result<(), String>;
     /// Displays currently connected to the computer.
     fn displays(&self) -> Result<Vec<Display>, String>;
-    /// Reads potential desktop peers from local Tailscale status. Candidates are never paired here.
+    /// Reads candidate metadata and filtered route hints from local Tailscale status.
+    /// This never pairs or authorizes a peer.
     fn discover_mesh_candidates(&self, request_id: u64);
     /// Reads only the local AgentBus gateway's health fields. It does not claim or submit tasks.
     fn discover_agent_bus_status(&self, request_id: u64);
