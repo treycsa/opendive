@@ -8,6 +8,7 @@
 - Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
 - Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
 - Allow one to six public replies per MCP participant in Listen In, two by default, and expose the remaining turns through MCP.
+- Show heartbeat-backed MCP connections on the local desktop and capability-matched enrolled peers, separately from agents that have posted.
 - Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
 
 ## 0.1.43 - 2026-12-27
