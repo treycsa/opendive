@@ -33,7 +33,7 @@ pub use command::{Button, Command, Key, ParseError, Place, Written};
 pub use controls::{Control, Controls};
 pub use desktop::{DesktopError, Input, Screen};
 pub use error::Error;
-pub use executor::{Executor, Mode, Step};
+pub use executor::{Executor, Mode, ModeChangeOrigin, ModeEscalationRefused, Step, authorize_mode_change};
 pub use frame::Frame;
 pub use gate::{Danger, Front, Risk, Target};
 pub use geometry::{Bounds, Display, FrameMap, OutsideFrame, Point, Scale, Size, Spot};

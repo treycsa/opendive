@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add `--print-config` to the `opendive-mcp` binary: it prints the Claude Code, Codex, and Cursor client entries for the binary and exits without starting the server or touching the desktop.
+- Add a mode-escalation guard in `opendive-core`: an agent-originated mode change cannot escalate dry-run into drive; only the local user can enable the acting mode.
+
 ## 0.1.40 - 2026-12-26
 
 - Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.

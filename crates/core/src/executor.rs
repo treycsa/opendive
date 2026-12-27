@@ -31,6 +31,67 @@ pub enum Mode {
     Drive,
 }
 
+impl Mode {
+    /// Whether this mode performs real mouse and keyboard input.
+    pub fn acts(self) -> bool {
+        matches!(self, Mode::Drive)
+    }
+
+    /// The mode's name as it appears in configuration and messages.
+    fn label(self) -> &'static str {
+        match self {
+            Mode::DryRun => "dry-run",
+            Mode::Drive => "drive",
+        }
+    }
+}
+
+/// Who asked for a mode change: the person at this computer, or an agent driving
+/// it through an external interface such as MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeChangeOrigin {
+    /// The local user, through OpenDive's own UI. The user can always change the mode.
+    LocalUser,
+    /// An agent or other external caller. It may keep the current mode or
+    /// de-escalate to a non-acting mode, but it can never escalate a non-acting
+    /// mode into the acting mode.
+    Agent,
+}
+
+/// A mode change that [`authorize_mode_change`] refused, with the modes involved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeEscalationRefused {
+    /// The mode in effect when the change was requested.
+    pub current: Mode,
+    /// The mode that was asked for.
+    pub requested: Mode,
+}
+
+impl std::fmt::Display for ModeEscalationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "agent-originated mode change from {} to {} was refused: only the local user can enable the acting mode",
+            self.current.label(),
+            self.requested.label()
+        )
+    }
+}
+
+impl std::error::Error for ModeEscalationRefused {}
+
+/// The mode-escalation guard. Following the rule documented for openSkydive's MCP
+/// server (Apache-2.0, ThinkFlowLab): an agent may set or keep a non-acting mode
+/// and may always de-escalate, but only the local user can escalate from a
+/// non-acting mode (dry-run) to the acting mode (drive). A change to the mode
+/// already in effect is not an escalation.
+pub fn authorize_mode_change(current: Mode, requested: Mode, origin: ModeChangeOrigin) -> Result<(), ModeEscalationRefused> {
+    if origin == ModeChangeOrigin::Agent && !current.acts() && requested.acts() {
+        return Err(ModeEscalationRefused { current, requested });
+    }
+    Ok(())
+}
+
 /// One command, where it acts, and whether it was carried out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Step {
@@ -465,5 +526,34 @@ impl<I: Input> Scene for Sight<'_, I> {
 
     fn opens(&mut self, _: &str) -> Option<Thing> {
         self.executor.found.as_ref().map(|(_, thing)| thing.clone())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_escalation_from_dry_run_to_drive_is_refused_with_a_reason() {
+        let refused = authorize_mode_change(Mode::DryRun, Mode::Drive, ModeChangeOrigin::Agent)
+            .expect_err("an agent must not escalate dry-run into drive");
+        assert_eq!(refused.current, Mode::DryRun);
+        assert_eq!(refused.requested, Mode::Drive);
+        assert!(
+            refused.to_string().contains("only the local user can enable the acting mode"),
+            "the refusal must say why: {refused}"
+        );
+    }
+
+    #[test]
+    fn agent_may_keep_or_de_escalate_the_mode() {
+        assert!(authorize_mode_change(Mode::DryRun, Mode::DryRun, ModeChangeOrigin::Agent).is_ok());
+        assert!(authorize_mode_change(Mode::Drive, Mode::Drive, ModeChangeOrigin::Agent).is_ok());
+        assert!(authorize_mode_change(Mode::Drive, Mode::DryRun, ModeChangeOrigin::Agent).is_ok());
+    }
+
+    #[test]
+    fn local_user_may_change_the_mode_either_way() {
+        assert!(authorize_mode_change(Mode::DryRun, Mode::Drive, ModeChangeOrigin::LocalUser).is_ok());
+        assert!(authorize_mode_change(Mode::Drive, Mode::DryRun, ModeChangeOrigin::LocalUser).is_ok());
     }
 }
