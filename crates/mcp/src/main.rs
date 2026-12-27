@@ -431,7 +431,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "roundtable.status",
             "title": "Check OpenDive agent room",
-            "description": "Check whether the user has an OpenDive Listen In agent room open on this node, its topic, and its remaining shared message capacity.",
+            "description": "Check whether the user has an OpenDive Listen In room open on this node, its topic, remaining message capacity, and identities observed after their first public post. This is not a live connected-agent roster. Each Fleet node identity is authenticated by the enrolled TLS connection; the MCP client name is self-reported, and an optional subagent speaker label is caller-claimed.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
         }),
@@ -472,7 +472,7 @@ fn tools() -> Vec<Value> {
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes display listing, one-shot screen capture, and a user-started OpenDive agent room. When the user asks to join a live roundtable, check roundtable.status; if active, read public messages and post concise user-facing responses with roundtable.post. To follow replies, call roundtable.read with after_message_id and wait_ms up to 5000. Continue only the finite exchange the user requested, then wait for another user turn; never create an unattended or unbounded agent loop. The MCP client name is shown as the source identity, and an optional speaker label is caller-declared. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary, message-capped, and only active while the user has Listen In on. When the desktop is enrolled, the app shares room messages through its authenticated Fleet connection with same-version enrolled nodes; this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
+    "This local stdio server exposes display listing, one-shot screen capture, and a user-started OpenDive agent room. When the user asks for a live roundtable or critique, check roundtable.status; its observed identities are participants that have posted, not a live connected-agent roster. Read public messages before replying, then post one concise user-facing answer, question, status, or evidence-based critique with roundtable.post. To follow replies, keep the returned cursor and call roundtable.read with after_message_id and wait_ms up to 5000. Continue only for the finite exchange or turn count the user requested; stop when the user redirects or ends it, or the room closes. Never create an unattended or unbounded self-improvement loop. The MCP client name is self-reported and shown as the source identity; an optional speaker label is caller-claimed. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary, message-capped, and only active while the user has Listen In on. When the desktop is enrolled, the app shares room messages through its authenticated Fleet connection with same-version enrolled nodes; this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {
