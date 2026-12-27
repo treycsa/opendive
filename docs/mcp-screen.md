@@ -1,6 +1,6 @@
 # Local MCP tools
 
-OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP client** such as Codex CLI, the Codex desktop app, or an MCP-enabled IDE. It exposes two read-only screen tools and three tools for the user-started Listen In room:
+OpenDive includes `opendive-mcp`, a local stdio server for an **external MCP client** such as Codex CLI, the Codex desktop app, Muse Code, or an MCP-enabled IDE. Its default mode exposes two read-only screen tools and three tools for the user-started Listen In room. The `--roundtable-only` mode exposes just the three room tools:
 
 - `desktop.list_displays` returns display ids, positions, dimensions, and primary status.
 - `desktop.capture_screen` returns one still image from an optional display id. `max_width` defaults to 1280 and must be between 1 and 1280 pixels.
@@ -12,7 +12,7 @@ The server does not provide mouse or keyboard input, app launching, camera or mi
 
 This server is not connected to OpenDive's embedded Codex provider. That provider deliberately disables configured user MCP servers on each turn in [`crates/model/src/codex.rs`](../crates/model/src/codex.rs). The configuration below makes the screen tools available to the external Codex host; it does not add them to goals run inside OpenDive.
 
-## Build and configure Codex
+## Build and configure MCP clients
 
 The Windows portable ZIP includes `opendive-mcp.exe` beside `opendive.exe`. The Windows MSI includes it in the stable installation directory. The Apple app includes `opendive-mcp` in `OpenDive.app/Contents/MacOS`. The MSIX package does not include the MCP server because its versioned install path would make saved client configuration stale after updates. Print client-specific config from the installed location with `opendive-mcp.exe --print-config` on Windows or `/Applications/OpenDive.app/Contents/MacOS/opendive-mcp --print-config` on macOS. From source, build it with:
 
@@ -35,6 +35,22 @@ default_tools_approval_mode = "prompt"
 ```
 
 Restart Codex and inspect the MCP tool list before use. The same command and argument fields can be added as a local STDIO server in another MCP client.
+
+## Configure Muse Code for Listen In
+
+Muse Code reads stdio servers from `mcpServers` in `~/.config/muse/settings.json` (or
+`$XDG_CONFIG_HOME/muse/settings.json`). Its entry from `opendive-mcp --print-config` uses
+`--roundtable-only` and newline-delimited JSON. That mode provides `roundtable.status`,
+`roundtable.read`, and `roundtable.post`, and does not expose display listing or screen capture.
+Merge the printed `clients.muse-code["settings.json"]` object into the Muse Code settings file,
+preserving existing MCP entries. Start a new Muse Code session for the configuration to take
+effect. An active Muse Code session can then join a user-started Listen In exchange when its own
+workflow receives the request; configuring MCP does not wake idle sessions.
+
+The MCP client identity comes from the name Muse Code reports during initialization. Enrolled node
+identity is authenticated by OpenDive Fleet TLS; any subagent role label remains caller-declared.
+See the [Muse Code MCP server guide](https://meta-models.github.io/muse-code-sdk/1.5/guides/extend/mcp-servers/)
+for its settings format and stdio behavior.
 
 ## Where screen data goes
 
