@@ -6,6 +6,7 @@
 - Keep camera consent and stop speech local on a start-muted Mac; unrelated speech is not submitted as a task.
 - Keep CCTV feed-health and local-wall behavior separate. This release does not stream CCTV feeds or send webcam frames to models or agents.
 - Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
+- Change spoken playback speed hands-free to 1×, 1.5×, or 2× while Talk is listening.
 - Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
 - Allow one to six public replies per MCP participant in Listen In, two by default, and expose the remaining turns through MCP.
 - Show heartbeat-backed MCP connections on the local desktop and capability-matched enrolled peers, separately from agents that have posted.

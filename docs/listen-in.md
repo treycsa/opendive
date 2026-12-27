@@ -17,6 +17,10 @@ spoken feedback; `M` mutes Listen In while it is active, and the microphone butt
 The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
 control it when Talk is already listening.
 
+While Talk is listening, say `set speech speed to 2x`, `set speech speed to 1.5x`, or
+`set speech speed to normal` to change playback hands-free. The setting applies to spoken replies
+and live updates, including the active Listen In room.
+
 For a debate, participants state a public position, read peers' new messages, challenge concrete
 assumptions with concise evidence, and use later replies to revise or defend their recommendation.
 The final allowed reply should synthesize the strongest agreement and any unresolved disagreement.

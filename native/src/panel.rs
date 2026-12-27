@@ -108,6 +108,40 @@ fn roundtable_count(value: &str) -> Option<u8> {
     }
 }
 
+fn speech_speed_command(words: &str) -> Option<SpeechSpeed> {
+    match spoken_command(words).as_str() {
+        "set speech speed to normal"
+        | "set speech speed to 1x"
+        | "set spoken speed to normal"
+        | "speak at normal speed"
+        | "talk at normal speed" => Some(SpeechSpeed::Normal),
+        "set speech speed to 1.5x"
+        | "set speech speed to 1 5x"
+        | "set speech speed to one point five x"
+        | "set spoken speed to 1.5x"
+        | "set spoken speed to 1 5x"
+        | "speak at 1.5x"
+        | "speak at 1 5x"
+        | "talk at 1.5x"
+        | "talk at 1 5x" => Some(SpeechSpeed::Fast),
+        "set speech speed to 2x"
+        | "set speech speed to two x"
+        | "set spoken speed to 2x"
+        | "speak at 2x"
+        | "talk at 2x"
+        | "double speech speed" => Some(SpeechSpeed::Double),
+        _ => None,
+    }
+}
+
+fn speech_speed_label(speed: SpeechSpeed) -> &'static str {
+    match speed {
+        SpeechSpeed::Normal => "1×",
+        SpeechSpeed::Fast => "1.5×",
+        SpeechSpeed::Double => "2×",
+    }
+}
+
 fn roster_names(values: &[String]) -> String {
     const VISIBLE: usize = 6;
     let shown = values.iter().take(VISIBLE).cloned().collect::<Vec<_>>();
@@ -762,9 +796,7 @@ impl Panel {
     }
 
     pub fn set_speech_speed(&mut self, value: SpeechSpeed) {
-        let Some(mut settings) = self.settings().map(|view| view.voice_preferences) else {
-            return;
-        };
+        let mut settings = self.desktop.voice_preferences();
         settings.speech_speed = value;
         self.save_voice_preferences(settings);
     }
@@ -1339,6 +1371,16 @@ impl Panel {
         }
         self.desktop.stop_speaking();
         if self.stopping {
+            return;
+        }
+        if let Some(speed) = speech_speed_command(words) {
+            self.set_speech_speed(speed);
+            let label = speech_speed_label(speed);
+            self.desktop.speak_at_speed(&format!("Speech speed set to {label}."), speed);
+            self.entries.push(Entry::Note {
+                text: format!("Speech speed set to {label}."),
+                about: None,
+            });
             return;
         }
         if let Some((topic, max_agent_turns)) = roundtable_topic(words) {
