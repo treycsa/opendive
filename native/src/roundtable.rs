@@ -289,6 +289,7 @@ fn valid_message(message: &RoundtableMessage, session: &RoundtableSession) -> bo
         && message.session_id == session.id
         && valid_id(&message.id)
         && valid_identity(&message.client)
+        && message.source_node.as_ref().is_none_or(|node| valid_identity(node))
         && message
             .speaker
             .as_ref()
@@ -411,6 +412,7 @@ mod tests {
                 id: id.to_owned(),
                 session_id: session.id.clone(),
                 client: client.to_owned(),
+                source_node: None,
                 speaker: speaker.map(str::to_owned),
                 text: text.to_owned(),
                 created_at_ms: timestamp,
@@ -444,6 +446,7 @@ mod tests {
             id: "00000000000000000000000000000003".to_owned(),
             session_id: session.id.clone(),
             client: "Muse".to_owned(),
+            source_node: None,
             speaker: None,
             text: "x".repeat(ROUNDTABLE_MAX_TEXT_CHARS + 1),
             created_at_ms: now_ms(),

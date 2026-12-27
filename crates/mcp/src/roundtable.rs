@@ -126,6 +126,7 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
         id: id.clone(),
         session_id: session.id.clone(),
         client,
+        source_node: None,
         speaker,
         text,
         created_at_ms: now_ms(),
