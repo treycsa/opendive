@@ -26,16 +26,77 @@ static STARTUP: Mutex<&str> = Mutex::new("Checking desktop enrollment. Try again
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Status,
+    StatusV2,
     OpenWall { version: String },
     Invite { version: String, goal: String },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Report {
+struct LegacyReport {
     version: String,
     feeds: Vec<String>,
     bus: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    version: String,
+    #[serde(default)]
+    platform: Platform,
+    #[serde(default)]
+    capabilities: Vec<Capability>,
+    feeds: Vec<String>,
+    bus: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Platform {
+    Windows,
+    Macos,
+    Linux,
+    #[default]
+    Unknown,
+}
+
+impl Platform {
+    fn current() -> Self {
+        match std::env::consts::OS {
+            "windows" => Self::Windows,
+            "macos" => Self::Macos,
+            "linux" => Self::Linux,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Macos => "macOS",
+            Self::Linux => "Linux",
+            Self::Unknown => "OS unknown",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Capability {
+    FleetGoalReview,
+    CctvWall,
+    AgentBusHealth,
+}
+
+impl Capability {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FleetGoalReview => "goal review",
+            Self::CctvWall => "CCTV wall",
+            Self::AgentBusHealth => "AgentBus health",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,10 +288,33 @@ fn handle(fleet: &Fleet, socket: TcpStream, signals: &Signals) -> anyhow::Result
     let (node, mut stream) = fleet.accept(socket)?;
     match read(&mut stream)? {
         Request::Status => {
+            let feeds = crate::cctv::status().unwrap_or_default();
+            let bus_status = crate::agentbus::status().ok();
+            send(
+                &mut stream,
+                &LegacyReport {
+                    version: VERSION.to_owned(),
+                    feeds,
+                    bus: bus_status.map(|s| s.open),
+                },
+            )?;
+        }
+        Request::StatusV2 => {
+            let feeds = crate::cctv::status().unwrap_or_default();
+            let bus_status = crate::agentbus::status().ok();
+            let mut capabilities = vec![Capability::FleetGoalReview];
+            if !feeds.is_empty() {
+                capabilities.push(Capability::CctvWall);
+            }
+            if bus_status.is_some() {
+                capabilities.push(Capability::AgentBusHealth);
+            }
             let report = Report {
                 version: VERSION.to_owned(),
-                feeds: crate::cctv::status().unwrap_or_default(),
-                bus: crate::agentbus::status().ok().map(|s| s.open),
+                platform: Platform::current(),
+                capabilities,
+                feeds,
+                bus: bus_status.map(|s| s.open),
             };
             send(&mut stream, &report)?;
         }
@@ -344,20 +428,52 @@ impl PartialEq for Target {
 
 fn summary(f: &Fleet, node: &Node) -> anyhow::Result<String> {
     let mut stream = f.connect(node)?;
-    send(&mut stream, &Request::Status)?;
-    let report: Report = read(&mut stream)?;
+    send(&mut stream, &Request::StatusV2)?;
+    let report: Report = match read(&mut stream) {
+        Ok(report) => report,
+        Err(_) => {
+            // Older peers do not know StatusV2. Reconnect with the original bounded,
+            // read-only request, whose response shape remains unchanged for old clients.
+            drop(stream);
+            let mut legacy = f.connect(node)?;
+            send(&mut legacy, &Request::Status)?;
+            let report: LegacyReport = read(&mut legacy)?;
+            Report {
+                version: report.version,
+                platform: Platform::Unknown,
+                capabilities: Vec::new(),
+                feeds: report.feeds,
+                bus: report.bus,
+            }
+        }
+    };
     anyhow::ensure!(report.version.len() <= 32 && report.version.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
     let matched = if report.version == VERSION {
         "same version"
     } else {
         "version differs"
     };
+    let capabilities = if report.capabilities.is_empty() {
+        "legacy capability report".to_owned()
+    } else {
+        report
+            .capabilities
+            .iter()
+            .map(|capability| capability.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let bus = match report.bus {
         Some(true) => "AgentBus open",
         Some(false) => "AgentBus closed",
         None => "AgentBus unavailable",
     };
-    let mut row = format!("{} · {} · {matched} · {bus}", node.name, report.version);
+    let mut row = format!(
+        "{} · {} · {} · {matched} · {bus} · capabilities: {capabilities}",
+        node.name,
+        report.platform.label(),
+        report.version
+    );
     for feed in report.feeds.iter().take(32) {
         if feed.len() <= 256 && !feed.chars().any(char::is_control) {
             row.push_str(&format!("\nCCTV · {feed}"));
@@ -654,6 +770,31 @@ mod tests {
             parse("Open CCTV walls on studio and office"),
             Some(Action::RemoteWall(selector)) if selector == "studio and office"
         ));
+    }
+
+    #[test]
+    fn fleet_report_lists_supported_platform_capabilities_and_keeps_old_nodes_readable() {
+        let report = Report {
+            version: VERSION.to_owned(),
+            platform: Platform::Macos,
+            capabilities: vec![Capability::FleetGoalReview, Capability::CctvWall],
+            feeds: vec!["Office: fresh · age 0.2s".into()],
+            bus: Some(true),
+        };
+        let encoded = serde_json::to_vec(&report).unwrap();
+        let decoded: Report = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.platform, Platform::Macos);
+        assert_eq!(decoded.capabilities, vec![Capability::FleetGoalReview, Capability::CctvWall]);
+
+        let legacy = LegacyReport {
+            version: "0.1.42".into(),
+            feeds: vec![],
+            bus: None,
+        };
+        let legacy_response = serde_json::to_vec(&legacy).unwrap();
+        let old_node: Report = serde_json::from_slice(&legacy_response).unwrap();
+        assert_eq!(old_node.platform, Platform::Unknown);
+        assert!(old_node.capabilities.is_empty());
     }
 
     #[test]

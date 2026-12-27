@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.43 - 2026-12-27
+
+- Show each enrolled desktop's operating system and supported goal-review, local CCTV-wall, and AgentBus health capabilities in Fleet status.
+- Keep the previous status request and response available so 0.1.42 peers remain readable during a staged update.
+- Report webcam capture as unsupported until a paired, consented camera session exists.
+
 ## 0.1.42 - 2026-12-27
 
 - Run an approved remote CCTV wall request on the target desktop, and report a missing local hub before asking for approval.

@@ -6,7 +6,7 @@ Each enrolled desktop can request a task on any other member. A person at the re
 
 | Say or type | What happens |
 | --- | --- |
-| Fleet status | Checks the other desktops in parallel and shows versions, AgentBus availability and feed age where available. Settings → Fleet & CCTV has a Refresh button. |
+| Fleet status | Checks the other desktops in parallel and shows each OS, OpenDive version, supported goal-review/CCTV-wall/AgentBus-health capabilities, AgentBus availability and feed age where available. Settings → Fleet & CCTV has a Refresh button. |
 | CCTV status | Runs the same checks, including the local hub. |
 | Open CCTV wall | Opens the existing browser viewer on the hub computer. |
 | Open CCTV wall on office | Checks for a local CCTV hub first, then requests local approval and opens that viewer. A desktop without its own hub reports that immediately and does not show an approval prompt. |
@@ -20,7 +20,7 @@ Dry-run on the sender previews the list without sending. A name that does not ma
 
 Remote CCTV wall requests use the same authenticated connection. A target must already have a local CCTV hub with at least one feed; only then does OpenDive ask that desktop's owner for approval. Approval opens the viewer on that target and the controller receives per-node completion state. A target without a hub returns `no local CCTV hub` without asking for approval. The central Windows hub at `127.0.0.1:8899` is loopback-only, so a Mac cannot open the Windows viewer through its own `127.0.0.1`. This opens a viewer only; it does not send camera frames to the controller or a model.
 
-Fleet status reads a bounded list from the hub's existing `http://127.0.0.1:8899/status.json`. Feed labels, freshness and age are visible to enrolled peers. Fresh means that the hub reports a frame within ten seconds. The local viewer button opens `http://127.0.0.1:8899/`. A desktop feed does not indicate an active webcam. No camera stream, input channel, screen, audio or model response is sent over this protocol. A target's own configured model may still receive its screen when a goal is accepted.
+Fleet status reads a bounded list from the hub's existing `http://127.0.0.1:8899/status.json`. Feed labels, freshness and age are visible to enrolled peers. Fresh means that the hub reports a frame within ten seconds. The local viewer button opens `http://127.0.0.1:8899/`. A desktop feed does not indicate an active webcam. Webcam capture is not currently supported. No camera stream, input channel, screen, audio or model response is sent over this protocol. A target's own configured model may still receive its screen when a goal is accepted. New controllers request the capability inventory first and fall back to the original status message when a peer is still on an older version; the legacy response remains unchanged for older controllers.
 
 ## Enrolling a managed group
 
