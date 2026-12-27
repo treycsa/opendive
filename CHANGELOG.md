@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.42 - 2026-12-27
+
+- Run an approved remote CCTV wall request on the target desktop, and report a missing local hub before asking for approval.
+- Keep the Windows hub's four feeds on its loopback-only viewer; this does not forward CCTV frames to other desktops or models.
+
 ## 0.1.41 - 2026-12-27
 
 - Request CCTV wall opening on selected enrolled desktops or the full fleet, with separate local approval, per-node results, and no camera-frame forwarding.
