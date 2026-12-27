@@ -44,9 +44,11 @@ pub fn validate_json_frame_size(frame: &[u8]) -> Result<(), WireValidationError>
 }
 
 const PAIRING_CODE_CHARS: usize = 16;
+const MAX_PAIRING_CODE_INPUT_BYTES: usize = 64;
 const PAIRING_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolVersion {
     pub major: u16,
     pub minor: u16,
@@ -1269,6 +1271,237 @@ impl PairingOffer {
     }
 }
 
+/// Public information sent by a controller to begin one pairing attempt.
+///
+/// The one-time code is intentionally absent. The controller shows that code locally, and the
+/// companion returns it only after its owner has reviewed and approved the incoming request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingChallenge {
+    pairing_id: PairingId,
+    protocol_version: ProtocolVersion,
+    controller_tailnet_id: TailnetNodeId,
+    controller_key: IdentityPublicKey,
+    controller_nonce: [u8; 32],
+    companion_tailnet_id: TailnetNodeId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingChallengeWire {
+    pairing_id: PairingId,
+    protocol_version: ProtocolVersion,
+    controller_tailnet_id: TailnetNodeId,
+    controller_key: IdentityPublicKey,
+    controller_nonce: [u8; 32],
+    companion_tailnet_id: TailnetNodeId,
+}
+
+impl PairingChallenge {
+    pub fn new(
+        pairing_id: PairingId,
+        protocol_version: ProtocolVersion,
+        controller_tailnet_id: TailnetNodeId,
+        controller_key: IdentityPublicKey,
+        controller_nonce: [u8; 32],
+        companion_tailnet_id: TailnetNodeId,
+    ) -> Result<Self, PairingError> {
+        if protocol_version != PROTOCOL_VERSION || controller_nonce == [0; 32] || controller_tailnet_id == companion_tailnet_id {
+            return Err(PairingError::InvalidTranscript);
+        }
+        Ok(Self {
+            pairing_id,
+            protocol_version,
+            controller_tailnet_id,
+            controller_key,
+            controller_nonce,
+            companion_tailnet_id,
+        })
+    }
+
+    /// Copies only public challenge fields from a locally created offer. The offer's code is not
+    /// read or serialized by this method.
+    pub fn from_offer(offer: &PairingOffer) -> Self {
+        Self {
+            pairing_id: offer.id,
+            protocol_version: PROTOCOL_VERSION,
+            controller_tailnet_id: offer.controller_tailnet_id().clone(),
+            controller_key: offer.controller_key(),
+            controller_nonce: *offer.controller_nonce(),
+            companion_tailnet_id: offer.candidate.tailnet_id.clone(),
+        }
+    }
+
+    pub fn pairing_id(&self) -> PairingId {
+        self.pairing_id
+    }
+
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        self.protocol_version
+    }
+
+    pub fn controller_tailnet_id(&self) -> &TailnetNodeId {
+        &self.controller_tailnet_id
+    }
+
+    pub fn controller_key(&self) -> IdentityPublicKey {
+        self.controller_key
+    }
+
+    pub fn controller_nonce(&self) -> &[u8; 32] {
+        &self.controller_nonce
+    }
+
+    pub fn companion_tailnet_id(&self) -> &TailnetNodeId {
+        &self.companion_tailnet_id
+    }
+}
+
+impl<'de> Deserialize<'de> for PairingChallenge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PairingChallengeWire::deserialize(deserializer)?;
+        Self::new(
+            wire.pairing_id,
+            wire.protocol_version,
+            wire.controller_tailnet_id,
+            wire.controller_key,
+            wire.controller_nonce,
+            wire.companion_tailnet_id,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A locally entered pairing code carried only in the companion's response to a challenge.
+///
+/// Input accepts the same alphabet, optional separators, and case normalization as the pairing
+/// manager, but stores and serializes the canonical sixteen-character code. Debug output never
+/// reveals it, and the backing bytes are cleared when this value is dropped. Its serialized form
+/// is the code itself; any frame containing it is secret and must never be logged.
+pub struct EnteredPairingCode([u8; PAIRING_CODE_CHARS]);
+
+impl EnteredPairingCode {
+    pub fn new(value: &str) -> Result<Self, TypeError> {
+        normalize_pairing_code(value).map(Self).ok_or(TypeError::InvalidPairingCode)
+    }
+
+    /// Exposes the canonical code for the controller's constant-time attempt check.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("validated pairing code is ASCII")
+    }
+}
+
+impl fmt::Debug for EnteredPairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnteredPairingCode([REDACTED])")
+    }
+}
+
+impl Serialize for EnteredPairingCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EnteredPairingCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = String::deserialize(deserializer)?;
+        let result = Self::new(&value);
+        value.zeroize();
+        result.map_err(serde::de::Error::custom)
+    }
+}
+
+impl Drop for EnteredPairingCode {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// The companion's proof and locally entered code for one challenge.
+///
+/// The controller reconstructs the transcript from its pending offer and these public peer
+/// fields, then verifies the signature and checks `entered_code` with `PairingManager::attempt`.
+/// Serialized response bytes contain the one-time code and must never be logged or retained in
+/// diagnostics. Zeroizing the parsed code and deserializer string does not clear serialized frame
+/// copies held by the caller or transport.
+#[derive(Debug, Serialize)]
+pub struct CompanionPairingResponse {
+    pairing_id: PairingId,
+    peer: PairingPeer,
+    companion_nonce: [u8; 32],
+    companion_proof: PairingSignature,
+    entered_code: EnteredPairingCode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanionPairingResponseWire {
+    pairing_id: PairingId,
+    peer: PairingPeer,
+    companion_nonce: [u8; 32],
+    companion_proof: PairingSignature,
+    entered_code: EnteredPairingCode,
+}
+
+impl CompanionPairingResponse {
+    pub fn new(
+        pairing_id: PairingId,
+        peer: PairingPeer,
+        companion_nonce: [u8; 32],
+        companion_proof: PairingSignature,
+        entered_code: EnteredPairingCode,
+    ) -> Result<Self, PairingError> {
+        peer.validate().map_err(|_| PairingError::InvalidPeerMetadata)?;
+        if companion_nonce == [0; 32] {
+            return Err(PairingError::InvalidTranscript);
+        }
+        if companion_proof.role() != PairingRole::Companion {
+            return Err(PairingError::InvalidSignature);
+        }
+        Ok(Self {
+            pairing_id,
+            peer,
+            companion_nonce,
+            companion_proof,
+            entered_code,
+        })
+    }
+
+    pub fn pairing_id(&self) -> PairingId {
+        self.pairing_id
+    }
+
+    pub fn peer(&self) -> &PairingPeer {
+        &self.peer
+    }
+
+    pub fn companion_nonce(&self) -> &[u8; 32] {
+        &self.companion_nonce
+    }
+
+    pub fn companion_proof(&self) -> &PairingSignature {
+        &self.companion_proof
+    }
+
+    pub fn entered_code(&self) -> &EnteredPairingCode {
+        &self.entered_code
+    }
+}
+
+impl<'de> Deserialize<'de> for CompanionPairingResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CompanionPairingResponseWire::deserialize(deserializer)?;
+        Self::new(
+            wire.pairing_id,
+            wire.peer,
+            wire.companion_nonce,
+            wire.companion_proof,
+            wire.entered_code,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 impl fmt::Debug for PairingOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingOffer")
@@ -1394,6 +1627,8 @@ pub enum TypeError {
     InvalidTailnetNodeId,
     #[error("the host label is empty, too long, or contains a control character")]
     InvalidHostLabel,
+    #[error("the pairing code has an invalid alphabet or length")]
+    InvalidPairingCode,
     #[error("the paired node id does not match the identity public key")]
     NodeIdentityMismatch,
     #[error("the paired node protocol version is incompatible")]
@@ -1777,7 +2012,10 @@ impl PairingManager {
     }
 }
 
-fn pairing_code_digest(code: &str) -> Option<[u8; 32]> {
+fn normalize_pairing_code(code: &str) -> Option<[u8; PAIRING_CODE_CHARS]> {
+    if code.len() > MAX_PAIRING_CODE_INPUT_BYTES {
+        return None;
+    }
     let mut normalized = [0u8; PAIRING_CODE_CHARS];
     let mut length = 0usize;
     for byte in code.bytes() {
@@ -1796,6 +2034,11 @@ fn pairing_code_digest(code: &str) -> Option<[u8; 32]> {
         normalized.zeroize();
         return None;
     }
+    Some(normalized)
+}
+
+fn pairing_code_digest(code: &str) -> Option<[u8; 32]> {
+    let mut normalized = normalize_pairing_code(code)?;
     let digest = Sha256::digest(normalized).into();
     normalized.zeroize();
     Some(digest)
@@ -1948,5 +2191,130 @@ mod pairing_grant_tests {
             Err(PairingError::InvalidSignature)
         );
         assert!(manager.paired(grant.companion_node_id()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod pairing_wire_tests {
+    use super::*;
+
+    const VALID_CODE: &str = "ABCD-EFGH-JKMN-PQRS";
+    const NORMALIZED_CODE: &str = "ABCDEFGHJKMNPQRS";
+
+    fn identity(byte: u8) -> IdentityKeyPair {
+        IdentityKeyPair::from_seed(&mut [byte; 32]).expect("valid deterministic test identity")
+    }
+
+    fn offer() -> PairingOffer {
+        let controller_tailnet = TailnetNodeId::new("controller-node").expect("controller tailnet id");
+        let companion_tailnet = TailnetNodeId::new("companion-node").expect("companion tailnet id");
+        let candidate =
+            Candidate::new(companion_tailnet, "companion", OperatingSystem::Macos, Reachability::Online).expect("valid candidate");
+        PairingManager::new(identity(31), controller_tailnet, PairingPolicy::default())
+            .create_offer(candidate, Instant::now())
+            .expect("valid pairing offer")
+    }
+
+    fn response(challenge: &PairingChallenge) -> CompanionPairingResponse {
+        let companion = identity(32);
+        let companion_nonce = [33; 32];
+        let capabilities: BTreeSet<_> = [Capability::ScreenRead].into_iter().collect();
+        let peer = PairingPeer {
+            identity_key: companion.public_key(),
+            tailnet_id: challenge.companion_tailnet_id().clone(),
+            host_label: "companion".to_owned(),
+            operating_system: OperatingSystem::Macos,
+            reported_capabilities: capabilities.clone(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let transcript = PairingTranscript::new(
+            challenge.pairing_id(),
+            challenge.protocol_version(),
+            challenge.controller_tailnet_id().clone(),
+            challenge.controller_key(),
+            *challenge.controller_nonce(),
+            peer.tailnet_id.clone(),
+            peer.identity_key,
+            peer.host_label.clone(),
+            peer.operating_system,
+            companion_nonce,
+            capabilities,
+        )
+        .expect("valid pairing transcript");
+        let proof = companion
+            .sign_transcript(&transcript, PairingRole::Companion)
+            .expect("companion transcript signature");
+        CompanionPairingResponse::new(
+            challenge.pairing_id(),
+            peer,
+            companion_nonce,
+            proof,
+            EnteredPairingCode::new(VALID_CODE).expect("valid pairing code"),
+        )
+        .expect("valid companion response")
+    }
+
+    #[test]
+    fn pairing_challenge_round_trips_without_the_local_code() {
+        let offer = offer();
+        let challenge = PairingChallenge::from_offer(&offer);
+        let encoded = serde_json::to_string(&challenge).expect("serialize challenge");
+        let value: serde_json::Value = serde_json::from_str(&encoded).expect("challenge JSON");
+
+        assert_eq!(
+            serde_json::from_value::<PairingChallenge>(value.clone()).expect("challenge round trip"),
+            challenge
+        );
+        assert!(value.get("code").is_none());
+        assert!(value.get("entered_code").is_none());
+        assert!(!encoded.contains(&offer.code_for_local_display()));
+    }
+
+    #[test]
+    fn companion_proof_and_entered_code_round_trip_but_debug_redacts_code() {
+        let challenge = PairingChallenge::from_offer(&offer());
+        let proof = response(&challenge);
+        let encoded = serde_json::to_string(&proof).expect("serialize companion response");
+        let decoded: CompanionPairingResponse = serde_json::from_str(&encoded).expect("response round trip");
+
+        assert_eq!(decoded.pairing_id(), proof.pairing_id());
+        assert_eq!(decoded.peer(), proof.peer());
+        assert_eq!(decoded.companion_nonce(), proof.companion_nonce());
+        assert_eq!(decoded.companion_proof(), proof.companion_proof());
+        assert_eq!(decoded.entered_code().as_str(), NORMALIZED_CODE);
+        assert!(encoded.contains(NORMALIZED_CODE), "the code is carried only in this response");
+
+        let debug = format!("{decoded:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(NORMALIZED_CODE));
+        assert!(!debug.contains(VALID_CODE));
+        assert!(format!("{:?}", decoded.entered_code()).contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn pairing_wire_dtos_reject_unknown_fields_and_malformed_values() {
+        let challenge = PairingChallenge::from_offer(&offer());
+        let mut challenge_value = serde_json::to_value(&challenge).expect("serialize challenge");
+        challenge_value["code"] = serde_json::json!(VALID_CODE);
+        assert!(serde_json::from_value::<PairingChallenge>(challenge_value).is_err());
+
+        let mut bad_protocol = serde_json::to_value(&challenge).expect("serialize challenge");
+        bad_protocol["protocol_version"]["major"] = serde_json::json!(PROTOCOL_VERSION.major + 1);
+        assert!(serde_json::from_value::<PairingChallenge>(bad_protocol).is_err());
+
+        let mut unknown_version_field = serde_json::to_value(&challenge).expect("serialize challenge");
+        unknown_version_field["protocol_version"]["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<PairingChallenge>(unknown_version_field).is_err());
+
+        let proof = response(&challenge);
+        let mut proof_value = serde_json::to_value(&proof).expect("serialize response");
+        proof_value["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<CompanionPairingResponse>(proof_value).is_err());
+
+        assert!(EnteredPairingCode::new("SHORT").is_err());
+        assert!(EnteredPairingCode::new("ABCD-EFGH-JKLM-PQRS").is_err());
+        let padded = format!("{}{}", " ".repeat(MAX_PAIRING_CODE_INPUT_BYTES + 1), NORMALIZED_CODE);
+        assert!(EnteredPairingCode::new(&padded).is_err());
+        assert!(serde_json::from_str::<EnteredPairingCode>(r#"{"value":"ABCD-EFGH-JKMN-PQRS"}"#).is_err());
     }
 }
