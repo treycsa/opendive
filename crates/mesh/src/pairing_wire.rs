@@ -9,8 +9,8 @@ use serde::ser::Error as SerError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    CapabilityGrant, CompanionPairingResponse, PairingCancellationRequest, PairingChallenge, PairingCompletionReceipt, PairingId,
-    PairingRole, PairingSignature, PairingTerminalReceipt, ProtocolVersion, PROTOCOL_VERSION,
+    CapabilityGrant, CompanionPairingResponse, PROTOCOL_VERSION, PairingChallenge, PairingCompletionReceipt, PairingId, PairingRole,
+    PairingSignature, PairingTerminalNotice, ProtocolVersion,
 };
 
 /// One strict message in a controller/companion pairing exchange.
@@ -28,16 +28,17 @@ pub enum PairingWireMessage {
     /// The companion's signature over the exact controller grant.
     CompanionAcknowledgement {
         pairing_id: PairingId,
-        grant: CapabilityGrant,
         signature: PairingSignature,
     },
     /// The controller's final signature over the exact grant and acknowledgement.
     CompletionReceipt(PairingCompletionReceipt),
-    /// A signed controller result that closes a post-ack attempt without pairing it, or revokes
-    /// a pairing that had already committed.
-    TerminalReceipt(PairingTerminalReceipt),
-    /// The companion's signed request to cancel an acknowledgement that may already be in flight.
-    CancellationRequest(PairingCancellationRequest),
+    /// The controller's signed terminal notice (expired or revoked) for this pairing. This is
+    /// the only wire message a companion may accept to clear `AcknowledgementSent` remotely.
+    ControllerTerminal(PairingTerminalNotice),
+    /// A local user declined this pairing attempt. Unsigned by design: it is a local signal
+    /// only and must never be treated as sufficient to clear a companion's
+    /// `AcknowledgementSent` state — only [`PairingWireMessage::ControllerTerminal`] can do that.
+    Decline { pairing_id: PairingId },
 }
 
 impl PairingWireMessage {
@@ -47,10 +48,9 @@ impl PairingWireMessage {
             Self::Challenge(challenge) => challenge.pairing_id(),
             Self::CompanionResponse(response) => response.pairing_id(),
             Self::ControllerGrant(grant) => grant.pairing_id(),
-            Self::CompanionAcknowledgement { pairing_id, .. } => *pairing_id,
+            Self::CompanionAcknowledgement { pairing_id, .. } | Self::Decline { pairing_id } => *pairing_id,
             Self::CompletionReceipt(receipt) => receipt.pairing_id(),
-            Self::TerminalReceipt(receipt) => receipt.pairing_id(),
-            Self::CancellationRequest(request) => request.pairing_id(),
+            Self::ControllerTerminal(notice) => notice.pairing_id(),
         }
     }
 }
@@ -73,20 +73,19 @@ enum PairingWireMessageRef<'a> {
     CompanionAcknowledgement {
         version: ProtocolVersion,
         pairing_id: PairingId,
-        grant: &'a CapabilityGrant,
         signature: &'a PairingSignature,
     },
     CompletionReceipt {
         version: ProtocolVersion,
         receipt: &'a PairingCompletionReceipt,
     },
-    TerminalReceipt {
+    ControllerTerminal {
         version: ProtocolVersion,
-        receipt: &'a PairingTerminalReceipt,
+        notice: &'a PairingTerminalNotice,
     },
-    CancellationRequest {
+    Decline {
         version: ProtocolVersion,
-        request: &'a PairingCancellationRequest,
+        pairing_id: PairingId,
     },
 }
 
@@ -108,20 +107,19 @@ enum PairingWireMessageOwned {
     CompanionAcknowledgement {
         version: ProtocolVersion,
         pairing_id: PairingId,
-        grant: CapabilityGrant,
         signature: PairingSignature,
     },
     CompletionReceipt {
         version: ProtocolVersion,
         receipt: PairingCompletionReceipt,
     },
-    TerminalReceipt {
+    ControllerTerminal {
         version: ProtocolVersion,
-        receipt: PairingTerminalReceipt,
+        notice: PairingTerminalNotice,
     },
-    CancellationRequest {
+    Decline {
         version: ProtocolVersion,
-        request: PairingCancellationRequest,
+        pairing_id: PairingId,
     },
 }
 
@@ -132,29 +130,22 @@ impl Serialize for PairingWireMessage {
             Self::Challenge(challenge) => PairingWireMessageRef::Challenge { version, challenge },
             Self::CompanionResponse(response) => PairingWireMessageRef::CompanionResponse { version, response },
             Self::ControllerGrant(grant) => PairingWireMessageRef::ControllerGrant { version, grant },
-            Self::CompanionAcknowledgement {
-                pairing_id,
-                grant,
-                signature,
-            } => {
+            Self::CompanionAcknowledgement { pairing_id, signature } => {
                 if signature.role() != PairingRole::Companion {
                     return Err(S::Error::custom("mesh pairing acknowledgement must have the companion role"));
-                }
-                // The exact signed grant is included so the controller can return an authenticated
-                // expiry result after its active offer table has pruned the pairing.
-                if grant.pairing_id() != *pairing_id {
-                    return Err(S::Error::custom("mesh acknowledgement grant pairing id does not match"));
                 }
                 PairingWireMessageRef::CompanionAcknowledgement {
                     version,
                     pairing_id: *pairing_id,
-                    grant,
                     signature,
                 }
             }
             Self::CompletionReceipt(receipt) => PairingWireMessageRef::CompletionReceipt { version, receipt },
-            Self::TerminalReceipt(receipt) => PairingWireMessageRef::TerminalReceipt { version, receipt },
-            Self::CancellationRequest(request) => PairingWireMessageRef::CancellationRequest { version, request },
+            Self::ControllerTerminal(notice) => PairingWireMessageRef::ControllerTerminal { version, notice },
+            Self::Decline { pairing_id } => PairingWireMessageRef::Decline {
+                version,
+                pairing_id: *pairing_id,
+            },
         };
         message.serialize(serializer)
     }
@@ -170,24 +161,16 @@ impl<'de> Deserialize<'de> for PairingWireMessage {
             PairingWireMessageOwned::CompanionAcknowledgement {
                 version,
                 pairing_id,
-                grant,
                 signature,
             } => {
-                if signature.role() != PairingRole::Companion || grant.pairing_id() != pairing_id {
-                    return Err(D::Error::custom("mesh acknowledgement role or grant pairing id is invalid"));
+                if signature.role() != PairingRole::Companion {
+                    return Err(D::Error::custom("mesh pairing acknowledgement must have the companion role"));
                 }
-                (
-                    version,
-                    Self::CompanionAcknowledgement {
-                        pairing_id,
-                        grant,
-                        signature,
-                    },
-                )
+                (version, Self::CompanionAcknowledgement { pairing_id, signature })
             }
             PairingWireMessageOwned::CompletionReceipt { version, receipt } => (version, Self::CompletionReceipt(receipt)),
-            PairingWireMessageOwned::TerminalReceipt { version, receipt } => (version, Self::TerminalReceipt(receipt)),
-            PairingWireMessageOwned::CancellationRequest { version, request } => (version, Self::CancellationRequest(request)),
+            PairingWireMessageOwned::ControllerTerminal { version, notice } => (version, Self::ControllerTerminal(notice)),
+            PairingWireMessageOwned::Decline { version, pairing_id } => (version, Self::Decline { pairing_id }),
         };
         if version != PROTOCOL_VERSION {
             return Err(D::Error::custom(format!(
@@ -263,27 +246,22 @@ mod tests {
         let (_, receipt) = manager
             .acknowledge_grant_with_receipt(offer.id, acknowledgement.clone(), now)
             .expect("controller receipt");
-        session
-            .confirm_controller_completion(&receipt)
-            .expect("controller receipt verified");
-        let cancellation = session.request_cancellation().expect("explicit cancellation request").clone();
-        let terminal = manager
-            .cancel_pairing(cancellation.clone(), now)
-            .expect("controller revokes completed pairing");
+        let terminal_notice = manager
+            .sign_terminal_notice(&grant, crate::PairingTerminalKind::Revoked)
+            .expect("controller terminal notice");
 
         (
             vec![
                 PairingWireMessage::Challenge(challenge),
                 PairingWireMessage::CompanionResponse(response),
-                PairingWireMessage::ControllerGrant(grant.clone()),
+                PairingWireMessage::ControllerGrant(grant),
                 PairingWireMessage::CompanionAcknowledgement {
                     pairing_id: offer.id,
-                    grant: grant.clone(),
                     signature: acknowledgement,
                 },
                 PairingWireMessage::CompletionReceipt(receipt),
-                PairingWireMessage::CancellationRequest(cancellation),
-                PairingWireMessage::TerminalReceipt(terminal),
+                PairingWireMessage::ControllerTerminal(terminal_notice),
+                PairingWireMessage::Decline { pairing_id: offer.id },
             ],
             code,
         )

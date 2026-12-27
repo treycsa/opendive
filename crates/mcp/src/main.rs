@@ -13,10 +13,77 @@ const MAX_WIDTH: u32 = 1280;
 const JPEG_QUALITY: u8 = 78;
 
 fn main() {
-    if let Err(error) = serve(io::stdin().lock(), io::stdout().lock()) {
-        eprintln!("OpenDive MCP stopped: {error}");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli_action(&args) {
+        // Printing the client configuration is handled before anything else:
+        // it starts no server, opens no screen, and exits as soon as it prints.
+        Ok(CliAction::PrintConfig) => {
+            let command = std::env::current_exe()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| SERVER_NAME.to_owned());
+            println!("{}", print_config(&command));
+        }
+        Ok(CliAction::Serve) => {
+            if let Err(error) = serve(io::stdin().lock(), io::stdout().lock()) {
+                eprintln!("OpenDive MCP stopped: {error}");
+                std::process::exit(1);
+            }
+        }
+        Err(message) => {
+            eprintln!("{message}\n\nUsage: opendive-mcp [--mcp] [--print-config]");
+            std::process::exit(2);
+        }
     }
+}
+
+/// What the command line asked this binary to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    /// Run the stdio MCP server (the default, and what `--mcp` asks for).
+    Serve,
+    /// Print MCP client configuration entries and exit without serving.
+    PrintConfig,
+}
+
+/// Reads the command line. This binary is the MCP server itself, so `--mcp` is
+/// accepted for symmetry with the documented `opendive --mcp` shape and simply
+/// selects the server; `--print-config` selects the configuration printer.
+fn cli_action(args: &[String]) -> Result<CliAction, String> {
+    let mut action = CliAction::Serve;
+    for arg in args {
+        match arg.as_str() {
+            "--mcp" => {}
+            "--print-config" => action = CliAction::PrintConfig,
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+    }
+    Ok(action)
+}
+
+/// The MCP client configuration entries for this server, as JSON, following the
+/// `--print-config` pattern documented for openSkydive (Apache-2.0,
+/// ThinkFlowLab): one entry per client, naming this binary as the command.
+/// Claude Code and Cursor read the `mcpServers` object; Codex reads the TOML
+/// snippet. Building this string has no side effects.
+fn print_config(command: &str) -> String {
+    let entry = json!({ "command": command, "args": [] });
+    let servers = json!({ SERVER_NAME: entry });
+    // A JSON-quoted string is also a valid TOML basic string, escapes included.
+    let codex_toml = format!(
+        "[mcp_servers.{SERVER_NAME}]\ncommand = {}\nargs = []\n",
+        serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_owned())
+    );
+    let config = json!({
+        "server": SERVER_NAME,
+        "command": command,
+        "args": [],
+        "clients": {
+            "claude-code": { "mcpServers": servers.clone() },
+            "cursor": { "mcpServers": servers },
+            "codex": { "config.toml": codex_toml },
+        },
+    });
+    serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn serve<R: BufRead, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
@@ -321,4 +388,37 @@ fn valid_id(id: &Value) -> bool {
 
 fn request_id(request: &Value) -> Value {
     request.get("id").filter(|id| valid_id(id)).cloned().unwrap_or(Value::Null)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn print_config_flag_prints_instead_of_serving() {
+        assert_eq!(cli_action(&args(&["--mcp", "--print-config"])), Ok(CliAction::PrintConfig));
+        assert_eq!(cli_action(&args(&["--print-config"])), Ok(CliAction::PrintConfig));
+        assert_eq!(cli_action(&args(&["--mcp"])), Ok(CliAction::Serve));
+        assert_eq!(cli_action(&args(&[])), Ok(CliAction::Serve));
+        assert!(cli_action(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn print_config_lists_every_client_with_this_binary_as_the_command() {
+        let printed = print_config("/opt/opendive/opendive-mcp");
+        let parsed: Value = serde_json::from_str(&printed).expect("print-config output is JSON");
+        assert_eq!(parsed["server"], SERVER_NAME);
+        assert_eq!(parsed["command"], "/opt/opendive/opendive-mcp");
+        for client in ["claude-code", "cursor"] {
+            let entry = &parsed["clients"][client]["mcpServers"][SERVER_NAME];
+            assert_eq!(entry["command"], "/opt/opendive/opendive-mcp", "{client} entry");
+            assert_eq!(entry["args"], json!([]), "{client} entry");
+        }
+        let codex = parsed["clients"]["codex"]["config.toml"].as_str().expect("codex TOML snippet");
+        assert!(codex.contains(&format!("[mcp_servers.{SERVER_NAME}]")), "codex snippet: {codex}");
+        assert!(codex.contains("/opt/opendive/opendive-mcp"), "codex snippet: {codex}");
+    }
 }
