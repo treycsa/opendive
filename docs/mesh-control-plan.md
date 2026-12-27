@@ -2,7 +2,7 @@
 
 ## Current state
 
-[Managed fleet enrollment](fleet.md) supports Windows and macOS desktop invitations and health checks. The native listener accepts requests only on the enrolled Tailscale address, verifies the actual peer with Tailscale and requires a pinned TLS client certificate. The controller also verifies its target. Each desktop approves its own goal, controls its own input and keeps its own screen and model output. Discovery alone grants no access. The CCTV wall is an existing desktop viewer on the local hub. OpenDive shares bounded feed health, without camera frames.
+[Managed fleet enrollment](fleet.md) supports Windows and macOS desktop invitations and health checks. Fleet status reports each peer's platform and currently supported goal-review, local CCTV-wall, and AgentBus-health capabilities. The native listener accepts requests only on the enrolled Tailscale address, verifies the actual peer with Tailscale and requires a pinned TLS client certificate. The controller also verifies its target. Each desktop approves its own goal, controls its own input and keeps its own screen and model output. Discovery alone grants no access. The CCTV wall is an existing desktop viewer on the local hub. OpenDive shares bounded feed health, without camera frames or webcam capture.
 
 ### Separate ScreenRead foundation
 
