@@ -13,6 +13,7 @@
 - Show live Listen In MCP roster changes in the panel and speak newly connected clients, separately identifying connection presence from participants who have actually posted.
 - Direct each active MCP host to join a user-requested all-agent Listen In exchange immediately, using its host identity and distinct caller-declared labels for actual subagents.
 - Start an explicitly requested agent debate by voice, and have connected clients challenge and revise public conclusions within the room's reply limit; speak replies with their identities at the selected speed.
+- Start a six-reply agent debate at 2× with a single hands-free utterance, or choose another supported round count and playback speed.
 - Keep spoken stop detection responsive with a short, single-pass Whisper check while preserving full-phrase transcription for user requests.
 - Let the spoken “allow camera” approval remember only the exact authenticated controller; “allow camera once” remains available for a single preview.
 - Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
