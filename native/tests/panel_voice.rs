@@ -93,6 +93,21 @@ fn speech_speed_presets_match_the_listen_in_choices() {
 }
 
 #[test]
+fn voice_can_change_spoken_speed_without_submitting_a_desktop_goal() {
+    let mut window = open();
+
+    window.say("Set speech speed to 2x.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+    assert_eq!(window.desktop.spoken.borrow().last().unwrap(), "Speech speed set to 2×.");
+
+    window.say("Set spoken speed to 1.5x.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Fast);
+    window.say("Set speech speed to normal.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Normal);
+    assert!(window.sent("send").is_empty());
+}
+
+#[test]
 fn hands_free_commands_control_listen_in_without_submitting_a_desktop_goal() {
     let mut window = open();
 
