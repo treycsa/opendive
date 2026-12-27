@@ -46,11 +46,14 @@ its user requested; the room does not launch an unattended self-improvement loop
 
 ## Current limits and next work
 
-- Add participant discovery and selection, plus per-participant voice choices. A CCTV feed remains a
-  visual source, never an agent.
-- Add participant discovery and selection, plus per-participant voice choices.
-- Add a topic and round-count control to the OpenDive panel. Today an agent or the user supplies the
-  discussion prompt through the connected MCP client.
+- `roundtable.status` lists identities after their first public post; it does not reveal which
+  clients are connected but silent. The Fleet node prefix is authenticated. The MCP client name is
+  self-reported, and the optional subagent speaker label is caller-claimed.
+- Add participant selection, per-participant voice choices, and a user-controlled round-count
+  setting. The global 1×, 1.5×, or 2× speech speed applies to all spoken output today.
+- The room does not invoke or wake models. Ask each participant through its own host to join the
+  topic and exchange the finite number of public replies you want. A CCTV feed remains a visual
+  source, never an agent.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 

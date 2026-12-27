@@ -1,5 +1,6 @@
 //! A local, bounded room for visible messages from connected MCP agents.
 
+use std::collections::HashSet;
 use std::fs;
 #[cfg(test)]
 use std::fs::FileTimes;
@@ -30,6 +31,23 @@ pub fn status() -> Result<Value, String> {
         return Ok(json!({ "active": false }));
     };
     let messages = read_messages_at(&root, &session)?;
+    let mut seen = HashSet::new();
+    let participants_observed = messages
+        .iter()
+        .filter_map(|message| {
+            let identity = message.identity();
+            if !seen.insert(identity.clone()) {
+                return None;
+            }
+            Some(json!({
+                "identity": identity,
+                "authenticated_node": message.source_node.as_deref(),
+                "node_identity_authenticated": message.source_node.is_some(),
+                "mcp_client_name": message.client.as_str(),
+                "speaker_label": message.speaker.as_deref(),
+            }))
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "active": true,
         "version": session.version,
@@ -39,6 +57,7 @@ pub fn status() -> Result<Value, String> {
         "expires_at_ms": session.expires_at_ms,
         "messages": messages.len(),
         "message_limit": session.max_messages,
+        "participants_observed": participants_observed,
     }))
 }
 
