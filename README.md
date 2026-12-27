@@ -11,7 +11,7 @@ For Windows and macOS, with any provider and any model.
 
 ## Fleet and CCTV
 
-Say **“Fleet status”** to see versions, AgentBus availability and the age of each CCTV desktop feed. On the hub computer, say **“Open CCTV wall”** to open the existing local viewer. These commands skip model inference.
+Say **“Fleet status”** to see versions, AgentBus availability and the age of each CCTV desktop feed. Say **“Open CCTV wall”** on the hub computer, or **“Open CCTV wall on all desktops”** to request target-side approval and open viewers on enrolled nodes. These commands skip model inference and never forward camera frames.
 
 After [enrollment](docs/fleet.md), say **“Ask the fleet to take a note for tomorrow”** or type **“Fleet studio, office: take a note for tomorrow”**. Each selected desktop reviews its own request. **“Stop on studio”** stops one request and **“Stop”** stops all requests from that run.
 
