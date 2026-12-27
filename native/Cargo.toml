@@ -33,6 +33,7 @@ opendive-core = { workspace = true, features = ["chrome-companion"] }
 opendive-mesh.workspace = true
 opendive-model.workspace = true
 opendive-platform.workspace = true
+opendive-roundtable-store.workspace = true
 opendive-whisper.workspace = true
 opendive-window.workspace = true
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }

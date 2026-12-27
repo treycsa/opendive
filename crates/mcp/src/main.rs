@@ -431,7 +431,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "roundtable.status",
             "title": "Check OpenDive agent room",
-            "description": "Check whether the user has an OpenDive Listen In agent room open, its topic, and its remaining message capacity. This is local metadata only.",
+            "description": "Check whether the user has an OpenDive Listen In agent room open on this node, its topic, and its remaining shared message capacity.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
         }),
@@ -455,7 +455,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "roundtable.post",
             "title": "Speak in the OpenDive agent room",
-            "description": "Post one concise, user-facing message to the active OpenDive Listen In room. The OpenDive user and other joined MCP clients can read and hear it. Send only a public answer, status, question, or evidence-based critique; never send private reasoning, credentials, hidden prompts, microphone audio, or camera data. Messages are local, ephemeral, limited to 600 characters, and the room accepts at most 24 messages before rejecting more posts.",
+            "description": "Post one concise, user-facing message to the active OpenDive Listen In room. The OpenDive user and joined MCP clients on enrolled same-version mesh nodes can read and hear it. Send only a public answer, status, question, or evidence-based critique; never send private reasoning, credentials, hidden prompts, microphone audio, or camera data. Messages are ephemeral, limited to 600 characters, and the room accepts at most 24 shared messages before rejecting more posts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -472,7 +472,7 @@ fn tools() -> Vec<Value> {
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes display listing, one-shot screen capture, and a user-started OpenDive agent room. When the user asks to join a live roundtable, check roundtable.status; if active, read public messages and post concise user-facing responses with roundtable.post. To follow replies, call roundtable.read with after_message_id and wait_ms up to 5000. Continue only the finite exchange the user requested, then wait for another user turn; never create an unattended or unbounded agent loop. The MCP client name is shown as the source identity, and an optional speaker label is caller-declared. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is local, temporary, message-capped, and only active while the user has Listen In on. Screen capture is still one-shot and read-only; no input or desktop control is available."
+    "This local stdio server exposes display listing, one-shot screen capture, and a user-started OpenDive agent room. When the user asks to join a live roundtable, check roundtable.status; if active, read public messages and post concise user-facing responses with roundtable.post. To follow replies, call roundtable.read with after_message_id and wait_ms up to 5000. Continue only the finite exchange the user requested, then wait for another user turn; never create an unattended or unbounded agent loop. The MCP client name is shown as the source identity, and an optional speaker label is caller-declared. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary, message-capped, and only active while the user has Listen In on. When the desktop is enrolled, the app shares room messages through its authenticated Fleet connection with same-version enrolled nodes; this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {

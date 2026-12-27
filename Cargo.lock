@@ -6683,6 +6683,7 @@ dependencies = [
  "dirs 7.0.0",
  "opendive-core",
  "opendive-platform",
+ "opendive-roundtable-store",
  "serde_json",
 ]
 
@@ -6736,6 +6737,7 @@ dependencies = [
  "opendive-mesh",
  "opendive-model",
  "opendive-platform",
+ "opendive-roundtable-store",
  "opendive-whisper",
  "opendive-window",
  "rustls",
@@ -6768,6 +6770,14 @@ dependencies = [
  "windows 0.62.2",
  "winreg",
  "xcap",
+]
+
+[[package]]
+name = "opendive-roundtable-store"
+version = "0.1.44"
+dependencies = [
+ "opendive-core",
+ "serde_json",
 ]
 
 [[package]]

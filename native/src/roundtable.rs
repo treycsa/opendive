@@ -1,6 +1,6 @@
 //! The user-started local room shared with OpenDive's stdio MCP clients.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,14 @@ struct State {
     active_id: Option<String>,
     seen: HashSet<String>,
     heartbeat_at_ms: u64,
+    remote_owner: Option<RemoteOwner>,
+    grants: HashMap<String, String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RemoteOwner {
+    node_id: String,
+    grant: String,
 }
 
 impl AgentRoundtable {
@@ -84,8 +92,166 @@ impl AgentRoundtable {
             state.active_id = Some(id);
             state.seen.clear();
             state.heartbeat_at_ms = started_at_ms;
+            state.remote_owner = None;
+            state.grants.clear();
         }
         Ok(session)
+    }
+
+    /// Creates an in-memory capability bound to one authenticated enrolled node id.
+    pub fn grant_to_node(&self, session_id: &str, node_id: &str) -> Result<String, String> {
+        let _lifecycle = locked(&self.lifecycle);
+        let active = self
+            .read_active()?
+            .filter(|session| session.id == session_id && session.expires_at_ms > now_ms() && self.heartbeat_is_fresh(session))
+            .ok_or_else(|| "The OpenDive Listen In room is no longer active.".to_owned())?;
+        let mut state = locked(&self.state);
+        if state.active_id.as_deref() != Some(active.id.as_str()) || state.remote_owner.is_some() || !valid_identity(node_id) {
+            return Err("A node-bound Listen In grant could not be issued.".to_owned());
+        }
+        let grant = secret_grant()?;
+        state.grants.insert(node_id.to_owned(), grant.clone());
+        Ok(grant)
+    }
+
+    pub fn grant_for_node(&self, session_id: &str, node_id: &str) -> Option<String> {
+        let state = locked(&self.state);
+        (state.active_id.as_deref() == Some(session_id) && state.remote_owner.is_none())
+            .then(|| state.grants.get(node_id).cloned())
+            .flatten()
+    }
+
+    pub fn has_node_grant(&self, session_id: &str, node_id: &str, grant: &str) -> bool {
+        self.grant_for_node(session_id, node_id).is_some_and(|expected| expected == grant)
+    }
+
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.read_active()
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.id == session_id && session.expires_at_ms > now_ms() && self.heartbeat_is_fresh(&session))
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        let state = locked(&self.state);
+        state.active_id.clone()
+    }
+
+    /// Opens a local mirror for the node-bound owner grant received over Fleet TLS.
+    pub fn join_remote(&self, session: &RoundtableSession, owner_id: &str, grant: &str) -> Result<bool, String> {
+        let _lifecycle = locked(&self.lifecycle);
+        if !valid_session(session) || !valid_identity(owner_id) || !valid_id(grant) || session.expires_at_ms <= now_ms() {
+            return Err("The remote OpenDive Listen In invitation is invalid or expired.".to_owned());
+        }
+        fs::create_dir_all(&self.root).map_err(|_| "The local agent room could not be opened.".to_owned())?;
+        protect_directory(&self.root);
+        fs::create_dir_all(self.root.join("sessions")).map_err(|_| "The local agent room could not be opened.".to_owned())?;
+        protect_directory(&self.root.join("sessions"));
+        let owner = RemoteOwner {
+            node_id: owner_id.to_owned(),
+            grant: grant.to_owned(),
+        };
+        if let Some(active) = self.read_active()? {
+            let live = active.expires_at_ms > now_ms() && self.heartbeat_is_fresh(&active);
+            if live {
+                if active.id == session.id && locked(&self.state).remote_owner.as_ref() == Some(&owner) {
+                    return Ok(false);
+                }
+                return Err("Another OpenDive Listen In room is already active on this node.".to_owned());
+            }
+            self.remove_if_current(&active.id);
+        }
+        self.cleanup_orphan_sessions();
+        let messages = self.message_folder(&session.id);
+        fs::create_dir_all(&messages).map_err(|_| "The local agent room could not be opened.".to_owned())?;
+        protect_directory(&self.root.join("sessions").join(&session.id));
+        protect_directory(&messages);
+        self.write_heartbeat(&session.id)?;
+        let bytes = serde_json::to_vec(session).map_err(|_| "The local agent room could not be written.".to_owned())?;
+        atomic_write(&self.root, "active.json", &session.id, &bytes)?;
+        let mut state = locked(&self.state);
+        state.active_id = Some(session.id.clone());
+        state.seen.clear();
+        state.heartbeat_at_ms = now_ms();
+        state.remote_owner = Some(owner);
+        state.grants.clear();
+        Ok(true)
+    }
+
+    pub fn is_remote_owner(&self, session_id: &str, owner_id: &str, grant: &str) -> bool {
+        let state = locked(&self.state);
+        state.active_id.as_deref() == Some(session_id)
+            && state
+                .remote_owner
+                .as_ref()
+                .is_some_and(|owner| owner.node_id == owner_id && owner.grant == grant)
+    }
+
+    /// Authenticates and imports a bounded sync frame from the enrolled node's TLS identity.
+    pub fn sync_from_node(
+        &self,
+        session_id: &str,
+        node_id: &str,
+        node_name: &str,
+        grant: &str,
+        after_id: Option<&str>,
+        messages: &[RoundtableMessage],
+    ) -> Result<opendive_roundtable_store::MessagePage, String> {
+        if messages.len() > 8 {
+            return Err("The remote Listen In sync frame exceeds its message limit.".to_owned());
+        }
+        let _lifecycle = locked(&self.lifecycle);
+        let authenticated = {
+            let state = locked(&self.state);
+            state.active_id.as_deref() == Some(session_id)
+                && state.remote_owner.is_none()
+                && state.grants.get(node_id).is_some_and(|expected| expected == grant)
+        };
+        if !authenticated {
+            return Err("This enrolled node does not have an active Listen In grant.".to_owned());
+        }
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        for message in messages {
+            store.ingest_authenticated(session_id, node_name, message)?;
+        }
+        store.read_after(session_id, after_id, 8)
+    }
+
+    pub fn remote_page(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        grant: &str,
+        after_id: Option<&str>,
+    ) -> Result<opendive_roundtable_store::MessagePage, String> {
+        if !self.is_remote_owner(session_id, owner_id, grant) {
+            return Err("The remote OpenDive Listen In room is no longer active.".to_owned());
+        }
+        opendive_roundtable_store::RoomStore::new(&self.root).read_after(session_id, after_id, 8)
+    }
+
+    pub fn ingest_owner_messages(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        grant: &str,
+        owner_name: &str,
+        messages: &[RoundtableMessage],
+    ) -> Result<(), String> {
+        if messages.len() > 8 || !self.is_remote_owner(session_id, owner_id, grant) {
+            return Err("The remote OpenDive Listen In sync frame is invalid.".to_owned());
+        }
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        for message in messages {
+            store.ingest_owner_relay(session_id, owner_name, message)?;
+        }
+        Ok(())
+    }
+
+    pub fn leave_remote(&self, session_id: &str, owner_id: &str, grant: &str) {
+        if self.is_remote_owner(session_id, owner_id, grant) {
+            self.stop();
+        }
     }
 
     pub fn stop(&self) {
@@ -97,6 +263,23 @@ impl AgentRoundtable {
             }
         }
         locked(&self.state).seen.clear();
+        let mut state = locked(&self.state);
+        state.remote_owner = None;
+        state.grants.clear();
+    }
+
+    /// Adds a public message after the caller has authenticated its Fleet node identity.
+    #[cfg(test)]
+    pub fn post_from_node(
+        &self,
+        session_id: &str,
+        node_name: &str,
+        client: &str,
+        speaker: Option<&str>,
+        text: &str,
+    ) -> Result<RoundtableMessage, String> {
+        let _lifecycle = locked(&self.lifecycle);
+        opendive_roundtable_store::RoomStore::new(&self.root).post(session_id, client, Some(node_name), speaker, text)
     }
 
     pub fn poll(&self) -> Vec<RoundtableMessage> {
@@ -289,12 +472,24 @@ fn valid_message(message: &RoundtableMessage, session: &RoundtableSession) -> bo
         && message.session_id == session.id
         && valid_id(&message.id)
         && valid_identity(&message.client)
+        && message.source_node.as_ref().is_none_or(|node| valid_identity(node))
         && message
             .speaker
             .as_ref()
             .is_none_or(|speaker| speaker.is_empty() || valid_identity(speaker))
         && !message.text.trim().is_empty()
         && message.text.chars().count() <= ROUNDTABLE_MAX_TEXT_CHARS
+}
+
+fn valid_session(session: &RoundtableSession) -> bool {
+    session.version == ROUNDTABLE_VERSION
+        && valid_id(&session.id)
+        && session.topic.chars().count() <= MAX_TOPIC_CHARS
+        && session.max_messages > 0
+        && session.max_messages <= ROUNDTABLE_MAX_MESSAGES
+        && session.started_at_ms <= now_ms().saturating_add(60_000)
+        && session.expires_at_ms > session.started_at_ms
+        && session.expires_at_ms.saturating_sub(session.started_at_ms) <= ROUNDTABLE_TTL_MS
 }
 
 fn valid_identity(value: &str) -> bool {
@@ -369,6 +564,12 @@ fn unique_id() -> String {
     )
 }
 
+fn secret_grant() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "A secure Listen In room grant could not be generated.".to_owned())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -411,6 +612,7 @@ mod tests {
                 id: id.to_owned(),
                 session_id: session.id.clone(),
                 client: client.to_owned(),
+                source_node: None,
                 speaker: speaker.map(str::to_owned),
                 text: text.to_owned(),
                 created_at_ms: timestamp,
@@ -444,6 +646,7 @@ mod tests {
             id: "00000000000000000000000000000003".to_owned(),
             session_id: session.id.clone(),
             client: "Muse".to_owned(),
+            source_node: None,
             speaker: None,
             text: "x".repeat(ROUNDTABLE_MAX_TEXT_CHARS + 1),
             created_at_ms: now_ms(),
@@ -453,5 +656,123 @@ mod tests {
         assert!(room.poll().is_empty());
         room.stop();
         let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
+    fn authenticated_node_messages_share_the_local_mcp_writer_contract() {
+        let local = temp_root();
+        let room = AgentRoundtable::new(&local);
+        let session = room.start("Review the mesh bridge").unwrap();
+
+        let message = room
+            .post_from_node(&session.id, "rjs-air", "Codex", Some("Reviewer"), "Use the node-bound grant.")
+            .unwrap();
+
+        assert_eq!(message.identity(), "rjs-air · Codex / Reviewer");
+        assert_eq!(room.poll(), vec![message]);
+        room.stop();
+        let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
+    fn room_sync_grants_are_bound_to_the_authenticated_node_and_import_public_messages() {
+        let local = temp_root();
+        let room = AgentRoundtable::new(&local);
+        let session = room.start("Listen In across enrolled nodes").unwrap();
+        let node_id = "tailscale-node-1234567890";
+        let grant = room.grant_to_node(&session.id, node_id).unwrap();
+        assert!(room.has_node_grant(&session.id, node_id, &grant));
+        assert!(!room.has_node_grant(&session.id, "different-node-123456", &grant));
+        assert!(!room.has_node_grant(&session.id, node_id, "different-grant-123456"));
+
+        let message = RoundtableMessage {
+            version: ROUNDTABLE_VERSION,
+            id: "00000000000000000000000000000008".to_owned(),
+            session_id: session.id.clone(),
+            client: "Muse Code".to_owned(),
+            source_node: None,
+            speaker: Some("Reviewer".to_owned()),
+            text: "Share the result with the room.".to_owned(),
+            created_at_ms: now_ms(),
+        };
+        assert!(
+            room.sync_from_node(&session.id, "different-node-123456", "air", &grant, None, &[])
+                .is_err()
+        );
+        let page = room
+            .sync_from_node(&session.id, node_id, "rjs-air", &grant, None, std::slice::from_ref(&message))
+            .unwrap();
+        assert_eq!(page.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+
+        room.stop();
+        let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
+    fn remote_room_join_is_owned_by_one_node_and_closes_on_stop() {
+        let local = temp_root();
+        let room = AgentRoundtable::new(&local);
+        let local_session = room.start("Keep the current local room").unwrap();
+        let session = RoundtableSession {
+            version: ROUNDTABLE_VERSION,
+            id: unique_id(),
+            topic: "Remote Listen In".to_owned(),
+            started_at_ms: now_ms(),
+            expires_at_ms: now_ms() + ROUNDTABLE_TTL_MS,
+            max_messages: ROUNDTABLE_MAX_MESSAGES,
+        };
+        let owner_id = "tailscale-owner-123456789";
+        let grant = unique_id();
+        assert!(room.join_remote(&session, owner_id, &grant).is_err());
+        assert!(room.is_active(&local_session.id));
+        room.stop();
+        assert!(room.join_remote(&session, owner_id, &grant).unwrap());
+        assert!(!room.join_remote(&session, owner_id, &grant).unwrap());
+        assert!(!room.is_remote_owner(&session.id, "different-owner-123456", &grant));
+        assert!(room.is_remote_owner(&session.id, owner_id, &grant));
+
+        room.leave_remote(&session.id, owner_id, &grant);
+        assert!(!room.is_active(&session.id));
+        let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
+    fn remote_room_exchange_syncs_public_posts_in_both_directions_with_node_identity() {
+        let owner_local = temp_root();
+        let node_local = temp_root();
+        let owner = AgentRoundtable::new(&owner_local);
+        let node = AgentRoundtable::new(&node_local);
+        let session = owner.start("Listen In bridge exchange").unwrap();
+        let node_id = "tailscale-node-abcdefghij";
+        let grant = owner.grant_to_node(&session.id, node_id).unwrap();
+        node.join_remote(&session, "tailscale-owner-abcdefghij", &grant).unwrap();
+
+        let node_message = opendive_roundtable_store::RoomStore::new(&node_local.join("roundtable"))
+            .post(&session.id, "Muse Code", None, Some("Reviewer"), "Node message reaches the owner.")
+            .unwrap();
+        let owner_page = owner
+            .sync_from_node(&session.id, node_id, "rjs-air", &grant, None, std::slice::from_ref(&node_message))
+            .unwrap();
+        assert_eq!(owner_page.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+
+        let owner_message = opendive_roundtable_store::RoomStore::new(&owner_local.join("roundtable"))
+            .post(&session.id, "Codex", None, None, "The owner reply reaches the node.")
+            .unwrap();
+        let reply = owner
+            .sync_from_node(&session.id, node_id, "rjs-air", &grant, Some(&node_message.id), &[])
+            .unwrap();
+        assert_eq!(reply.messages, vec![owner_message.clone()]);
+        node.ingest_owner_messages(&session.id, "tailscale-owner-abcdefghij", &grant, "teespc", &reply.messages)
+            .unwrap();
+        let mirrored = node.poll();
+        assert_eq!(
+            mirrored.iter().find(|message| message.id == owner_message.id).unwrap().identity(),
+            "teespc · Codex"
+        );
+
+        owner.stop();
+        node.leave_remote(&session.id, "tailscale-owner-abcdefghij", &grant);
+        let _ = fs::remove_dir_all(owner_local);
+        let _ = fs::remove_dir_all(node_local);
     }
 }
