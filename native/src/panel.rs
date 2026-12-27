@@ -61,30 +61,35 @@ fn spoken_command(words: &str) -> String {
 fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>)> {
     let words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
     let lower = words.to_ascii_lowercase();
-    ["start roundtable about ", "start listen in about "]
-        .into_iter()
-        .find_map(|prefix| {
-            if !lower.starts_with(prefix) {
-                return None;
-            }
-            let topic = words.get(prefix.len()..)?.trim();
-            if topic.is_empty() {
-                return None;
-            }
-            let lower_topic = topic.to_ascii_lowercase();
-            let Some(index) = lower_topic.rfind(" for ") else {
-                return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
-            };
-            let count = topic[index + 5..].trim().to_ascii_lowercase();
-            let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
-                return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
-            };
-            let topic = topic[..index]
-                .trim()
-                .trim_end_matches(|character: char| ",.!?".contains(character))
-                .trim();
-            (!topic.is_empty()).then_some((topic, roundtable_count(count)))
-        })
+    [
+        "start agent debate about ",
+        "start debate about ",
+        "start roundtable about ",
+        "start listen in about ",
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        if !lower.starts_with(prefix) {
+            return None;
+        }
+        let topic = words.get(prefix.len()..)?.trim();
+        if topic.is_empty() {
+            return None;
+        }
+        let lower_topic = topic.to_ascii_lowercase();
+        let Some(index) = lower_topic.rfind(" for ") else {
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+        };
+        let count = topic[index + 5..].trim().to_ascii_lowercase();
+        let Some(count) = count.strip_suffix(" rounds").or_else(|| count.strip_suffix(" round")) else {
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS)));
+        };
+        let topic = topic[..index]
+            .trim()
+            .trim_end_matches(|character: char| ",.!?".contains(character))
+            .trim();
+        (!topic.is_empty()).then_some((topic, roundtable_count(count)))
+    })
 }
 
 fn roundtable_count(value: &str) -> Option<u8> {
