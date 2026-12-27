@@ -1707,6 +1707,17 @@ impl CompanionPairingSession {
         self.state
     }
 
+    /// Returns the exact acknowledgement that should be resent while the controller's final
+    /// completion receipt is missing. The controller may replay its receipt after an interrupted
+    /// socket write, so retries must use the original signed acknowledgement.
+    pub fn acknowledgement_for_retry(&self) -> Option<&PairingSignature> {
+        if self.state == CompanionPairingState::AcknowledgementSent {
+            self.acknowledgement.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Refreshes the local deadline and returns the visible state, transitioning live sessions to
     /// [`CompanionPairingState::Expired`] when their deadline has passed.
     pub fn refresh_state(&mut self, now: Instant) -> CompanionPairingState {
@@ -1714,9 +1725,11 @@ impl CompanionPairingSession {
             return self.state;
         }
         let deadline = match self.state {
-            CompanionPairingState::AwaitingGrantApproval | CompanionPairingState::AcknowledgementSent => {
-                self.completion_expires_at.unwrap_or(self.expires_at)
-            }
+            CompanionPairingState::AwaitingGrantApproval => self.completion_expires_at.unwrap_or(self.expires_at),
+            // After the companion has approved and signed the grant, the controller may already
+            // have committed the node while every receipt write is lost. Keep the exact grant
+            // and acknowledgement retryable until the controller receipt arrives.
+            CompanionPairingState::AcknowledgementSent => return self.state,
             CompanionPairingState::AwaitingLocalConsent | CompanionPairingState::AwaitingControllerGrant => self.expires_at,
             CompanionPairingState::Paired | CompanionPairingState::Declined | CompanionPairingState::Expired => unreachable!(),
         };
@@ -1819,16 +1832,12 @@ impl CompanionPairingSession {
 
     /// Accepts the controller's final receipt only after validating the exact grant and signed
     /// acknowledgement retained by this companion session. Once local grant approval has been
-    /// signed, the session waits for this receipt beyond the offer deadline, up to the bounded
-    /// grant completion deadline, so a delayed socket write can be retried. A receipt only records
-    /// pairing; remote sessions must separately check current controller-side authorization.
-    pub fn confirm_controller_completion(&mut self, receipt: &PairingCompletionReceipt, now: Instant) -> Result<(), PairingError> {
+    /// signed, the exact acknowledgement remains retryable until the controller's receipt arrives.
+    /// The controller may replay that receipt while the node remains authorized. A receipt only
+    /// records pairing; remote sessions must separately check current controller-side authorization.
+    pub fn confirm_controller_completion(&mut self, receipt: &PairingCompletionReceipt) -> Result<(), PairingError> {
         if self.state != CompanionPairingState::AcknowledgementSent {
             return Err(PairingError::InvalidCompletionReceipt);
-        }
-        if now >= self.completion_expires_at.unwrap_or(self.expires_at) {
-            self.refresh_state(now);
-            return Err(PairingError::Expired);
         }
         let grant = self.grant.as_ref().ok_or(PairingError::InvalidCompletionReceipt)?;
         let acknowledgement = self.acknowledgement.as_ref().ok_or(PairingError::InvalidCompletionReceipt)?;
@@ -3043,7 +3052,7 @@ mod companion_pairing_session_tests {
     }
 
     #[test]
-    fn an_approved_grant_opens_a_bounded_completion_window_past_offer_expiry() {
+    fn accepted_acknowledgement_can_recover_a_lost_receipt_after_the_completion_window() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(1));
         let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
@@ -3058,20 +3067,48 @@ mod companion_pairing_session_tests {
             .approve_grant(now + Duration::from_secs(1))
             .expect("controller grant opens a bounded review window");
         assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
+        assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
         let after_offer_deadline = now + Duration::from_secs(1);
         let (_, receipt) = setup
             .manager
-            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, after_offer_deadline)
+            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement.clone(), after_offer_deadline)
             .expect("controller accepts the exact acknowledgement through the completion window");
+        let after_completion_window = after_offer_deadline + DEFAULT_PAIRING_COMPLETION_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            setup.session.refresh_state(after_completion_window),
+            CompanionPairingState::AcknowledgementSent,
+            "the companion keeps an accepted acknowledgement available until its receipt arrives"
+        );
+        let (_, replayed_receipt) = setup
+            .manager
+            .acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, after_completion_window)
+            .expect("controller replays a committed receipt after the original completion window");
+        assert_eq!(replayed_receipt, receipt);
         setup
             .session
-            .confirm_controller_completion(&receipt, after_offer_deadline)
-            .expect("companion accepts the receipt after the original offer deadline");
+            .confirm_controller_completion(&replayed_receipt)
+            .expect("companion accepts the delayed replayed receipt");
         assert_eq!(setup.session.state(), CompanionPairingState::Paired);
     }
 
     #[test]
-    fn uncompleted_grant_expires_at_the_bounded_completion_deadline() {
+    fn companion_rejects_a_controller_grant_delivered_after_offer_expiry() {
+        let now = Instant::now();
+        let mut setup = setup(now, Duration::from_secs(1));
+        let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
+        let grant_at = now + Duration::from_millis(999);
+        let grant = controller_grant(&mut setup.manager, &setup.offer, &response, grant_at);
+
+        assert_eq!(
+            setup.session.receive_controller_grant(grant, now + Duration::from_secs(1)),
+            Err(PairingError::Expired),
+            "the completion window begins only after the grant reaches the companion before offer expiry"
+        );
+        assert_eq!(setup.session.state(), CompanionPairingState::Expired);
+    }
+
+    #[test]
+    fn controller_rejects_an_ack_received_after_its_completion_deadline() {
         let now = Instant::now();
         let mut setup = setup(now, Duration::from_secs(1));
         let response = consent(&mut setup.session, &setup.offer, now).expect("explicit first consent");
@@ -3083,10 +3120,8 @@ mod companion_pairing_session_tests {
         let acknowledgement = setup.session.approve_grant(now).expect("explicit second consent");
         let after_completion_deadline = now + DEFAULT_PAIRING_COMPLETION_WINDOW + Duration::from_secs(1);
 
-        assert_eq!(
-            setup.session.refresh_state(after_completion_deadline),
-            CompanionPairingState::Expired
-        );
+        assert_eq!(setup.session.refresh_state(after_completion_deadline), CompanionPairingState::AcknowledgementSent);
+        assert_eq!(setup.session.acknowledgement_for_retry(), Some(&acknowledgement));
         assert_eq!(
             setup.manager.acknowledge_grant_with_receipt(setup.offer.id, acknowledgement, after_completion_deadline),
             Err(PairingError::Expired)
@@ -3150,7 +3185,7 @@ mod companion_pairing_session_tests {
         assert!(serde_json::from_value::<PairingCompletionReceipt>(value).is_err());
         setup
             .session
-            .confirm_controller_completion(&decoded, now)
+            .confirm_controller_completion(&decoded)
             .expect("companion verifies final controller receipt");
         assert_eq!(setup.session.state(), CompanionPairingState::Paired);
     }
@@ -3204,7 +3239,7 @@ mod companion_pairing_session_tests {
         assert_eq!(setup.session.state(), CompanionPairingState::AcknowledgementSent);
         setup
             .session
-            .confirm_controller_completion(&receipt, now)
+            .confirm_controller_completion(&receipt)
             .expect("the retained exact acknowledgement still verifies");
         assert_eq!(setup.session.state(), CompanionPairingState::Paired);
     }
@@ -3228,7 +3263,7 @@ mod companion_pairing_session_tests {
         );
         setup
             .session
-            .confirm_controller_completion(&receipt, now + Duration::from_secs(2))
+            .confirm_controller_completion(&receipt)
             .expect("late receipt still completes the already-approved pairing");
         assert_eq!(setup.session.state(), CompanionPairingState::Paired);
     }
