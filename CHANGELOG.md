@@ -1,17 +1,14 @@
 # Changelog
 
-## Unreleased
-
-- Let a user start a bounded agent discussion with one to six replies per participant; enforce each participant's cap across enrolled same-version nodes and expose remaining turns through the MCP room tools.
-- Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
-- Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
-- Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
-
-## 0.1.44 - 2026-12-27
+## 0.1.45 - 2026-12-27
 
 - Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.
 - Keep camera consent and stop speech local on a start-muted Mac; unrelated speech is not submitted as a task.
 - Keep CCTV feed-health and local-wall behavior separate. This release does not stream CCTV feeds or send webcam frames to models or agents.
+- Queue Listen In progress speech without interrupting an utterance already playing; coalesce stale updates per source and cancel queued speech on mute or stop.
+- Open a temporary local room during Listen In so connected MCP agents can exchange bounded public messages that OpenDive displays and speaks.
+- Allow one to six public replies per MCP participant in Listen In, two by default, and expose the remaining turns through MCP.
+- Bundle the local MCP server in the Windows portable and MSI packages, plus the macOS app package, so installed clients can join Listen In.
 
 ## 0.1.43 - 2026-12-27
 
