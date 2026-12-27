@@ -5,6 +5,7 @@
 
 use thiserror::Error;
 
+use crate::Stop;
 use crate::frame::Frame;
 use crate::geometry::Scale;
 use crate::sound::Sound;
@@ -115,6 +116,14 @@ pub trait Model {
     }
 }
 
+/// A model asked for public conversation text without a picture, audio, or computer tools.
+///
+/// Listen In uses this separate interface so a model participant can only receive the room topic
+/// and public transcript. `stop` is shared with the room lifecycle and cancels an in-flight answer.
+pub trait TextModel: Send {
+    fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError>;
+}
+
 /// Lets an agent be given whichever model was chosen while the app runs.
 impl<M: Model + ?Sized> Model for Box<M> {
     fn next(&mut self, ask: &Ask<'_>) -> Result<String, ModelError> {
@@ -154,5 +163,11 @@ impl<M: Model + ?Sized> Model for Box<M> {
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<String, ModelError> {
         (**self).next_audio_stream_until(ask, audio, on_delta, should_stop)
+    }
+}
+
+impl<M: TextModel + ?Sized> TextModel for Box<M> {
+    fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        (**self).answer_text(system, prompt, stop)
     }
 }

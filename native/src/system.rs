@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use opendive_core::log as words;
+use opendive_core::roundtable::RoundtableSession;
 use opendive_core::{
     Agent, Command, Consent, Ending, Error, Event, Executor, FRAME_WIDTH, Mode, Model, ModelError, Phrases, Said, Session, Sound, Step,
-    Stop, Written,
+    Stop, TextModel, Written,
 };
 use opendive_model::{
     ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
@@ -79,6 +80,54 @@ fn use_remote_speech(allow_remote_audio: bool, realtime_audio_selected: bool) ->
 }
 
 type Computer = Session<SystemScreen, MainInput>;
+
+/// Invites this node's selected model into an already user-started Listen In room. Its worker gets
+/// only the topic and public text transcript; the provider receives no screen, microphone or camera.
+pub(crate) fn start_configured_model_participant(
+    roundtable: Arc<AgentRoundtable>,
+    settings_path: &Path,
+    node_name: Option<String>,
+    session: RoundtableSession,
+    counter: Counter,
+) -> Result<bool, String> {
+    let settings = Settings::read(settings_path).ok_or_else(|| "This desktop has no saved model setup.".to_owned())?;
+    let (provider, model_name, model): (&str, String, Box<dyn TextModel>) = match settings.provider {
+        Provider::ChatGpt => (
+            "ChatGPT",
+            settings.model.clone().unwrap_or_else(|| "subscription default".to_owned()),
+            Box::new(CodexModel::installed(settings.model.clone())),
+        ),
+        Provider::Ollama => {
+            let model_name = settings.model.clone().unwrap_or_default();
+            ("Ollama", model_name.clone(), Box::new(OllamaModel::installed(model_name)))
+        }
+        provider => {
+            let config = Config::from_settings(&settings).map_err(|error| error.to_string())?;
+            if config.is_realtime_vision() {
+                return Err("The selected OpenAI Realtime model cannot join a text-only Listen In room.".to_owned());
+            }
+            let name = config.model.clone();
+            let label = match provider {
+                Provider::OpenRouter => "OpenRouter",
+                Provider::OpenAi => "OpenAI",
+                Provider::Other => "Custom server",
+                Provider::ChatGpt | Provider::Ollama => unreachable!(),
+            };
+            let model_counter = counter.clone();
+            (
+                label,
+                name,
+                Box::new(ChatModel::over_http(config).with_spent(move |spent| model_counter.count(spent))),
+            )
+        }
+    };
+    let label: String = format!("{provider} · {model_name}")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(80)
+        .collect();
+    roundtable.start_text_participant(session, node_name, label, model)
+}
 
 /// Load local speech recognition only when a custom server needs a fallback.
 fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>) -> Option<Writer> {
@@ -568,7 +617,6 @@ impl SystemDesktop {
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
         let roundtable = Arc::new(AgentRoundtable::new(&folders.local));
-        crate::fleet::start(&folders.local, signals.clone(), roundtable.clone());
         schedule_local_model_warmup(&folders);
         let remote_audio_allowed = Arc::new(AtomicBool::new(folders.read_voice_preferences().allow_remote_audio));
         let pointer_speed = Arc::new(AtomicU8::new(
@@ -595,19 +643,29 @@ impl SystemDesktop {
         start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
         let roundtable_feed_stop = Arc::new(AtomicBool::default());
         start_roundtable_feed(roundtable.clone(), signals.clone(), roundtable_feed_stop.clone());
+        let fleet_local = folders.local.clone();
+        let fleet_settings = folders.settings();
+        let desk = Arc::new(Desk {
+            session: Mutex::new(session),
+            stop,
+            said: Said::default(),
+            consent: Consent::default(),
+            working: AtomicBool::default(),
+            fetching: Mutex::default(),
+            counting: Arc::default(),
+            folders,
+            signals,
+            chrome,
+        });
+        crate::fleet::start(
+            &fleet_local,
+            &fleet_settings,
+            desk.counter(),
+            desk.signals.clone(),
+            roundtable.clone(),
+        );
         Self {
-            desk: Arc::new(Desk {
-                session: Mutex::new(session),
-                stop,
-                said: Said::default(),
-                consent: Consent::default(),
-                working: AtomicBool::default(),
-                fetching: Mutex::default(),
-                counting: Arc::default(),
-                folders,
-                signals,
-                chrome,
-            }),
+            desk,
             keys,
             speaking,
             speaking_active,
@@ -1147,9 +1205,20 @@ impl Desktop for SystemDesktop {
         self.listen_in_speech.message(id, identity, text, speed)
     }
 
-    fn start_roundtable(&self, topic: &str, max_agent_turns: u8) -> Result<(), String> {
+    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
         let session = self.roundtable.start(topic, max_agent_turns)?;
-        crate::fleet::start_listen_in(session, self.roundtable.clone());
+        if include_configured_models {
+            if let Err(error) = start_configured_model_participant(
+                self.roundtable.clone(),
+                &self.desk.folders.settings(),
+                None,
+                session.clone(),
+                self.desk.counter(),
+            ) {
+                log::write(&format!("local configured model did not join Listen In: {error}"));
+            }
+        }
+        crate::fleet::start_listen_in(session, self.roundtable.clone(), include_configured_models);
         Ok(())
     }
 
@@ -1820,14 +1889,15 @@ impl Desk {
 }
 
 /// Adds what an answer cost to the total, and tells the panel both.
-struct Counter {
+#[derive(Clone)]
+pub(crate) struct Counter {
     file: PathBuf,
     signals: Signals,
     counting: Arc<Mutex<()>>,
 }
 
 impl Counter {
-    fn count(&self, spent: Spent) {
+    pub(crate) fn count(&self, spent: Spent) {
         let _counting = locked(&self.counting);
         let mut total = Spent::read(&self.file);
         total += spent;

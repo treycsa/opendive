@@ -113,7 +113,7 @@ impl RoomStore {
         }
         let participant_turns = existing
             .iter()
-            .filter(|message| same_participant(message, &client, speaker.as_deref()))
+            .filter(|message| same_participant(message, source_node.as_deref(), &client, speaker.as_deref()))
             .count();
         if participant_turns >= usize::from(session.max_agent_turns) {
             return Err("Your participant reached the reply limit for this Listen In roundtable.".to_owned());
@@ -485,15 +485,22 @@ impl RoomStore {
             return Err("This OpenDive agent room reached its message limit. Start a new Listen In room to continue.".to_owned());
         }
         let mut canonical = message.clone();
+        if !preserve_owner_attribution || canonical.source_node.is_none() {
+            canonical.source_node = Some(authenticated_node);
+        }
         let participant_turns = existing
             .iter()
-            .filter(|existing| same_participant(existing, &canonical.client, canonical.speaker.as_deref()))
+            .filter(|existing| {
+                same_participant(
+                    existing,
+                    canonical.source_node.as_deref(),
+                    &canonical.client,
+                    canonical.speaker.as_deref(),
+                )
+            })
             .count();
         if participant_turns >= usize::from(session.max_agent_turns) {
             return Err("This participant reached the reply limit for the active Listen In roundtable.".to_owned());
-        }
-        if !preserve_owner_attribution || canonical.source_node.is_none() {
-            canonical.source_node = Some(authenticated_node);
         }
         canonical.created_at_ms = next_timestamp(&existing);
         write_message(&folder, &canonical)?;
@@ -637,8 +644,8 @@ fn fresh_presence_count(folder: &Path) -> usize {
         .count()
 }
 
-fn same_participant(message: &RoundtableMessage, client: &str, speaker: Option<&str>) -> bool {
-    message.client == client && message.speaker.as_deref() == speaker
+fn same_participant(message: &RoundtableMessage, source_node: Option<&str>, client: &str, speaker: Option<&str>) -> bool {
+    message.source_node.as_deref() == source_node && message.client == client && message.speaker.as_deref() == speaker
 }
 
 fn next_timestamp(messages: &[RoundtableMessage]) -> u64 {
@@ -1047,6 +1054,33 @@ mod tests {
         assert_eq!(second.messages[0].identity(), "origin-node · Muse Code / Reviewer");
         assert_eq!(second.cursor.as_deref(), Some(relayed.id.as_str()));
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reply_limits_are_scoped_to_the_authenticated_node_and_model_identity() {
+        let root = temp_root();
+        let session = active_room(&root, 12, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let message = |id: u8| RoundtableMessage {
+            version: ROUNDTABLE_VERSION,
+            id: format!("0000000000000000000000000000000{id:x}"),
+            session_id: session.id.clone(),
+            client: "OpenDive model".to_owned(),
+            source_node: None,
+            speaker: Some("openai/gpt-test".to_owned()),
+            text: "A bounded public answer.".to_owned(),
+            created_at_ms: now_ms(),
+        };
+
+        assert!(store.ingest_authenticated(&session.id, "rjs-air", &message(1)).unwrap());
+        assert!(store.ingest_authenticated(&session.id, "rjs-air", &message(2)).unwrap());
+        assert!(store.ingest_authenticated(&session.id, "rjs-tower", &message(3)).unwrap());
+        assert!(store.ingest_authenticated(&session.id, "rjs-air", &message(4)).is_err());
+
+        let messages = store.read_after(&session.id, None, 12).unwrap().messages;
+        assert_eq!(messages[0].source_node.as_deref(), Some("rjs-air"));
+        assert_eq!(messages[2].source_node.as_deref(), Some("rjs-tower"));
         let _ = fs::remove_dir_all(root);
     }
 

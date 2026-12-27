@@ -1,4 +1,4 @@
-use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size};
+use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size, Stop, TextModel};
 use opendive_model::codex::Offered;
 use opendive_model::fakes::FakeTransport;
 use opendive_model::ollama::{OllamaModel, State, state_of};
@@ -163,6 +163,32 @@ fn other_local_vision_models_keep_pixel_coordinates() {
     let posted = transport.posted();
     let instructions = posted[0].body["messages"][0]["content"].as_str().unwrap();
     assert!(instructions.contains("X and Y are pixels"));
+}
+
+#[test]
+fn text_conversation_uses_local_text_without_images_and_honors_stop() {
+    let reply = r#"{"message":{"role":"assistant","content":"The local model adds a concise point."},"done":true}"#;
+    let transport = FakeTransport::answering(200, reply);
+    let mut model = OllamaModel::new("qwen3.5:9b".into(), transport.clone());
+    let stop = Stop::default();
+
+    assert_eq!(
+        model.answer_text("public rules", "Topic and public transcript", &stop).unwrap(),
+        "The local model adds a concise point."
+    );
+    let request = &transport.posted()[0];
+    assert_eq!(request.url, "http://127.0.0.1:11434/api/chat");
+    assert_eq!(request.body["messages"][0]["content"], "public rules");
+    assert_eq!(request.body["messages"][1]["content"], "Topic and public transcript");
+    assert!(request.body.get("tools").is_none());
+    assert!(request.body.to_string().find("image").is_none());
+
+    let stopped_transport = FakeTransport::answering(200, reply);
+    let mut model = OllamaModel::new("qwen3.5:9b".into(), stopped_transport.clone());
+    let stopped = Stop::default();
+    stopped.ask();
+    assert_eq!(model.answer_text("system", "prompt", &stopped), Err(ModelError::Stopped));
+    assert!(stopped_transport.posted().is_empty());
 }
 
 #[test]

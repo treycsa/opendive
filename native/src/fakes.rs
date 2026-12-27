@@ -86,6 +86,8 @@ pub struct FakeDesktop {
     pub requests: RefCell<Vec<String>>,
     /// Spoken phrases, kept separately from request tracking for voice-feedback assertions.
     pub spoken: RefCell<Vec<String>>,
+    /// Rooms the panel actually opened, including whether configured providers were authorized.
+    pub roundtables: RefCell<Vec<(String, u8, bool)>>,
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
@@ -139,6 +141,7 @@ impl Default for FakeDesktop {
         Self {
             requests: RefCell::default(),
             spoken: RefCell::default(),
+            roundtables: RefCell::default(),
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone {
                 id: "test:microphone".to_owned(),
@@ -619,6 +622,13 @@ impl Desktop for FakeDesktop {
 
     fn speak(&self, text: &str) {
         self.spoken.borrow_mut().push(text.to_owned());
+    }
+
+    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
+        self.roundtables
+            .borrow_mut()
+            .push((topic.to_owned(), max_agent_turns, include_configured_models));
+        Ok(())
     }
 
     fn open_logs(&self) -> Result<(), String> {

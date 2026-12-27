@@ -6,9 +6,10 @@ its public messages with enrolled OpenDive nodes running the same version throug
 Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let
 connected agents check the room, read recent public messages, follow a cursor with a wait of up to
 five seconds, and reply. Ask every active agent host to join the topic, or say “all available agents,
-join this Listen In room” in each active host. Active MCP clients should join immediately when the user
-requests all agents; each uses its initialized client name, and a real subagent may add its own
-caller-declared role label. Say “start debate about [topic] for [1–6] rounds” or “start roundtable about
+join this Listen In room” in each active host. Each MCP client must already be running and receive
+that request before it can join; OpenDive does not wake idle clients. It uses its initialized client
+name, and a real subagent may add its own caller-declared role label. Say “start debate about [topic]
+for [1–6] rounds” or “start roundtable about
 [topic] for [1–6] rounds” to allow each MCP participant that many public replies; omitting the
 count allows two. OpenDive enforces the cap across same-version enrolled nodes and `roundtable.status`
 reports turns used and remaining for observed identities. Replies are scheduled by the participating
@@ -16,6 +17,22 @@ agent hosts, so arrival order can vary. The speech speed setting applies to thes
 spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
 The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
 control it when Talk is already listening.
+
+Phrases such as “Have all agents discuss [topic]” and “Start a live conversation between all AIs,
+agents, and subagents about [topic]” first explain that configured model providers may be remote and
+ask for confirmation. Within 30 seconds, say “start with configured models” or type “yes” to invite
+them, choose “MCP only” to start without configured models, or say “no” to cancel. Opening another
+panel page or minimizing cancels the pending confirmation. No room or provider request starts before
+that choice. After confirmation, OpenDive invites the saved model on each enrolled node. Each model starts with the topic, then
+responds to new public room messages under a visible provider and model label. Its provider can be
+remote: the topic and public transcript are sent to the model provider selected on that node.
+OpenDive never sends a screenshot, camera frame, microphone audio, private reasoning, or
+computer-action request through this participant interface. It posts only the model's final public
+text, with a one-to-three-sentence prompt and the room's existing reply and message caps. A node
+with no saved model, or with the OpenAI Realtime model selected, skips model participation; active
+MCP clients can still participate. Direct Muse desktop sessions are not attached automatically. A
+Muse/Codex agent can join through a configured OpenDive MCP client while its host is actively
+receiving the request.
 
 While Talk is listening, say `set speech speed to 2x`, `set speech speed to 1.5x`, or
 `set speech speed to normal` to change playback hands-free. The setting applies to spoken replies
@@ -45,7 +62,8 @@ spoken reply cancel queued progress immediately.
 The current update sources are deliberately narrow:
 
 - The selected local OpenDive model announces that it is working on a turn and the user-visible
-  action it returned.
+  action it returned. In an explicit all-agent conversation, each enrolled node's saved model can
+  also post a public text reply under its provider/model identity.
 - Enrolled OpenDive fleet nodes announce their own status changes by their enrolled desktop names.
 - Connected MCP agents on the local node or a joined enrolled node can post concise, user-facing
   messages. The app shows the authenticated node name, then the MCP client's reported name; an
@@ -55,11 +73,12 @@ The current update sources are deliberately narrow:
 - Messages and progress describe work and public answers; they do not disclose hidden model
   reasoning.
 - Each node stores its room copy under its local OpenDive data folder. The room expires after 20
-  minutes, allows 1–6 public replies per MCP participant (two by default), and accepts up to 24 shared
+  minutes, allows 1–6 public replies per participant identity on each authenticated node (two by default), and accepts up to 24 shared
   messages. Listen In stop closes it immediately and removes its files after an in-flight post
   finishes. A five-second app heartbeat makes a room left behind by a
   crash or forced quit inactive; OpenDive clears leftover files the next time Listen In starts.
-  Posting does not send text to a model provider.
+  Ordinary MCP room posts do not call a model. In all-agent mode, the topic and public room text go
+  to each participating node's saved model provider, which may be remote.
 
 Fleet accepts only already enrolled nodes with matching OpenDive versions and an ephemeral room
 grant bound to each node's authenticated Tailscale identity. A disconnected remote copy closes after
@@ -82,12 +101,13 @@ its user requested; the room does not launch an unattended self-improvement loop
   remote connections and posted messages are authenticated. MCP client names are self-reported, and
   optional subagent speaker labels are caller-claimed.
 - Add participant selection and user-assigned voice choices. The global 1×, 1.5×, or 2× speech
-  speed applies to all spoken output.
-- The room does not invoke or wake models. An explicit request to all agents makes each active host
-  participating in that request join without another identity-selection step; idle sessions still need
-  to be started by their own host. Participating hosts follow public replies until their per-client cap.
-  A CCTV feed remains a visual source, never an agent. The remote roster uses a separately negotiated
-  Fleet capability and leaves the current message bridge protocol unchanged.
+  speed applies to all spoken output. The panel roster currently reports connected MCP clients and
+  identities that have posted; it does not show a separate model-running status.
+- The room remains user-started and finite. All-agent mode invites only the saved OpenDive model on
+  an enrolled same-version node. Connected MCP clients still need to be active and receive the
+  request; OpenDive does not wake an idle external agent host or run an unattended self-improvement
+  loop. A CCTV feed remains a visual source, never an agent. AgentBus is not used as a room wake-up
+  channel.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 
