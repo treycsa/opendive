@@ -1,8 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Add `--print-config` to the `opendive-mcp` binary: it prints the Claude Code, Codex, and Cursor client entries for the binary and exits without starting the server or touching the desktop.
+- Add a mode-escalation guard in `opendive-core`: an agent-originated mode change cannot escalate dry-run into drive; only the local user can enable the acting mode.
+
 ## 0.1.40 - 2026-12-26
 
 - Continue an explicitly requested saved-group chip unpin even when Chrome pairing pauses a separate bookmark organization step; leave bookmark data unchanged until pairing is available.
+- Keep controller-side completion receipts replayable while a node remains paired, and retain a signed companion acknowledgement for receipt recovery if delivery outlasts the ten-minute controller acceptance window.
+- Add strict, versioned pairing messages for the signed two-sided handshake, with the one-time code present only in the companion's locally approved response.
 
 ## 0.1.39 - 2026-12-26
 

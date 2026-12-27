@@ -3,7 +3,7 @@
 use crate::command::Command;
 use crate::desktop::{DesktopError, Input, Screen};
 use crate::error::Error;
-use crate::executor::{Executor, Mode, Step};
+use crate::executor::{Executor, Mode, ModeChangeOrigin, ModeEscalationRefused, Step, authorize_mode_change};
 use crate::frame::Frame;
 use crate::gate::Danger;
 use crate::geometry::{FrameMap, Point, Scale};
@@ -49,8 +49,19 @@ impl<S: Screen, I: Input> Session<S, I> {
         self.executor.mode()
     }
 
+    /// The local user's own mode change, from OpenDive's UI. External and agent
+    /// callers must use [`Self::set_mode_as`] so the escalation guard applies.
     pub fn set_mode(&mut self, mode: Mode) {
         self.executor.set_mode(mode);
+    }
+
+    /// Changes the mode on behalf of `origin`, enforcing the mode-escalation
+    /// guard: an agent cannot escalate dry-run into drive; only the local user
+    /// can. On refusal the mode is left unchanged.
+    pub fn set_mode_as(&mut self, origin: ModeChangeOrigin, mode: Mode) -> Result<(), ModeEscalationRefused> {
+        authorize_mode_change(self.mode(), mode, origin)?;
+        self.set_mode(mode);
+        Ok(())
     }
 
     /// The selected display, or the system's primary display when none was selected.
