@@ -539,7 +539,7 @@ impl PanelView {
             let s = self.style;
             let allow = push_button(
                 "camera-allow",
-                "Allow camera",
+                "Allow camera once",
                 Kind::Default,
                 true,
                 s,
@@ -578,7 +578,7 @@ impl PanelView {
             }));
             body = body
                 .child(controls::note(
-                    "Review the named source and recipient. Allow camera starts one preview. Always allow this controller remembers this exact enrolled controller on this Mac. Say “allow camera”, “always allow camera”, or “decline camera”.",
+                    "Review the named source and recipient. “Allow camera once” starts one preview. “Always allow this controller” remembers this exact enrolled controller on this Mac. By voice, say “allow camera” to remember this controller, “allow camera once” for one preview, or “decline camera”.",
                     s.c.secondary,
                     s,
                 ))
@@ -1819,7 +1819,7 @@ impl PanelView {
             .child(rule(s))
             .child(camera_approval_row)
             .child(div().px(px(12.)).pb(px(10.)).child(controls::note(
-            "Only the exact enrolled controller identity is remembered. Choose “Always allow this controller” or say “always allow camera” during its request. Forget saved approvals here. macOS still controls camera permission.",
+            "Only the exact enrolled controller identity is remembered. Choose “Always allow this controller” or say “allow camera” during its request. Say “allow camera once” for one preview. Forget saved approvals here. macOS still controls camera permission.",
                 c.secondary,
                 s,
             )));

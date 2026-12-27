@@ -906,7 +906,7 @@ impl Panel {
                     self.start_camera_command_listening(true);
                 } else {
                     self.desktop.speak(
-                        "A camera preview request is waiting. Say allow camera once, always allow camera to remember this controller, or decline camera.",
+                        "A camera preview request is waiting. Say allow camera to remember this controller, allow camera once for this preview, or decline camera.",
                     );
                 }
             }
@@ -1355,12 +1355,14 @@ impl Panel {
         }
         if self.pending_camera.is_some() {
             match spoken_command(words).as_str() {
-                "allow camera" | "approve camera" | "start camera preview" => self.accept_camera(),
-                "always allow camera" | "remember camera controller" => self.always_allow_camera(),
+                "allow camera" | "always allow camera" | "remember camera controller" => self.always_allow_camera(),
+                "allow camera once" | "allow once" | "approve camera" | "approve camera once" | "start camera preview" => {
+                    self.accept_camera()
+                }
                 "decline camera" | "reject camera" | "stop camera" | "cancel camera" | "stop" | "cancel" => self.decline_camera(),
                 _ => self
                     .desktop
-                    .speak("Say allow camera once, always allow camera for this controller, or decline camera for the named preview."),
+                    .speak("Say allow camera to remember this exact controller, allow camera once for this preview, or decline camera for the named preview."),
             }
             return;
         }
@@ -1767,7 +1769,7 @@ impl Panel {
         self.desktop.listen();
         if announce_request {
             self.desktop.speak(
-                "I am listening only for this camera session on this Mac. Say allow camera once, always allow camera for this controller, or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
+                "I am listening only for this camera request on this Mac. Say allow camera to remember this exact controller, allow camera once for this preview, or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
             );
         }
     }
@@ -1853,13 +1855,13 @@ impl Panel {
         }
         if self.pending_camera.is_some() {
             match spoken_command(&self.line).as_str() {
-                "allow camera" | "approve camera" | "start camera preview" => {
-                    self.line.clear();
-                    self.accept_camera();
-                }
-                "always allow camera" | "remember camera controller" => {
+                "allow camera" | "always allow camera" | "remember camera controller" => {
                     self.line.clear();
                     self.always_allow_camera();
+                }
+                "allow camera once" | "allow once" | "approve camera" | "approve camera once" | "start camera preview" => {
+                    self.line.clear();
+                    self.accept_camera();
                 }
                 "forget camera approvals" => {
                     self.line.clear();
@@ -1869,7 +1871,10 @@ impl Panel {
                     self.line.clear();
                     self.decline_camera();
                 }
-                _ => self.error = "Choose Allow camera, Always allow camera, or Decline camera before sending another task.".into(),
+                _ => {
+                    self.error =
+                        "Say or type Allow camera to remember this controller, Allow camera once for one preview, or Decline camera.".into()
+                }
             }
             return;
         }
