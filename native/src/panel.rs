@@ -389,11 +389,12 @@ fn roster_names(values: &[String]) -> String {
     }
 }
 
-fn listen_in_roster_update(connected: &[String], observed: &[String]) -> String {
+fn listen_in_roster_update(connected: &[String], observed: &[String], models: &[String]) -> String {
     format!(
-        "Connected MCP clients (self-reported names; presence only): {}. Participants who have posted: {}.",
+        "Connected MCP clients (self-reported names; presence only): {}. Participants who have posted: {}. Configured OpenDive model participants: {}.",
         roster_names(connected),
-        roster_names(observed)
+        roster_names(observed),
+        roster_names(models)
     )
 }
 
@@ -676,7 +677,7 @@ pub struct Panel {
     /// Pauses live update audio without ending an active fleet or desktop run.
     listen_in_muted: bool,
     /// Last roster announced during the current room, for change-only voice and transcript updates.
-    listen_in_roster: Option<(Vec<String>, Vec<String>)>,
+    listen_in_roster: Option<(Vec<String>, Vec<String>, Vec<String>)>,
 }
 
 impl Panel {
@@ -1064,8 +1065,8 @@ impl Panel {
     pub fn listen_in_roster_status(&self) -> Option<String> {
         self.listen_in_active.then(|| {
             self.listen_in_roster.as_ref().map_or_else(
-                || "Checking connected MCP clients…".to_owned(),
-                |(connected, observed)| listen_in_roster_update(connected, observed),
+                || "Checking connected MCP clients and configured models…".to_owned(),
+                |(connected, observed, models)| listen_in_roster_update(connected, observed, models),
             )
         })
     }
@@ -1680,6 +1681,7 @@ impl Panel {
                 active,
                 connected,
                 observed,
+                models,
             } => {
                 if !self.listen_in_active {
                     return;
@@ -1696,11 +1698,11 @@ impl Panel {
                     });
                     return;
                 }
-                let next = (connected, observed);
+                let next = (connected, observed, models);
                 if self.listen_in_roster.as_ref() == Some(&next) {
                     return;
                 }
-                let connected_changed = self.listen_in_roster.as_ref().is_none_or(|(previous, _)| previous != &next.0);
+                let connected_changed = self.listen_in_roster.as_ref().is_none_or(|(previous, _, _)| previous != &next.0);
                 self.listen_in_roster = Some(next.clone());
                 if connected_changed {
                     let update = listen_in_connection_update(&next.0);
@@ -3027,9 +3029,23 @@ mod listen_in_command_tests {
 
     use super::{
         ListenInVoiceCommand, Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, camera_model_sharing_command,
-        listen_in_command, listen_in_voice_command, roundtable_topic, split_roundtable_camera_request, stop_listen_in_camera_command,
+        listen_in_command, listen_in_roster_update, listen_in_voice_command, roundtable_topic, split_roundtable_camera_request,
+        stop_listen_in_camera_command,
     };
     use crate::fakes::FakeDesktop;
+
+    #[test]
+    fn listen_in_roster_separates_mcp_presence_from_configured_model_replies() {
+        let status = listen_in_roster_update(
+            &["Muse Code (local MCP)".to_owned()],
+            &["RJ Air · Claude Code".to_owned()],
+            &["RJ Air · OpenAI · gpt-test (replied)".to_owned()],
+        );
+
+        assert!(status.contains("Connected MCP clients (self-reported names; presence only): Muse Code (local MCP)"));
+        assert!(status.contains("Participants who have posted: RJ Air · Claude Code"));
+        assert!(status.contains("Configured OpenDive model participants: RJ Air · OpenAI · gpt-test (replied)"));
+    }
 
     #[test]
     fn direct_listen_in_phrases_start_the_shared_agent_room() {
