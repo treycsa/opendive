@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.49 - 2026-12-28
+
 - Let users list and assign Listen In voices to exact participant identities by typed or hands-free command; apply changes to queued and future speech on the local computer.
 
 ## 0.1.48 - 2026-12-28
