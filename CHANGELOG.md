@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use local voice activity detection so background noise does not keep hands-free phrases open.
+
 ## 0.1.50 - 2026-12-28
 
 - Use CUDA on Windows and Metal on macOS for local Whisper speech recognition, with automatic CPU fallback when an accelerator is unavailable.
