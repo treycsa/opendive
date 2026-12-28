@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use opendive_core::roundtable::{RoundtableMessage, RoundtableSession};
+use opendive_core::roundtable::{
+    RoundtableMessage, RoundtableSession, RoundtableStreamPage, RoundtableStreamSnapshot, RoundtableStreamState, RoundtableStreamUpdate,
+};
 use opendive_core::{Ending, Mode, Stop, Written};
 use opendive_mesh::RunId;
 use opendive_roundtable_store::McpClientSummary;
@@ -27,6 +29,9 @@ use crate::system::{Counter, Signal, Signals};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REVIEW: Duration = Duration::from_secs(90);
 const LIMIT: Duration = Duration::from_secs(900);
+// Four 600-character updates fit below the 16 KiB transport cap when the message page is held;
+// mixed message frames carry only one stream update.
+const MAX_SYNC_STREAM_UPDATES: usize = 4;
 static ACTIVE: OnceLock<Arc<Fleet>> = OnceLock::new();
 static STARTUP: Mutex<&str> = Mutex::new("Checking desktop enrollment. Try again in a moment.");
 static REMOTE_ROOMS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -56,6 +61,8 @@ enum Request {
         version: String,
         session: RoundtableSession,
         grant: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        streaming: bool,
     },
     RoundtableModelInvite {
         version: String,
@@ -82,6 +89,8 @@ enum Request {
         version: String,
         session_id: String,
         grant: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        streaming: bool,
     },
     RoundtableRoster {
         version: String,
@@ -100,11 +109,32 @@ enum Request {
 struct RoundtableSyncFrame {
     after_id: Option<String>,
     messages: Vec<RoundtableMessage>,
+    after_stream_cursor: u64,
+    sent_stream_cursor: u64,
+    streams: Vec<RoundtableStreamUpdate>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoundtableSyncReply {
+    active: bool,
+    cursor: Option<String>,
+    messages: Vec<RoundtableMessage>,
+    stream_cursor: u64,
+    received_stream_cursor: u64,
+    streams: Vec<RoundtableStreamUpdate>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRoundtableSyncFrame {
+    after_id: Option<String>,
+    messages: Vec<RoundtableMessage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRoundtableSyncReply {
     active: bool,
     cursor: Option<String>,
     messages: Vec<RoundtableMessage>,
@@ -190,6 +220,7 @@ enum Capability {
     CameraCapture,
     ListenInRoom,
     ListenInRoster,
+    ListenInStream,
 }
 
 impl Capability {
@@ -201,8 +232,13 @@ impl Capability {
             Self::CameraCapture => "camera preview (local approval required)",
             Self::ListenInRoom => "live Listen In room",
             Self::ListenInRoster => "live Listen In participant roster",
+            Self::ListenInStream => "live Listen In model streams",
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,7 +523,12 @@ fn handle(
             }
             review(&node.name, goal, &mut stream, signals)?;
         }
-        Request::RoundtableStart { version, session, grant } => {
+        Request::RoundtableStart {
+            version,
+            session,
+            grant,
+            streaming,
+        } => {
             if version != VERSION {
                 send(&mut stream, &State::Incompatible)?;
                 return Ok(());
@@ -507,7 +548,7 @@ fn handle(
                 return Ok(());
             }
             send(&mut stream, &State::Running)?;
-            start_remote_room(fleet.clone(), owner, session, grant, roundtable.clone());
+            start_remote_room(fleet.clone(), owner, session, grant, roundtable.clone(), streaming);
         }
         Request::RoundtableModelInvite {
             version,
@@ -641,6 +682,7 @@ fn handle(
             version,
             session_id,
             grant,
+            streaming,
         } => {
             if version != VERSION {
                 send(&mut stream, &State::Incompatible)?;
@@ -651,37 +693,115 @@ fn handle(
                 return Ok(());
             }
             send(&mut stream, &State::Running)?;
+            if !streaming {
+                loop {
+                    let frame: LegacyRoundtableSyncFrame = match read(&mut stream) {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    };
+                    match roundtable.sync_from_node(
+                        &session_id,
+                        node.id.as_str(),
+                        &node.name,
+                        &grant,
+                        frame.after_id.as_deref(),
+                        &frame.messages,
+                        &[],
+                        0,
+                    ) {
+                        Ok((page, _)) => {
+                            if send(
+                                &mut stream,
+                                &LegacyRoundtableSyncReply {
+                                    active: true,
+                                    cursor: page.cursor,
+                                    messages: page.messages,
+                                },
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = send(
+                                &mut stream,
+                                &LegacyRoundtableSyncReply {
+                                    active: false,
+                                    cursor: None,
+                                    messages: Vec::new(),
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+                roundtable.abort_streams_from_node(&session_id, &node.name);
+                return Ok(());
+            }
+            let mut sent_streams = std::collections::HashMap::new();
             loop {
-                let frame: RoundtableSyncFrame = read(&mut stream)?;
-                match roundtable.sync_from_node(
+                let frame: RoundtableSyncFrame = match read(&mut stream) {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                if frame.streams.len() > MAX_SYNC_STREAM_UPDATES {
+                    break;
+                }
+                let sync = roundtable.sync_from_node(
                     &session_id,
                     node.id.as_str(),
                     &node.name,
                     &grant,
                     frame.after_id.as_deref(),
                     &frame.messages,
-                ) {
-                    Ok(page) => send(
-                        &mut stream,
-                        &RoundtableSyncReply {
-                            active: true,
-                            cursor: page.cursor,
-                            messages: page.messages,
-                        },
-                    )?,
+                    &frame.streams,
+                    frame.after_stream_cursor,
+                );
+                let (page, stream_page) = match sync {
+                    Ok(pages) => pages,
                     Err(_) => {
-                        send(
+                        let _ = send(
                             &mut stream,
                             &RoundtableSyncReply {
                                 active: false,
                                 cursor: None,
                                 messages: Vec::new(),
+                                stream_cursor: frame.after_stream_cursor,
+                                received_stream_cursor: frame.sent_stream_cursor,
+                                streams: Vec::new(),
                             },
-                        )?;
+                        );
                         break;
                     }
+                };
+                let message_ids = page.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>();
+                let (streams, stream_cursor, defer_messages) = next_stream_updates(
+                    &stream_page,
+                    frame.after_stream_cursor,
+                    Some(&node.name),
+                    &message_ids,
+                    &mut sent_streams,
+                );
+                let (messages, cursor) = if defer_messages {
+                    (Vec::new(), frame.after_id.clone())
+                } else {
+                    (page.messages, page.cursor)
+                };
+                let reply = RoundtableSyncReply {
+                    active: true,
+                    cursor,
+                    messages,
+                    stream_cursor,
+                    received_stream_cursor: frame.sent_stream_cursor,
+                    streams,
+                };
+                if send(&mut stream, &reply).is_err() {
+                    break;
                 }
             }
+            // A TCP read failure can be a brief reconnect; keep streams alive through the
+            // client's retry window and let the store's idle TTL abort genuinely stale turns.
         }
     }
     Ok(())
@@ -703,6 +823,7 @@ fn fleet_report(include_listen_in_roster: bool) -> Report {
     capabilities.push(Capability::ListenInRoom);
     if include_listen_in_roster {
         capabilities.push(Capability::ListenInRoster);
+        capabilities.push(Capability::ListenInStream);
     }
     Report {
         version: VERSION.to_owned(),
@@ -781,7 +902,7 @@ fn start_listen_in_on(
         ));
         return;
     }
-    let supports_roster = supports_remote_roster(fleet, node);
+    let (supports_roster, supports_streaming) = remote_listen_in_capabilities(fleet, node);
     let Ok(grant) = roundtable.grant_to_node(&session.id, node.id.as_str()) else {
         return;
     };
@@ -797,6 +918,7 @@ fn start_listen_in_on(
             version: VERSION.to_owned(),
             session: session.clone(),
             grant: grant.clone(),
+            streaming: supports_streaming,
         },
     )
     .is_ok()
@@ -832,14 +954,22 @@ fn start_listen_in_on(
     }
 }
 
-fn supports_remote_roster(fleet: &Fleet, node: &Node) -> bool {
+fn remote_listen_in_capabilities(fleet: &Fleet, node: &Node) -> (bool, bool) {
     let Ok(mut stream) = fleet.connect_with_timeout(node, Duration::from_secs(2)) else {
-        return false;
+        return (false, false);
     };
     if send(&mut stream, &Request::StatusV3).is_err() {
-        return false;
+        return (false, false);
     }
-    read::<Report>(&mut stream).is_ok_and(|report| report.version == VERSION && report.capabilities.contains(&Capability::ListenInRoster))
+    read::<Report>(&mut stream).map_or((false, false), |report| {
+        if report.version != VERSION {
+            return (false, false);
+        }
+        (
+            report.capabilities.contains(&Capability::ListenInRoster),
+            report.capabilities.contains(&Capability::ListenInStream),
+        )
+    })
 }
 
 fn start_remote_presence_on(
@@ -998,7 +1128,14 @@ pub(crate) fn stop_listen_in(session_id: &str, roundtable: &AgentRoundtable) {
     });
 }
 
-fn start_remote_room(fleet: Fleet, owner: Node, session: RoundtableSession, grant: String, roundtable: Arc<AgentRoundtable>) {
+fn start_remote_room(
+    fleet: Fleet,
+    owner: Node,
+    session: RoundtableSession,
+    grant: String,
+    roundtable: Arc<AgentRoundtable>,
+    streaming: bool,
+) {
     let worker_key = format!("{}:{}", session.id, owner.id.as_str());
     let workers = REMOTE_ROOMS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     if !workers.lock().unwrap_or_else(|error| error.into_inner()).insert(worker_key.clone()) {
@@ -1008,6 +1145,9 @@ fn start_remote_room(fleet: Fleet, owner: Node, session: RoundtableSession, gran
         let owner_id = owner.id.as_str().to_owned();
         let mut sent_cursor = None;
         let mut received_cursor = None;
+        let mut sent_stream_cursor = 0;
+        let mut received_stream_cursor = 0;
+        let mut sent_streams = std::collections::HashMap::new();
         let mut disconnected_at = None;
         while roundtable.is_remote_owner(&session.id, &owner_id, &grant) {
             match sync_remote_room(
@@ -1017,8 +1157,12 @@ fn start_remote_room(fleet: Fleet, owner: Node, session: RoundtableSession, gran
                 &grant,
                 &owner_id,
                 &roundtable,
+                streaming,
                 &mut sent_cursor,
                 &mut received_cursor,
+                &mut sent_stream_cursor,
+                &mut received_stream_cursor,
+                &mut sent_streams,
                 &mut disconnected_at,
             ) {
                 Ok(active) if active => {}
@@ -1044,8 +1188,12 @@ fn sync_remote_room(
     grant: &str,
     owner_id: &str,
     roundtable: &AgentRoundtable,
+    streaming: bool,
     sent_cursor: &mut Option<String>,
     received_cursor: &mut Option<String>,
+    sent_stream_cursor: &mut u64,
+    received_stream_cursor: &mut u64,
+    sent_streams: &mut std::collections::HashMap<(Option<String>, String), (u32, String)>,
     disconnected_at: &mut Option<Instant>,
 ) -> anyhow::Result<bool> {
     let mut stream = fleet.connect_with_timeout(owner, Duration::from_secs(2))?;
@@ -1055,24 +1203,66 @@ fn sync_remote_room(
             version: VERSION.to_owned(),
             session_id: session.id.clone(),
             grant: grant.to_owned(),
+            streaming,
         },
     )?;
     if read::<State>(&mut stream)? != State::Running {
         return Ok(false);
     }
     *disconnected_at = None;
+    if streaming {
+        // The next page after reconnect must resend a cumulative snapshot if a frame was lost.
+        sent_streams.clear();
+    }
+    if !streaming {
+        loop {
+            if !roundtable.is_remote_owner(&session.id, owner_id, grant) {
+                return Ok(false);
+            }
+            let outbound = roundtable
+                .remote_page(&session.id, owner_id, grant, sent_cursor.as_deref(), 8)
+                .map_err(anyhow::Error::msg)?;
+            send(
+                &mut stream,
+                &LegacyRoundtableSyncFrame {
+                    after_id: received_cursor.clone(),
+                    messages: outbound.messages,
+                },
+            )?;
+            let reply: LegacyRoundtableSyncReply = read(&mut stream)?;
+            if !reply.active {
+                return Ok(false);
+            }
+            roundtable
+                .ingest_owner_messages(&session.id, owner_id, grant, &owner.name, &reply.messages)
+                .map_err(anyhow::Error::msg)?;
+            *sent_cursor = outbound.cursor;
+            *received_cursor = reply.cursor;
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
     loop {
         if !roundtable.is_remote_owner(&session.id, owner_id, grant) {
             return Ok(false);
         }
         let outbound = roundtable
-            .remote_page(&session.id, owner_id, grant, sent_cursor.as_deref())
+            .remote_page(&session.id, owner_id, grant, sent_cursor.as_deref(), 8)
             .map_err(anyhow::Error::msg)?;
+        let stream_page = roundtable
+            .remote_stream_page(&session.id, owner_id, grant, *sent_stream_cursor)
+            .map_err(anyhow::Error::msg)?;
+        let mut next_sent_streams = sent_streams.clone();
+        let message_ids = outbound.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>();
+        let (streams, next_sent_stream_cursor, defer_messages) =
+            next_stream_updates(&stream_page, *sent_stream_cursor, None, &message_ids, &mut next_sent_streams);
         send(
             &mut stream,
             &RoundtableSyncFrame {
                 after_id: received_cursor.clone(),
-                messages: outbound.messages,
+                messages: if defer_messages { Vec::new() } else { outbound.messages.clone() },
+                after_stream_cursor: *received_stream_cursor,
+                sent_stream_cursor: next_sent_stream_cursor,
+                streams,
             },
         )?;
         let reply: RoundtableSyncReply = read(&mut stream)?;
@@ -1080,12 +1270,92 @@ fn sync_remote_room(
             return Ok(false);
         }
         roundtable
+            .ingest_owner_stream_updates(&session.id, owner_id, grant, &owner.name, &reply.streams)
+            .map_err(anyhow::Error::msg)?;
+        roundtable
             .ingest_owner_messages(&session.id, owner_id, grant, &owner.name, &reply.messages)
             .map_err(anyhow::Error::msg)?;
-        *sent_cursor = outbound.cursor;
+        if !defer_messages {
+            *sent_cursor = outbound.cursor;
+        }
         *received_cursor = reply.cursor;
+        *sent_stream_cursor = reply.received_stream_cursor;
+        *received_stream_cursor = reply.stream_cursor;
+        *sent_streams = next_sent_streams;
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn next_stream_updates(
+    page: &RoundtableStreamPage,
+    after_cursor: u64,
+    exclude_source: Option<&str>,
+    preferred_message_ids: &[&str],
+    sent: &mut std::collections::HashMap<(Option<String>, String), (u32, String)>,
+) -> (Vec<RoundtableStreamUpdate>, u64, bool) {
+    let has_matching_complete = page.updates.iter().any(|snapshot| {
+        snapshot.cursor > after_cursor
+            && snapshot.state == RoundtableStreamState::Complete
+            && snapshot.message_id.as_deref().is_some_and(|id| preferred_message_ids.contains(&id))
+            && !exclude_source.is_some_and(|source| snapshot.source_node.as_deref() == Some(source))
+            && sent
+                .get(&stream_snapshot_key(snapshot))
+                .is_none_or(|(sequence, _)| *sequence < snapshot.sequence)
+    });
+    let limit = if has_matching_complete || preferred_message_ids.is_empty() {
+        MAX_SYNC_STREAM_UPDATES
+    } else {
+        1
+    };
+    let snapshots = page
+        .updates
+        .iter()
+        .filter(|snapshot| {
+            snapshot.cursor > after_cursor
+                && !exclude_source.is_some_and(|source| snapshot.source_node.as_deref() == Some(source))
+                && sent
+                    .get(&stream_snapshot_key(snapshot))
+                    .is_none_or(|(sequence, _)| *sequence < snapshot.sequence)
+        })
+        .take(limit)
+        .collect::<Vec<_>>();
+    let mut cursor = after_cursor;
+    let mut updates = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let key = stream_snapshot_key(snapshot);
+        let previous = sent.get(&key);
+        let (delta, replace_text) = match previous {
+            Some((_, prior_text)) if snapshot.text.starts_with(prior_text) => (snapshot.text[prior_text.len()..].to_owned(), false),
+            Some(_) => (snapshot.text.clone(), true),
+            None => (snapshot.text.clone(), true),
+        };
+        updates.push(RoundtableStreamUpdate {
+            session_id: snapshot.session_id.clone(),
+            turn_id: snapshot.turn_id.clone(),
+            source_node: snapshot.source_node.clone(),
+            model_label: snapshot.model_label.clone(),
+            sequence: snapshot.sequence,
+            delta: if snapshot.state == RoundtableStreamState::Complete {
+                String::new()
+            } else {
+                delta
+            },
+            replace_text,
+            state: snapshot.state,
+            final_text: (snapshot.state == RoundtableStreamState::Complete).then(|| snapshot.text.clone()),
+            message_id: snapshot.message_id.clone(),
+        });
+        sent.insert(key, (snapshot.sequence, snapshot.text.clone()));
+        cursor = snapshot.cursor;
+    }
+    if updates.is_empty() {
+        cursor = page.cursor.max(after_cursor);
+    }
+    (updates, cursor, has_matching_complete)
+}
+
+fn stream_snapshot_key(snapshot: &RoundtableStreamSnapshot) -> (Option<String>, String) {
+    (snapshot.source_node.clone(), snapshot.turn_id.clone())
 }
 
 fn review<S: std::io::Read + std::io::Write>(node: &str, goal: String, stream: &mut S, signals: &Signals) -> anyhow::Result<()> {
@@ -1551,6 +1821,205 @@ mod tests {
         assert_eq!(invite["request"], "roundtable_model_invite");
         assert_eq!(invite["grant"], "sync-grant-1234567890");
         assert_eq!(invite["model_grant"], "model-grant-1234567890");
+    }
+
+    #[test]
+    fn roundtable_sync_stream_frames_keep_separate_cursors_and_append_deltas() {
+        let snapshot = RoundtableStreamSnapshot {
+            cursor: 8,
+            session_id: "room-1234567890abcdef".to_owned(),
+            turn_id: "turn-1234567890abcdef".to_owned(),
+            source_node: Some("rjs-air".to_owned()),
+            model_label: "Qwen local".to_owned(),
+            sequence: 1,
+            text: "Hello".to_owned(),
+            state: RoundtableStreamState::Open,
+            message_id: None,
+            owner_relayed: false,
+            updated_at_ms: 123,
+        };
+        let page = opendive_roundtable_store::RoundtableStreamPage {
+            updates: vec![snapshot.clone()],
+            cursor: snapshot.cursor,
+        };
+        let mut sent = std::collections::HashMap::new();
+        let (updates, cursor, defer_messages) = next_stream_updates(&page, 7, None, &[], &mut sent);
+        let frame = RoundtableSyncFrame {
+            after_id: None,
+            messages: Vec::new(),
+            after_stream_cursor: 7,
+            sent_stream_cursor: cursor,
+            streams: updates,
+        };
+        let decoded: RoundtableSyncFrame = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(decoded.after_stream_cursor, 7);
+        assert_eq!(decoded.sent_stream_cursor, 8);
+        assert_eq!(decoded.streams[0].delta, "Hello");
+        assert!(decoded.streams[0].replace_text);
+        assert!(!defer_messages);
+
+        let next = RoundtableStreamSnapshot {
+            cursor: 9,
+            sequence: 2,
+            text: "Hello world".to_owned(),
+            updated_at_ms: 124,
+            ..snapshot
+        };
+        let page = opendive_roundtable_store::RoundtableStreamPage {
+            updates: vec![next],
+            cursor: 9,
+        };
+        let (updates, _, defer_messages) = next_stream_updates(&page, 8, None, &[], &mut sent);
+        assert_eq!(updates[0].delta, " world");
+        assert!(!updates[0].replace_text);
+        assert!(!defer_messages);
+    }
+
+    #[test]
+    fn roundtable_sync_prefers_the_complete_stream_linked_to_the_next_message() {
+        let page = opendive_roundtable_store::RoundtableStreamPage {
+            updates: vec![
+                RoundtableStreamSnapshot {
+                    cursor: 10,
+                    session_id: "room-1234567890abcdef".to_owned(),
+                    turn_id: "1111111111111111".to_owned(),
+                    source_node: Some("rjs-air".to_owned()),
+                    model_label: "Qwen local".to_owned(),
+                    sequence: 2,
+                    text: "Another open draft".to_owned(),
+                    state: RoundtableStreamState::Open,
+                    message_id: None,
+                    owner_relayed: false,
+                    updated_at_ms: 123,
+                },
+                RoundtableStreamSnapshot {
+                    cursor: 11,
+                    session_id: "room-1234567890abcdef".to_owned(),
+                    turn_id: "2222222222222222".to_owned(),
+                    source_node: Some("rjs-air".to_owned()),
+                    model_label: "Qwen local".to_owned(),
+                    sequence: 3,
+                    text: "The final linked reply.".to_owned(),
+                    state: RoundtableStreamState::Complete,
+                    message_id: Some("3333333333333333".to_owned()),
+                    owner_relayed: false,
+                    updated_at_ms: 124,
+                },
+            ],
+            cursor: 11,
+        };
+        let mut sent = std::collections::HashMap::new();
+        let (updates, cursor, defer_messages) = next_stream_updates(&page, 9, None, &["3333333333333333"], &mut sent);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1].state, RoundtableStreamState::Complete);
+        assert_eq!(updates[1].message_id.as_deref(), Some("3333333333333333"));
+        assert_eq!(cursor, 11);
+        assert!(defer_messages);
+    }
+
+    #[test]
+    fn completion_batches_advance_only_over_a_contiguous_stream_prefix() {
+        let mut snapshots = (1..=5)
+            .map(|cursor| RoundtableStreamSnapshot {
+                cursor,
+                session_id: "room-1234567890abcdef".to_owned(),
+                turn_id: format!("{cursor:016x}"),
+                source_node: Some("rjs-air".to_owned()),
+                model_label: "Qwen local".to_owned(),
+                sequence: 1,
+                text: format!("Open draft {cursor}"),
+                state: RoundtableStreamState::Open,
+                message_id: None,
+                owner_relayed: false,
+                updated_at_ms: 123,
+            })
+            .collect::<Vec<_>>();
+        snapshots.push(RoundtableStreamSnapshot {
+            cursor: 6,
+            session_id: "room-1234567890abcdef".to_owned(),
+            turn_id: "ffffffffffffffff".to_owned(),
+            source_node: Some("rjs-air".to_owned()),
+            model_label: "Qwen local".to_owned(),
+            sequence: 2,
+            text: "The final linked reply.".to_owned(),
+            state: RoundtableStreamState::Complete,
+            message_id: Some("eeeeeeeeeeeeeeee".to_owned()),
+            owner_relayed: false,
+            updated_at_ms: 124,
+        });
+        let page = opendive_roundtable_store::RoundtableStreamPage {
+            updates: snapshots,
+            cursor: 6,
+        };
+        let mut sent = std::collections::HashMap::new();
+
+        let (first, first_cursor, defer_first) = next_stream_updates(&page, 0, None, &["eeeeeeeeeeeeeeee"], &mut sent);
+        assert_eq!(first.len(), MAX_SYNC_STREAM_UPDATES);
+        assert_eq!(first_cursor, 4);
+        assert!(defer_first);
+
+        let (second, second_cursor, defer_second) = next_stream_updates(&page, first_cursor, None, &["eeeeeeeeeeeeeeee"], &mut sent);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second.last().unwrap().state, RoundtableStreamState::Complete);
+        assert_eq!(second_cursor, 6);
+        assert!(defer_second);
+
+        let (last, last_cursor, defer_last) = next_stream_updates(&page, second_cursor, None, &["eeeeeeeeeeeeeeee"], &mut sent);
+        assert!(last.is_empty());
+        assert_eq!(last_cursor, 6);
+        assert!(!defer_last);
+    }
+
+    #[test]
+    fn stream_capability_preserves_legacy_bridge_request_shape_when_disabled() {
+        let legacy_start = serde_json::to_value(Request::RoundtableStart {
+            version: VERSION.to_owned(),
+            session: RoundtableSession {
+                version: opendive_core::roundtable::ROUNDTABLE_VERSION,
+                id: "room-1234567890abcdef".to_owned(),
+                topic: "A bounded room".to_owned(),
+                started_at_ms: 1,
+                expires_at_ms: 2,
+                max_messages: 2,
+                max_agent_turns: 1,
+            },
+            grant: "grant-1234567890abcdef".to_owned(),
+            streaming: false,
+        })
+        .unwrap();
+        assert!(legacy_start.get("streaming").is_none());
+
+        let old_bridge = serde_json::json!({
+            "request": "roundtable_bridge",
+            "version": VERSION,
+            "session_id": "room-1234567890abcdef",
+            "grant": "grant-1234567890abcdef"
+        });
+        let decoded: Request = serde_json::from_value(old_bridge).unwrap();
+        assert!(matches!(decoded, Request::RoundtableBridge { streaming: false, .. }));
+    }
+
+    #[test]
+    fn legacy_sync_message_shape_roundtrips_without_stream_link() {
+        let message = RoundtableMessage {
+            version: opendive_core::roundtable::ROUNDTABLE_VERSION,
+            id: "message-1234567890".to_owned(),
+            session_id: "room-1234567890abcdef".to_owned(),
+            client: "OpenDive model".to_owned(),
+            source_node: Some("rjs-air".to_owned()),
+            speaker: None,
+            text: "A completed answer".to_owned(),
+            created_at_ms: 123,
+        };
+        let frame = LegacyRoundtableSyncFrame {
+            after_id: None,
+            messages: vec![message],
+        };
+
+        let encoded = serde_json::to_value(&frame).unwrap();
+        assert!(encoded["messages"][0].get("stream_turn_id").is_none());
+        let decoded: LegacyRoundtableSyncFrame = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.messages[0].text, "A completed answer");
     }
 
     #[test]

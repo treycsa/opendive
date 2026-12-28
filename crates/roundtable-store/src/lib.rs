@@ -9,14 +9,17 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opendive_core::roundtable::{
-    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_VERSION, RoundtableMessage,
-    RoundtableSession,
+    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_STREAMS, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_STREAM_IDLE_MS,
+    ROUNDTABLE_STREAM_RETENTION_MS, ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession, RoundtableStreamPage,
+    RoundtableStreamSnapshot, RoundtableStreamState, RoundtableStreamUpdate,
 };
 use serde::{Deserialize, Serialize};
 
 const MAX_SESSION_BYTES: u64 = 16 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
 const MAX_PAGE_BYTES: usize = 12 * 1024;
+const MAX_STREAM_INDEX_BYTES: u64 = 256 * 1024;
+const MAX_STREAM_DELTA_BYTES: usize = ROUNDTABLE_MAX_TEXT_CHARS * 4;
 const MAX_IDENTITY_CHARS: usize = 80;
 const MAX_PRESENCE_BYTES: u64 = 2 * 1024;
 const MAX_REMOTE_PRESENCE_BYTES: u64 = 12 * 1024;
@@ -66,6 +69,13 @@ struct PresenceLease {
 struct RemotePresenceSnapshot {
     node_name: String,
     clients: Vec<McpClientSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamIndex {
+    cursor: u64,
+    streams: Vec<RoundtableStreamSnapshot>,
 }
 
 impl RoomStore {
@@ -137,6 +147,179 @@ impl RoomStore {
             return Err("The OpenDive agent room closed before the message was delivered.".to_owned());
         }
         Ok(message)
+    }
+
+    /// Appends a locally generated or owner-relayed stream update. Partials are stored only in
+    /// the bounded transient stream index and never enter the durable message/turn counters.
+    pub fn append_stream_update(
+        &self,
+        update: &RoundtableStreamUpdate,
+        authenticated_node: Option<&str>,
+        preserve_source_attribution: bool,
+    ) -> Result<Option<RoundtableStreamSnapshot>, String> {
+        let session = self.require_session(&update.session_id)?;
+        if !valid_stream_update(update, &session) {
+            return Err("The transient Listen In stream update is invalid.".to_owned());
+        }
+        let authenticated_node = authenticated_node.map(|name| bounded_identity(name, "")).transpose()?;
+        let source_node = if preserve_source_attribution {
+            update.source_node.clone().or(authenticated_node)
+        } else if let Some(authenticated) = authenticated_node {
+            if update
+                .source_node
+                .as_deref()
+                .is_some_and(|supplied| supplied != authenticated.as_str())
+            {
+                return Err("The transient stream source does not match its authenticated Fleet peer.".to_owned());
+            }
+            Some(authenticated)
+        } else {
+            update.source_node.clone()
+        };
+        let folder = stream_folder(&self.root, &session.id);
+        fs::create_dir_all(&folder).map_err(|_| "The transient Listen In stream could not be opened.".to_owned())?;
+        protect_directory(&self.root);
+        protect_directory(&self.root.join("sessions"));
+        protect_directory(&self.root.join("sessions").join(&session.id));
+        protect_directory(&folder);
+        let _lock = RoomLock::acquire(&folder)?;
+        if self.require_session(&session.id)? != session {
+            return Err("The OpenDive room changed before the transient stream update was stored.".to_owned());
+        }
+        let mut index = read_stream_index(&folder)?;
+        if index.streams.iter().any(|stream| stream.session_id != session.id) {
+            return Err("The transient Listen In stream state is invalid for this room.".to_owned());
+        }
+        prune_streams(&mut index, now_ms());
+        let matching = index.streams.iter().position(|stream| {
+            stream.session_id == update.session_id && stream.turn_id == update.turn_id && stream.source_node == source_node
+        });
+        if let Some(position) = matching {
+            let current = &index.streams[position];
+            if update.sequence <= current.sequence || current.state != RoundtableStreamState::Open {
+                return Ok(None);
+            }
+        } else if update.sequence > 0 && !update.replace_text {
+            // A delta without a base can arrive after a reconnect or after an expired stream.
+            // Wait for a cumulative resync instead of exposing a truncated draft.
+            return Ok(None);
+        } else if index.streams.len() >= ROUNDTABLE_MAX_STREAMS {
+            if let Some(position) = index
+                .streams
+                .iter()
+                .enumerate()
+                .filter(|(_, stream)| stream.state != RoundtableStreamState::Open)
+                .min_by_key(|(_, stream)| stream.updated_at_ms)
+                .map(|(position, _)| position)
+            {
+                index.streams.remove(position);
+            } else {
+                return Err("This Listen In room reached its active stream limit.".to_owned());
+            }
+        }
+        let current_text = matching.map(|position| index.streams[position].text.clone()).unwrap_or_default();
+        let text = if let Some(final_text) = update.final_text.as_ref() {
+            final_text.clone()
+        } else if update.replace_text {
+            update.delta.clone()
+        } else {
+            format!("{current_text}{}", update.delta)
+        };
+        if text.chars().count() > ROUNDTABLE_MAX_TEXT_CHARS || text.len() > MAX_STREAM_DELTA_BYTES {
+            return Err("The transient Listen In stream exceeded its text limit.".to_owned());
+        }
+        index.cursor = index.cursor.saturating_add(1);
+        let snapshot = RoundtableStreamSnapshot {
+            cursor: index.cursor,
+            session_id: update.session_id.clone(),
+            turn_id: update.turn_id.clone(),
+            source_node,
+            model_label: update.model_label.clone(),
+            sequence: update.sequence,
+            text,
+            state: update.state,
+            message_id: update.message_id.clone(),
+            owner_relayed: preserve_source_attribution,
+            updated_at_ms: now_ms(),
+        };
+        if let Some(position) = matching {
+            index.streams[position] = snapshot.clone();
+        } else {
+            index.streams.push(snapshot.clone());
+        }
+        write_stream_index(&folder, &index)?;
+        Ok(Some(snapshot))
+    }
+
+    /// Returns latest cumulative transient state after a separate stream cursor.
+    pub fn read_stream_after(&self, session_id: &str, after_cursor: Option<u64>) -> Result<RoundtableStreamPage, String> {
+        let session = self.require_session(session_id)?;
+        let folder = stream_folder(&self.root, &session.id);
+        if !folder.exists() {
+            if after_cursor.is_some_and(|cursor| cursor > 0) {
+                return Err("The transient stream cursor is not in the active room.".to_owned());
+            }
+            return Ok(RoundtableStreamPage {
+                updates: Vec::new(),
+                cursor: 0,
+            });
+        }
+        let _lock = RoomLock::acquire(&folder)?;
+        if self.require_session(&session.id)? != session {
+            return Err("The OpenDive room changed before its transient streams were read.".to_owned());
+        }
+        let mut index = read_stream_index(&folder)?;
+        if index.streams.iter().any(|stream| stream.session_id != session.id) {
+            return Err("The transient Listen In stream state is invalid for this room.".to_owned());
+        }
+        let changed = prune_streams(&mut index, now_ms());
+        if changed {
+            write_stream_index(&folder, &index)?;
+        }
+        if after_cursor.is_some_and(|cursor| cursor > index.cursor) {
+            return Err("The transient stream cursor is not in the active room.".to_owned());
+        }
+        let mut updates = index
+            .streams
+            .into_iter()
+            .filter(|stream| after_cursor.is_none_or(|cursor| stream.cursor > cursor))
+            .collect::<Vec<_>>();
+        updates.sort_by_key(|stream| stream.cursor);
+        Ok(RoundtableStreamPage {
+            updates,
+            cursor: index.cursor,
+        })
+    }
+
+    /// Closes streams sourced by a peer after its authenticated bridge disconnects.
+    pub fn abort_streams_from_node(&self, session_id: &str, source_node: &str) -> Result<usize, String> {
+        let session = self.require_session(session_id)?;
+        let source_node = bounded_identity(source_node, "")?;
+        let folder = stream_folder(&self.root, &session.id);
+        if !folder.exists() {
+            return Ok(0);
+        }
+        let _lock = RoomLock::acquire(&folder)?;
+        if self.require_session(&session.id)? != session {
+            return Err("The OpenDive room changed before its peer streams were closed.".to_owned());
+        }
+        let mut index = read_stream_index(&folder)?;
+        let now = now_ms();
+        let mut closed = 0;
+        for stream in &mut index.streams {
+            if stream.source_node.as_deref() == Some(source_node.as_str()) && stream.state == RoundtableStreamState::Open {
+                index.cursor = index.cursor.saturating_add(1);
+                stream.cursor = index.cursor;
+                stream.sequence = stream.sequence.saturating_add(1);
+                stream.state = RoundtableStreamState::Aborted;
+                stream.updated_at_ms = now;
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            write_stream_index(&folder, &index)?;
+        }
+        Ok(closed)
     }
 
     /// Returns a bounded page in timestamp order. The cursor must belong to this active room.
@@ -744,6 +927,102 @@ fn bounded_text(value: &str) -> Result<String, String> {
     Ok(value)
 }
 
+fn valid_stream_update(update: &RoundtableStreamUpdate, session: &RoundtableSession) -> bool {
+    update.session_id == session.id
+        && valid_id(&update.turn_id)
+        && !update.model_label.trim().is_empty()
+        && update.model_label.chars().count() <= MAX_IDENTITY_CHARS
+        && !update.model_label.chars().any(char::is_control)
+        && update.source_node.as_ref().is_none_or(|source| {
+            !source.is_empty() && source.chars().count() <= MAX_IDENTITY_CHARS && !source.chars().any(char::is_control)
+        })
+        && update.delta.len() <= MAX_STREAM_DELTA_BYTES
+        && update.delta.chars().count() <= ROUNDTABLE_MAX_TEXT_CHARS
+        && !update
+            .delta
+            .chars()
+            .any(|character| character.is_control() && character != '\n' && character != '\t')
+        && update.final_text.as_ref().is_none_or(|text| {
+            !text.trim().is_empty()
+                && text.len() <= MAX_STREAM_DELTA_BYTES
+                && text.chars().count() <= ROUNDTABLE_MAX_TEXT_CHARS
+                && !text
+                    .chars()
+                    .any(|character| character.is_control() && character != '\n' && character != '\t')
+        })
+        && update.message_id.as_ref().is_none_or(|id| valid_id(id))
+        && match update.state {
+            RoundtableStreamState::Open => update.final_text.is_none() && update.message_id.is_none(),
+            RoundtableStreamState::Complete => update.message_id.is_some() && update.final_text.is_some(),
+            RoundtableStreamState::Aborted => update.message_id.is_none() && update.final_text.is_none(),
+        }
+}
+
+fn read_stream_index(folder: &Path) -> Result<StreamIndex, String> {
+    let path = folder.join("index.json");
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(StreamIndex::default()),
+        Err(_) => return Err("The transient Listen In stream state could not be read.".to_owned()),
+    };
+    if metadata.len() > MAX_STREAM_INDEX_BYTES {
+        return Err("The transient Listen In stream state exceeded its storage limit.".to_owned());
+    }
+    let bytes = fs::read(path).map_err(|_| "The transient Listen In stream state could not be read.".to_owned())?;
+    let index: StreamIndex =
+        serde_json::from_slice(&bytes).map_err(|_| "The transient Listen In stream state could not be decoded.".to_owned())?;
+    if index.streams.len() > ROUNDTABLE_MAX_STREAMS
+        || index.streams.iter().any(|stream| {
+            !valid_id(&stream.turn_id)
+                || stream.session_id.is_empty()
+                || stream.model_label.chars().count() > MAX_IDENTITY_CHARS
+                || stream.text.chars().count() > ROUNDTABLE_MAX_TEXT_CHARS
+        })
+    {
+        return Err("The transient Listen In stream state is invalid.".to_owned());
+    }
+    Ok(index)
+}
+
+fn write_stream_index(folder: &Path, index: &StreamIndex) -> Result<(), String> {
+    let bytes = serde_json::to_vec(index).map_err(|_| "The transient Listen In stream state could not be encoded.".to_owned())?;
+    if bytes.len() as u64 > MAX_STREAM_INDEX_BYTES {
+        return Err("The transient Listen In stream state exceeded its storage limit.".to_owned());
+    }
+    let temporary = folder.join(format!(".index-{}-{}.tmp", std::process::id(), index.cursor));
+    let destination = folder.join("index.json");
+    fs::write(&temporary, bytes).map_err(|_| "The transient Listen In stream state could not be stored.".to_owned())?;
+    if destination.exists() {
+        fs::remove_file(&destination).map_err(|_| {
+            let _ = fs::remove_file(&temporary);
+            "The previous transient Listen In stream state could not be replaced.".to_owned()
+        })?;
+    }
+    fs::rename(&temporary, destination).map_err(|_| {
+        let _ = fs::remove_file(&temporary);
+        "The transient Listen In stream state could not be published.".to_owned()
+    })
+}
+
+fn prune_streams(index: &mut StreamIndex, now: u64) -> bool {
+    let mut changed = false;
+    for stream in &mut index.streams {
+        if stream.state == RoundtableStreamState::Open && now.saturating_sub(stream.updated_at_ms) > ROUNDTABLE_STREAM_IDLE_MS {
+            index.cursor = index.cursor.saturating_add(1);
+            stream.cursor = index.cursor;
+            stream.sequence = stream.sequence.saturating_add(1);
+            stream.state = RoundtableStreamState::Aborted;
+            stream.updated_at_ms = now;
+            changed = true;
+        }
+    }
+    let before = index.streams.len();
+    index
+        .streams
+        .retain(|stream| now.saturating_sub(stream.updated_at_ms) <= ROUNDTABLE_STREAM_RETENTION_MS);
+    changed || before != index.streams.len()
+}
+
 fn write_message(folder: &Path, message: &RoundtableMessage) -> Result<(), String> {
     let bytes = serde_json::to_vec(message).map_err(|_| "The agent message could not be encoded.".to_owned())?;
     let temporary = folder.join(format!(".{}.tmp", message.id));
@@ -771,6 +1050,10 @@ fn write_message(folder: &Path, message: &RoundtableMessage) -> Result<(), Strin
 
 fn message_folder(root: &Path, session_id: &str) -> PathBuf {
     root.join("sessions").join(session_id).join("messages")
+}
+
+fn stream_folder(root: &Path, session_id: &str) -> PathBuf {
+    root.join("sessions").join(session_id).join("streams")
 }
 
 fn protect_directory(path: &Path) {
@@ -1089,6 +1372,147 @@ mod tests {
         let second = store.read_after(&session.id, first.cursor.as_deref(), 1).unwrap();
         assert_eq!(second.messages[0].identity(), "origin-node · Muse Code / Reviewer");
         assert_eq!(second.cursor.as_deref(), Some(relayed.id.as_str()));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn transient_model_streams_are_bounded_and_do_not_count_as_messages() {
+        let root = temp_root();
+        let session = active_room(&root, 1, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let turn_id = unique_id();
+        let open = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: turn_id.clone(),
+            source_node: None,
+            model_label: "Qwen local".to_owned(),
+            sequence: 0,
+            delta: "The first part".to_owned(),
+            replace_text: false,
+            state: RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        let first = store.append_stream_update(&open, Some("rjs-air"), false).unwrap().unwrap();
+        assert_eq!(first.source_node.as_deref(), Some("rjs-air"));
+        assert!(store.append_stream_update(&open, Some("rjs-air"), false).unwrap().is_none());
+        assert!(store.append_stream_update(&open, Some("spoofed-node"), false).is_err());
+
+        let second_update = RoundtableStreamUpdate {
+            sequence: 1,
+            delta: " arrives quickly.".to_owned(),
+            ..open.clone()
+        };
+        let second = store.append_stream_update(&second_update, Some("rjs-air"), false).unwrap().unwrap();
+        assert_eq!(second.text, "The first part arrives quickly.");
+        assert!(store.read_after(&session.id, None, 1).unwrap().messages.is_empty());
+
+        let message = store
+            .post(
+                &session.id,
+                "OpenDive model",
+                Some("rjs-air"),
+                Some("Qwen local"),
+                "The first part arrives quickly.",
+            )
+            .unwrap();
+        let complete = RoundtableStreamUpdate {
+            sequence: 2,
+            delta: String::new(),
+            state: RoundtableStreamState::Complete,
+            final_text: Some(message.text.clone()),
+            message_id: Some(message.id.clone()),
+            ..open
+        };
+        let final_stream = store.append_stream_update(&complete, Some("rjs-air"), false).unwrap().unwrap();
+        assert_eq!(final_stream.state, RoundtableStreamState::Complete);
+        assert_eq!(final_stream.message_id.as_deref(), Some(message.id.as_str()));
+        assert!(serde_json::to_value(&message).unwrap().get("stream_turn_id").is_none());
+        assert_eq!(store.read_after(&session.id, None, 1).unwrap().messages.len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disconnected_peer_streams_close_without_a_durable_partial() {
+        let root = temp_root();
+        let session = active_room(&root, 2, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let update = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: unique_id(),
+            source_node: None,
+            model_label: "Remote Qwen".to_owned(),
+            sequence: 0,
+            delta: "Partial reply".to_owned(),
+            replace_text: false,
+            state: RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        store.append_stream_update(&update, Some("teespc"), false).unwrap();
+
+        assert_eq!(store.abort_streams_from_node(&session.id, "teespc").unwrap(), 1);
+        let page = store.read_stream_after(&session.id, None).unwrap();
+        assert_eq!(page.updates[0].state, RoundtableStreamState::Aborted);
+        assert!(store.read_after(&session.id, None, 2).unwrap().messages.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_delta_without_a_stream_base_waits_for_a_cumulative_resync() {
+        let root = temp_root();
+        let session = active_room(&root, 3, now_ms() + 60_000);
+        let store = RoomStore::new(&root);
+        let update = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: unique_id(),
+            source_node: None,
+            model_label: "Remote Qwen".to_owned(),
+            sequence: 4,
+            delta: "only a suffix".to_owned(),
+            replace_text: false,
+            state: RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        assert!(store.append_stream_update(&update, Some("teespc"), false).unwrap().is_none());
+        assert!(store.read_stream_after(&session.id, None).unwrap().updates.is_empty());
+
+        let resync = RoundtableStreamUpdate {
+            delta: "the full cumulative draft".to_owned(),
+            replace_text: true,
+            ..update
+        };
+        let snapshot = store.append_stream_update(&resync, Some("teespc"), false).unwrap().unwrap();
+        assert_eq!(snapshot.text, "the full cumulative draft");
+
+        let final_message = store
+            .post(
+                &session.id,
+                "OpenDive model",
+                Some("teespc"),
+                Some("Remote Qwen"),
+                "Recovered final answer.",
+            )
+            .unwrap();
+        let complete = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: unique_id(),
+            source_node: None,
+            model_label: "Remote Qwen".to_owned(),
+            sequence: 7,
+            delta: String::new(),
+            replace_text: true,
+            state: RoundtableStreamState::Complete,
+            final_text: Some(final_message.text.clone()),
+            message_id: Some(final_message.id.clone()),
+        };
+        let recovered = store.append_stream_update(&complete, Some("teespc"), false).unwrap().unwrap();
+        assert_eq!(recovered.state, RoundtableStreamState::Complete);
+        assert_eq!(recovered.message_id.as_deref(), Some(final_message.id.as_str()));
 
         let _ = fs::remove_dir_all(root);
     }
