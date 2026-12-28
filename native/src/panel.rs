@@ -2,7 +2,7 @@
 //! to ask for the next thing. Here is only what it shows and what it does when pressed; the drawing
 //! is in [`crate::ui`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -465,6 +465,13 @@ pub enum Entry {
     Said(String),
     /// Provisional model output, removed once the complete answer has been received.
     Draft(String),
+    /// A provisional Listen In model reply tied to its stable turn id while other rows arrive.
+    AgentDraft {
+        turn_id: String,
+        identity: String,
+        text: String,
+        stopped: bool,
+    },
     Spent(String),
 }
 
@@ -485,6 +492,12 @@ impl Entry {
             }
             Self::Asked(text) | Self::Said(text) | Self::Spent(text) => text.clone(),
             Self::Draft(text) => format!("Model: {text}"),
+            Self::AgentDraft {
+                identity, text, stopped, ..
+            } => format!(
+                "{identity}: {text}{}",
+                if *stopped { " (reply stopped before it was posted)" } else { "" }
+            ),
             Self::Note { text, about: None } => text.clone(),
             Self::Note { text, about: Some(about) } => format!("{text} {about}"),
         }
@@ -678,6 +691,54 @@ pub struct Panel {
     listen_in_muted: bool,
     /// Last roster announced during the current room, for change-only voice and transcript updates.
     listen_in_roster: Option<(Vec<String>, Vec<String>, Vec<String>)>,
+    /// Entry rows that are currently receiving transient model reply deltas.
+    live_agent_streams: HashSet<String>,
+    /// A single note per live turn when its bounded speech queue reaches capacity.
+    stream_speech_queue_full: HashSet<String>,
+}
+
+fn handle_agent_message(panel: &mut Panel, id: String, identity: String, text: String, stream_turn: Option<String>) {
+    if let Some(turn_id) = stream_turn.as_ref() {
+        panel.live_agent_streams.remove(turn_id);
+        panel.stream_speech_queue_full.remove(turn_id);
+    }
+    if panel.listen_in_active && !panel.listen_in_muted && stream_turn.is_none() {
+        let speed = panel.desktop.voice_preferences().speech_speed;
+        if !panel.desktop.speak_agent_message(&id, &identity, &text, speed) {
+            panel.entries.push(Entry::Note {
+                text: "Listen-in speech queue is full; the agent message remains visible.".into(),
+                about: None,
+            });
+        }
+    }
+    if let Some(entry) = stream_turn.as_ref().and_then(|turn_id| {
+        panel
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(entry, Entry::AgentDraft { turn_id: id, .. } if id.as_str() == turn_id.as_str()))
+    }) {
+        *entry = Entry::Note {
+            text: format!("{identity}: {text}"),
+            about: None,
+        };
+    } else {
+        panel.entries.push(Entry::Note {
+            text: format!("{identity}: {text}"),
+            about: None,
+        });
+    }
+}
+
+fn close_live_agent_streams(panel: &mut Panel) {
+    let turns = std::mem::take(&mut panel.live_agent_streams);
+    panel.stream_speech_queue_full.clear();
+    for entry in &mut panel.entries {
+        if let Entry::AgentDraft { turn_id, stopped, .. } = entry
+            && turns.contains(turn_id.as_str())
+        {
+            *stopped = true;
+        }
+    }
 }
 
 impl Panel {
@@ -752,6 +813,8 @@ impl Panel {
             pending_model_invite: None,
             listen_in_muted: false,
             listen_in_roster: None,
+            live_agent_streams: HashSet::new(),
+            stream_speech_queue_full: HashSet::new(),
         }
     }
 
@@ -1084,6 +1147,7 @@ impl Panel {
             self.listen_in_active = false;
             self.listen_in_muted = false;
             self.listen_in_roster = None;
+            close_live_agent_streams(self);
             self.desktop.stop_roundtable();
             self.desktop.stop_speaking();
             self.entries.push(Entry::Note {
@@ -1154,19 +1218,23 @@ impl Panel {
         if self.listen_in_active {
             return;
         }
+        self.listen_in_active = true;
+        self.listen_in_muted = false;
+        self.listen_in_roster = None;
+        self.live_agent_streams.clear();
+        self.stream_speech_queue_full.clear();
         if let Err(problem) = self
             .desktop
             .start_roundtable(topic, max_agent_turns, include_configured_models, include_camera)
         {
+            self.listen_in_active = false;
+            close_live_agent_streams(self);
             self.entries.push(Entry::Note {
                 text: problem,
                 about: None,
             });
             return;
         }
-        self.listen_in_active = true;
-        self.listen_in_muted = false;
-        self.listen_in_roster = None;
         let speed = self.desktop.voice_preferences().speech_speed;
         let model_notice = if include_camera && include_configured_models {
             " The latest camera still may be sent with configured model replies on this computer, and active local MCP clients can request a still. Providers may be remote. Camera images are not stored in the room transcript."
@@ -1662,20 +1730,69 @@ impl Panel {
                     about: None,
                 });
             }
-            Progress::AgentMessage { id, identity, text } => {
-                if self.listen_in_active && !self.listen_in_muted {
+            Progress::AgentMessageDelta { turn_id, identity, text } => {
+                if !self.listen_in_active {
+                    return;
+                }
+                if let Some(Entry::AgentDraft {
+                    identity: entry_identity,
+                    text: entry_text,
+                    ..
+                }) = self
+                    .entries
+                    .iter_mut()
+                    .find(|entry| matches!(entry, Entry::AgentDraft { turn_id: id, .. } if id.as_str() == turn_id.as_str()))
+                {
+                    *entry_identity = identity;
+                    *entry_text = text;
+                } else {
+                    self.entries.push(Entry::AgentDraft {
+                        turn_id: turn_id.clone(),
+                        identity,
+                        text,
+                        stopped: false,
+                    });
+                    self.live_agent_streams.insert(turn_id);
+                }
+            }
+            Progress::AgentMessageSpeech {
+                turn_id,
+                sequence,
+                identity,
+                text,
+            } => {
+                if self.listen_in_active && !self.listen_in_muted && self.live_agent_streams.contains(&turn_id) {
                     let speed = self.desktop.voice_preferences().speech_speed;
-                    if !self.desktop.speak_agent_message(&id, &identity, &text, speed) {
+                    let event_id = format!("{turn_id}:{sequence}");
+                    if !self.desktop.speak_agent_message(&event_id, &identity, &text, speed)
+                        && self.stream_speech_queue_full.insert(turn_id.clone())
+                    {
                         self.entries.push(Entry::Note {
-                            text: "Listen-in speech queue is full; the agent message remains visible.".into(),
+                            text: format!("Listen-in speech queue is full; the rest of {identity}'s reply remains visible."),
                             about: None,
                         });
                     }
                 }
-                self.entries.push(Entry::Note {
-                    text: format!("{identity}: {text}"),
-                    about: None,
-                });
+            }
+            Progress::AgentMessageStreamAborted { turn_id } => {
+                self.stream_speech_queue_full.remove(&turn_id);
+                if self.live_agent_streams.remove(&turn_id)
+                    && let Some(Entry::AgentDraft { stopped, .. }) = self
+                        .entries
+                        .iter_mut()
+                        .find(|entry| matches!(entry, Entry::AgentDraft { turn_id: id, .. } if id.as_str() == turn_id.as_str()))
+                {
+                    *stopped = true;
+                }
+            }
+            Progress::AgentMessage { id, identity, text } => handle_agent_message(self, id, identity, text, None),
+            Progress::AgentMessageStreamComplete {
+                id,
+                turn_id,
+                identity,
+                text,
+            } => {
+                handle_agent_message(self, id, identity, text, Some(turn_id));
             }
             Progress::AgentRoster {
                 active,
@@ -1690,6 +1807,7 @@ impl Panel {
                     self.listen_in_active = false;
                     self.listen_in_muted = false;
                     self.listen_in_roster = None;
+                    close_live_agent_streams(self);
                     self.desktop.stop_roundtable();
                     self.desktop.stop_speaking();
                     self.entries.push(Entry::Note {

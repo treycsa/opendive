@@ -234,6 +234,30 @@ pub enum Progress {
         identity: String,
         text: String,
     },
+    /// A durable message whose local model reply was already shown and spoken as transient deltas.
+    AgentMessageStreamComplete {
+        id: String,
+        turn_id: String,
+        identity: String,
+        text: String,
+    },
+    /// A cumulative public model reply while it is being generated; it is not stored in the room.
+    AgentMessageDelta {
+        turn_id: String,
+        identity: String,
+        text: String,
+    },
+    /// One complete sentence from a live model reply, queued under the same Listen In mute control.
+    AgentMessageSpeech {
+        turn_id: String,
+        sequence: u32,
+        identity: String,
+        text: String,
+    },
+    /// The transient model reply ended without a durable room message.
+    AgentMessageStreamAborted {
+        turn_id: String,
+    },
     /// MCP processes connected to the active Listen In room and identities that have posted.
     AgentRoster {
         active: bool,
