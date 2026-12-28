@@ -287,6 +287,17 @@ impl<T: Transport + Send> TextModel for OllamaModel<T> {
         camera: Option<&CameraFrame>,
         stop: &Stop,
     ) -> Result<String, ModelError> {
+        self.answer_text_stream_with_camera(system, prompt, camera, stop, &mut |_| {})
+    }
+
+    fn answer_text_stream_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, ModelError> {
         if stop.asked() {
             return Err(ModelError::Stopped);
         }
@@ -325,7 +336,7 @@ impl<T: Transport + Send> TextModel for OllamaModel<T> {
                     pending.extend_from_slice(chunk);
                     while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
                         let line: Vec<u8> = pending.drain(..=end).collect();
-                        match ollama_line(&line[..end], &mut reply, &mut |_| {}) {
+                        match ollama_line(&line[..end], &mut reply, on_delta) {
                             Ok(done) => finished |= done,
                             Err(error) => {
                                 failure = Some(error);
@@ -350,7 +361,7 @@ impl<T: Transport + Send> TextModel for OllamaModel<T> {
             return Err(answer.unreadable());
         }
         if !pending.is_empty() && !finished {
-            finished = ollama_line(&pending, &mut reply, &mut |_| {})?;
+            finished = ollama_line(&pending, &mut reply, on_delta)?;
         }
         if stop.asked() {
             return Err(ModelError::Stopped);

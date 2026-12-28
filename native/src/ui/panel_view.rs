@@ -2489,6 +2489,27 @@ fn entry_line(entry: &Entry, now: bool, s: Style) -> (String, Node, gpui_kit::An
                 .child(format!("Model: {text}"))
                 .into_any_element(),
         ),
+        Entry::AgentDraft {
+            identity, text, stopped, ..
+        } => (
+            format!(
+                "{identity}: {text}{}",
+                if *stopped { " (reply stopped before it was posted)" } else { "" }
+            ),
+            Node::Step {
+                color: c.tertiary,
+                done: *stopped,
+            },
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_color(c.secondary)
+                .child(format!(
+                    "{identity}: {text}{}",
+                    if *stopped { " (reply stopped before it was posted)" } else { "" }
+                ))
+                .into_any_element(),
+        ),
         Entry::Spent(text) => (
             text.clone(),
             Node::Step {
