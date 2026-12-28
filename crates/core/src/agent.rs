@@ -335,6 +335,7 @@ impl<M: Model> Agent<M> {
             let capture_started = Instant::now();
             let frame_width = self.model.frame_width();
             let picture = session.look(frame_width)?;
+            let camera = session.camera_frame();
             let capture_ms = capture_started.elapsed().as_millis();
             let controls_started = Instant::now();
             let controls = session.list_controls();
@@ -342,6 +343,7 @@ impl<M: Model> Agent<M> {
             let ask = Ask {
                 goal,
                 picture: &picture,
+                camera: camera.as_ref(),
                 controls: &controls,
                 past: &past,
             };

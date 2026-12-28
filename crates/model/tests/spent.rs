@@ -31,6 +31,7 @@ fn spent_with(config: Config, answer: &str) -> (Vec<Spent>, bool) {
         .next(&Ask {
             goal: "open the settings",
             picture: &picture,
+            camera: None,
             controls: "",
             past: &[],
         });

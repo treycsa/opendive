@@ -19,13 +19,13 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use opendive_core::log as words;
 use opendive_core::roundtable::RoundtableSession;
 use opendive_core::{
-    Agent, Command, Consent, Ending, Error, Event, Executor, FRAME_WIDTH, Mode, Model, ModelError, Phrases, Said, Session, Sound, Step,
-    Stop, TextModel, Written,
+    Agent, CameraFrame, Command, Consent, DesktopError, Display, Ending, Error, Event, Executor, FRAME_WIDTH, Frame, Mode, Model,
+    ModelError, Phrases, Said, Screen, Session, Sound, Step, Stop, TextModel, Written,
 };
 use opendive_model::{
     ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
 };
-use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
+use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen as PlatformSystemScreen};
 use opendive_whisper::{Whisper, download};
 
 use crate::chrome_companion::ChromeCompanion;
@@ -80,6 +80,22 @@ fn use_remote_speech(allow_remote_audio: bool, realtime_audio_selected: bool) ->
 }
 
 type Computer = Session<SystemScreen, MainInput>;
+
+struct SystemScreen;
+
+impl Screen for SystemScreen {
+    fn displays(&self) -> Result<Vec<Display>, DesktopError> {
+        PlatformSystemScreen.displays()
+    }
+
+    fn capture(&self, display: &Display) -> Result<Frame, DesktopError> {
+        PlatformSystemScreen.capture(display)
+    }
+
+    fn camera_frame(&self) -> Option<CameraFrame> {
+        crate::fleet::model_context_frame()
+    }
+}
 
 /// Invites this node's selected model into an already user-started Listen In room. Its worker gets
 /// only the topic and public text transcript; the provider receives no screen, microphone or camera.

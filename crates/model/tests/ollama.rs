@@ -5,6 +5,8 @@ use opendive_model::ollama::{OllamaModel, State, state_of};
 use opendive_model::{Answer, Transport, VisionMode};
 use serde_json::json;
 
+mod common;
+
 fn ok(body: &str) -> Result<Answer, String> {
     Ok(Answer {
         status: 200,
@@ -134,6 +136,7 @@ fn ask_with_model(model: &str, transport: impl Transport) -> Result<String, Mode
     OllamaModel::new(model.into(), transport).next(&Ask {
         goal: "open the settings",
         picture: &picture,
+        camera: None,
         controls: "#3 button \"Save\" 10 20\n",
         past: &[],
     })
@@ -212,6 +215,35 @@ fn a_goal_is_asked_with_the_picture_and_without_thinking_first() {
 }
 
 #[test]
+fn an_explicitly_shared_camera_still_is_the_second_local_vision_image() {
+    let transport = FakeTransport::answering(200, r#"{"message":{"role":"assistant","content":"wait 100"},"done":true}"#);
+    let size = Size::new(64, 36);
+    let display = Display {
+        id: 1,
+        origin: Point::new(0, 0),
+        size,
+        primary: true,
+    };
+    let screen = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+    let camera = common::camera_frame();
+
+    OllamaModel::new("sees:4b".into(), transport.clone())
+        .next(&Ask {
+            goal: "check the user-facing setup",
+            picture: &screen,
+            camera: Some(&camera),
+            controls: "",
+            past: &[],
+        })
+        .unwrap();
+
+    let question = &transport.posted()[0].body["messages"][1];
+    assert_eq!(question["images"].as_array().unwrap().len(), 2);
+    assert!(question["content"].as_str().unwrap().contains("live camera still"));
+    assert!(question["images"][1].as_str().unwrap().starts_with("/9j/"));
+}
+
+#[test]
 fn the_fast_vision_setting_uses_a_768_pixel_frame_for_local_ollama() {
     let model = OllamaModel::new("sees:4b".into(), FakeTransport::answering(200, "")).with_vision_mode(VisionMode::Fast);
 
@@ -270,6 +302,7 @@ fn streamed_ollama_deltas_arrive_before_the_full_ndjson_reply() {
             &Ask {
                 goal: "open the settings",
                 picture: &picture,
+                camera: None,
                 controls: "#3 button \"Save\" 10 20\n",
                 past: &[],
             },
@@ -312,6 +345,7 @@ fn streamed_ollama_keeps_json_lines_split_across_network_chunks() {
             &Ask {
                 goal: "open the settings",
                 picture: &picture,
+                camera: None,
                 controls: "",
                 past: &[],
             },
@@ -342,6 +376,7 @@ fn an_ollama_stream_which_ends_before_done_is_not_accepted_as_complete() {
             &Ask {
                 goal: "open the settings",
                 picture: &picture,
+                camera: None,
                 controls: "",
                 past: &[],
             },
@@ -369,6 +404,7 @@ fn a_stopped_stream_does_not_send_a_request() {
         &Ask {
             goal: "open the settings",
             picture: &picture,
+            camera: None,
             controls: "",
             past: &[],
         },

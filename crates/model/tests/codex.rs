@@ -9,6 +9,8 @@ use opendive_model::codex::{LOCKED, Offered, Process, State, Wire, find_in, stat
 use opendive_model::fakes::FakeCodex;
 use serde_json::json;
 
+mod common;
+
 /// A small grey picture of a small screen.
 fn picture() -> Frame {
     let size = Size::new(64, 36);
@@ -36,6 +38,7 @@ fn ask(model: &mut CodexModel<FakeCodex>) -> Result<String, ModelError> {
     model.next(&Ask {
         goal: "open the settings",
         picture: &picture(),
+        camera: None,
         controls: "#3 button \"Save\" 10 20\n",
         past: &past,
     })
@@ -86,6 +89,29 @@ fn the_instructions_the_goal_and_the_picture_are_sent() {
     assert!(text.contains("#3 button \"Save\" 10 20"));
     let picture = turn["input"][1]["url"].as_str().unwrap();
     assert!(picture.starts_with("data:image/jpeg;base64,/9j/"), "{}", &picture[..40]);
+}
+
+#[test]
+fn an_explicitly_shared_camera_still_is_sent_in_the_ephemeral_turn() {
+    let codex = FakeCodex::replying("wait 100");
+    let mut model = model(&codex, None);
+    let screen = picture();
+    let camera = common::camera_frame();
+
+    model
+        .next(&Ask {
+            goal: "check the user-facing setup",
+            picture: &screen,
+            camera: Some(&camera),
+            controls: "",
+            past: &[],
+        })
+        .unwrap();
+
+    let input = &codex.asked("turn/start")[0]["input"];
+    assert_eq!(input.as_array().unwrap().len(), 4);
+    assert!(input[2]["text"].as_str().unwrap().contains("live camera still"));
+    assert!(input[3]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
 }
 
 #[test]

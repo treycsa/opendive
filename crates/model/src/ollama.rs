@@ -8,7 +8,7 @@ use opendive_core::{Ask, Model, ModelError, Scale, Stop, TextModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::chat::{picture, sightless};
+use crate::chat::{camera_picture, picture, sightless};
 use crate::codex::Offered;
 use crate::settings::VisionMode;
 use crate::transport::{Answer, HttpTransport, JSON, Transport};
@@ -156,6 +156,12 @@ impl<T: Transport> Model for OllamaModel<T> {
     }
 
     fn next(&mut self, ask: &Ask<'_>) -> Result<String, ModelError> {
+        let mut content = question(ask.goal, ask.controls, ask.past);
+        let mut images = vec![picture(ask.picture)?];
+        if let Some(camera) = ask.camera {
+            content.push_str("\n\nThe next image is a live camera still from the user, separate from the desktop screen.");
+            images.push(camera_picture(camera, self.frame_width())?);
+        }
         let body = json!({
             "model": self.model,
             "stream": false,
@@ -164,7 +170,7 @@ impl<T: Transport> Model for OllamaModel<T> {
             "options": { "num_ctx": ROOM, "num_predict": LONGEST },
             "messages": [
                 { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
-                { "role": "user", "content": question(ask.goal, ask.controls, ask.past), "images": [picture(ask.picture)?] },
+                { "role": "user", "content": content, "images": images },
             ],
         });
         let answer: Answer = self
@@ -191,6 +197,12 @@ impl<T: Transport> Model for OllamaModel<T> {
         if should_stop() {
             return Err(ModelError::Stopped);
         }
+        let mut content = question(ask.goal, ask.controls, ask.past);
+        let mut images = vec![picture(ask.picture)?];
+        if let Some(camera) = ask.camera {
+            content.push_str("\n\nThe next image is a live camera still from the user, separate from the desktop screen.");
+            images.push(camera_picture(camera, self.frame_width())?);
+        }
         let body = json!({
             "model": self.model,
             "stream": true,
@@ -199,7 +211,7 @@ impl<T: Transport> Model for OllamaModel<T> {
             "options": { "num_ctx": ROOM, "num_predict": LONGEST },
             "messages": [
                 { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
-                { "role": "user", "content": question(ask.goal, ask.controls, ask.past), "images": [picture(ask.picture)?] },
+                { "role": "user", "content": content, "images": images },
             ],
         })
         .to_string();

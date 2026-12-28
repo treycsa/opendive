@@ -258,6 +258,23 @@ fn speech_speed_command(words: &str) -> Option<SpeechSpeed> {
     }
 }
 
+fn camera_model_sharing_command(words: &str) -> Option<bool> {
+    match spoken_command(words).as_str() {
+        "share camera with the current model"
+        | "share camera with current model"
+        | "send camera to the current model"
+        | "send camera to current model"
+        | "include camera in model requests" => Some(true),
+        "stop sharing camera with the model"
+        | "stop sharing camera with model"
+        | "stop sending camera to the model"
+        | "stop sending camera to model"
+        | "stop camera model sharing"
+        | "disable camera model sharing" => Some(false),
+        _ => None,
+    }
+}
+
 fn speech_speed_label(speed: SpeechSpeed) -> &'static str {
     match speed {
         SpeechSpeed::Normal => "1×",
@@ -1746,6 +1763,10 @@ impl Panel {
             }
             return;
         }
+        if let Some(enabled) = camera_model_sharing_command(words) {
+            self.set_camera_model_sharing(enabled);
+            return;
+        }
         if self.camera_command_listening {
             if self.camera.is_some()
                 && matches!(
@@ -2042,6 +2063,32 @@ impl Panel {
         self.camera.as_ref()
     }
 
+    pub fn camera_model_sharing_enabled(&self) -> bool {
+        self.camera.as_ref().is_some_and(crate::fleet::CameraSession::model_share_enabled)
+    }
+
+    pub fn set_camera_model_sharing(&mut self, enabled: bool) {
+        let Some(session) = &self.camera else {
+            self.desktop.speak("Start a camera preview before changing camera model sharing.");
+            return;
+        };
+        if !session.set_model_share_enabled(enabled) {
+            self.desktop
+                .speak("Camera model sharing needs an active preview. Say stop camera to end the preview.");
+            return;
+        }
+        let text = if enabled {
+            "Camera context is on for computer-action model requests on this node. One latest still may be sent with each request, and the selected provider may be remote. Listen In participants and MCP clients do not receive camera frames. Say stop sharing camera with the model to turn this off."
+        } else {
+            "Camera context is off for computer-action model requests. The local preview stays on."
+        };
+        self.entries.push(Entry::Note {
+            text: text.to_owned(),
+            about: None,
+        });
+        self.desktop.speak(text);
+    }
+
     pub fn accept_camera(&mut self) {
         let _ = self.accept_pending_camera();
     }
@@ -2273,6 +2320,12 @@ impl Panel {
                         "Say or type Allow camera to remember this controller, Allow camera once for one preview, or Decline camera.".into()
                 }
             }
+            return;
+        }
+        if let Some(enabled) = camera_model_sharing_command(&words) {
+            self.line.clear();
+            self.error.clear();
+            self.set_camera_model_sharing(enabled);
             return;
         }
         match self.approval {
@@ -2765,7 +2818,9 @@ mod listen_in_command_tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use super::{Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, listen_in_command, roundtable_topic};
+    use super::{
+        Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, camera_model_sharing_command, listen_in_command, roundtable_topic,
+    };
     use crate::fakes::FakeDesktop;
 
     #[test]
@@ -2783,6 +2838,26 @@ mod listen_in_command_tests {
     }
 
     #[test]
+    fn camera_model_sharing_requires_a_clear_on_or_off_command() {
+        for phrase in [
+            "share camera with the current model",
+            "send camera to current model",
+            "include camera in model requests",
+        ] {
+            assert_eq!(camera_model_sharing_command(phrase), Some(true), "not recognized: {phrase}");
+        }
+        for phrase in [
+            "stop sharing camera with the model",
+            "stop sending camera to model",
+            "stop camera model sharing",
+            "disable camera model sharing",
+        ] {
+            assert_eq!(camera_model_sharing_command(phrase), Some(false), "not recognized: {phrase}");
+        }
+        assert_eq!(camera_model_sharing_command("share camera with the roundtable"), None);
+    }
+
+    #[test]
     fn natural_all_agent_debate_phrases_keep_the_topic_and_two_times_speed() {
         for phrase in [
             "Have all agents debate about how to reduce OpenDive voice latency at 2x speed",
@@ -2790,7 +2865,6 @@ mod listen_in_command_tests {
             "Have all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
-
             "Let all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
             "Have all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
             "Let all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
@@ -2818,13 +2892,13 @@ mod listen_in_command_tests {
 
     #[test]
     fn natural_agent_discussion_phrase_keeps_the_requested_reply_limit() {
-        let phrase = "Have all available agents and subagents debate OpenDive latency and Skydive parity for six replies each at 2x playback";
+        let phrase =
+            "Have all available agents and subagents debate OpenDive latency and Skydive parity for six replies each at 2x playback";
         assert_eq!(
             roundtable_topic(phrase),
             Some(("OpenDive latency and Skydive parity", Some(6), Some(SpeechSpeed::Double), true))
         );
-        let phrase =
-            "Have all the AIs, agents and sub agents argue about OpenDive parity for six replies each at 2x playback";
+        let phrase = "Have all the AIs, agents and sub agents argue about OpenDive parity for six replies each at 2x playback";
         assert_eq!(
             roundtable_topic(phrase),
             Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double), true))
