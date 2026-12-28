@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.46 - 2026-12-28
+
 - Add an explicit camera-to-action-model opt-in with hands-free and visible on/off controls; send one latest still per model request and keep Listen In, MCP, and CCTV feeds separate.
 
 ## 0.1.45 - 2026-12-27
