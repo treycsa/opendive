@@ -1456,14 +1456,15 @@ fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, sto
                     roster_checked_at = Instant::now();
                     if let Ok(roster) = roundtable.roster_labels() {
                         if roster != last_roster {
-                            let (active, connected, observed) = match &roster {
-                                Some((connected, observed)) => (true, connected.clone(), observed.clone()),
-                                None => (false, Vec::new(), Vec::new()),
+                            let (active, connected, observed, models) = match &roster {
+                                Some((connected, observed, models)) => (true, connected.clone(), observed.clone(), models.clone()),
+                                None => (false, Vec::new(), Vec::new(), Vec::new()),
                             };
                             signals.tell(Progress::AgentRoster {
                                 active,
                                 connected,
                                 observed,
+                                models,
                             });
                             last_roster = roster;
                         }

@@ -314,7 +314,7 @@ fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, connect
     };
 
     match result {
-        Ok(result) => success(id, result, modern),
+        Ok(result) => success(id, ensure_tool_result_content(result), modern),
         Err(message) => {
             let mut result = json!({
                 "content": [{ "type": "text", "text": message }],
@@ -326,6 +326,19 @@ fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, connect
             success(id, result, modern)
         }
     }
+}
+
+fn ensure_tool_result_content(result: Value) -> Value {
+    if result.get("content").is_some() {
+        return result;
+    }
+
+    let text = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": result,
+        "isError": false,
+    })
 }
 
 fn roundtable_status(arguments: &Value) -> Result<Value, String> {
@@ -612,6 +625,31 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn tool_result_adds_text_content_and_preserves_structured_data() {
+        let payload = json!({ "active": false });
+
+        let result = ensure_tool_result_content(payload.clone());
+
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["content"][0]["text"], "{\"active\":false}");
+        assert_eq!(result["structuredContent"], payload);
+        assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn tool_result_keeps_existing_text_and_image_content() {
+        let payload = json!({
+            "content": [
+                { "type": "text", "text": "camera still" },
+                { "type": "image", "data": "aGVsbG8=", "mimeType": "image/jpeg" }
+            ],
+            "structuredContent": { "scope": "local" },
+        });
+
+        assert_eq!(ensure_tool_result_content(payload.clone()), payload);
     }
 
     #[test]

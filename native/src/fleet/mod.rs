@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use transport::{Fleet, Node, PORT, read, send};
 
 use crate::desktop::{Message, Progress};
-use crate::roundtable::AgentRoundtable;
+use crate::roundtable::{AgentRoundtable, ModelParticipantStatus, ModelParticipantSummary};
 use crate::system::{Counter, Signal, Signals};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -88,6 +88,11 @@ enum Request {
         session_id: String,
         grant: String,
     },
+    RoundtableModelRoster {
+        version: String,
+        session_id: String,
+        grant: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +115,20 @@ struct RoundtableSyncReply {
 struct RoundtableRosterReply {
     active: bool,
     clients: Vec<McpClientSummary>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundtableModelRosterReply {
+    active: bool,
+    models: Vec<RoundtableModelSummary>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundtableModelSummary {
+    model_label: String,
+    status: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -581,6 +600,42 @@ fn handle(
                 )?,
             }
         }
+        Request::RoundtableModelRoster {
+            version,
+            session_id,
+            grant,
+        } => {
+            if version != VERSION || !roundtable.is_remote_owner(&session_id, node.id.as_str(), &grant) {
+                send(
+                    &mut stream,
+                    &RoundtableModelRosterReply {
+                        active: false,
+                        models: Vec::new(),
+                    },
+                )?;
+                return Ok(());
+            }
+            match roundtable.local_model_participants(&session_id) {
+                Ok(participants) => {
+                    let models = participants
+                        .into_iter()
+                        .take(64)
+                        .map(|participant| RoundtableModelSummary {
+                            model_label: participant.label,
+                            status: participant.status.label().to_owned(),
+                        })
+                        .collect();
+                    send(&mut stream, &RoundtableModelRosterReply { active: true, models })?;
+                }
+                Err(_) => send(
+                    &mut stream,
+                    &RoundtableModelRosterReply {
+                        active: false,
+                        models: Vec::new(),
+                    },
+                )?,
+            }
+        }
         Request::RoundtableBridge {
             version,
             session_id,
@@ -747,7 +802,15 @@ fn start_listen_in_on(
     {
         if read::<State>(&mut stream).is_ok_and(|state| state == State::Running) {
             if supports_roster {
-                start_remote_presence_on(fleet.clone(), node.clone(), session.clone(), grant.clone(), roundtable.clone());
+                let supports_model_roster = update_remote_model_roster(fleet, node, &session, &grant, roundtable.clone()).unwrap_or(false);
+                start_remote_presence_on(
+                    fleet.clone(),
+                    node.clone(),
+                    session.clone(),
+                    grant.clone(),
+                    roundtable.clone(),
+                    supports_model_roster,
+                );
             }
             if let Some(model_grant) = model_grant
                 && let Ok(mut invite) = fleet.connect(node)
@@ -778,7 +841,14 @@ fn supports_remote_roster(fleet: &Fleet, node: &Node) -> bool {
     read::<Report>(&mut stream).is_ok_and(|report| report.version == VERSION && report.capabilities.contains(&Capability::ListenInRoster))
 }
 
-fn start_remote_presence_on(fleet: Fleet, node: Node, session: RoundtableSession, grant: String, roundtable: Arc<AgentRoundtable>) {
+fn start_remote_presence_on(
+    fleet: Fleet,
+    node: Node,
+    session: RoundtableSession,
+    grant: String,
+    roundtable: Arc<AgentRoundtable>,
+    supports_model_roster: bool,
+) {
     thread::spawn(move || {
         let mut disconnected_at = None;
         while roundtable.is_active(&session.id) {
@@ -799,6 +869,9 @@ fn start_remote_presence_on(fleet: Fleet, node: Node, session: RoundtableSession
                 roundtable
                     .update_remote_mcp_clients(&session.id, &node.name, &reply.clients)
                     .map_err(anyhow::Error::msg)?;
+                if supports_model_roster && !update_remote_model_roster(&fleet, &node, &session, &grant, roundtable.clone())? {
+                    return Ok(false);
+                }
                 Ok(true)
             })();
             match result {
@@ -814,7 +887,47 @@ fn start_remote_presence_on(fleet: Fleet, node: Node, session: RoundtableSession
             thread::sleep(Duration::from_secs(1));
         }
         roundtable.clear_remote_mcp_clients(&session.id, &node.name);
+        roundtable.clear_remote_model_participants(&session.id, &node.name);
     });
+}
+
+fn update_remote_model_roster(
+    fleet: &Fleet,
+    node: &Node,
+    session: &RoundtableSession,
+    grant: &str,
+    roundtable: Arc<AgentRoundtable>,
+) -> anyhow::Result<bool> {
+    let mut stream = fleet.connect_with_timeout(node, Duration::from_secs(2))?;
+    send(
+        &mut stream,
+        &Request::RoundtableModelRoster {
+            version: VERSION.to_owned(),
+            session_id: session.id.clone(),
+            grant: grant.to_owned(),
+        },
+    )?;
+    let reply: RoundtableModelRosterReply = read(&mut stream)?;
+    if !reply.active {
+        return Ok(false);
+    }
+    let models = reply
+        .models
+        .into_iter()
+        .take(64)
+        .filter_map(|model| {
+            let status = ModelParticipantStatus::from_label(&model.status)?;
+            Some(ModelParticipantSummary {
+                node: None,
+                label: model.model_label,
+                status,
+            })
+        })
+        .collect::<Vec<_>>();
+    roundtable
+        .update_remote_model_participants(&session.id, &node.name, &models)
+        .map_err(anyhow::Error::msg)?;
+    Ok(true)
 }
 
 fn confirm_grant_at_owner(fleet: &Fleet, owner: &Node, session_id: &str, grant: &str) -> bool {
@@ -1538,10 +1651,17 @@ mod tests {
             grant: "fedcba9876543210".to_owned(),
         })
         .unwrap();
+        let model_roster_request = serde_json::to_value(Request::RoundtableModelRoster {
+            version: VERSION.to_owned(),
+            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            grant: "fedcba9876543210".to_owned(),
+        })
+        .unwrap();
         let capability = serde_json::to_value(Capability::ListenInRoster).unwrap();
 
         assert_eq!(status_v3["request"], "status_v3");
         assert_eq!(roster_request["request"], "roundtable_roster");
+        assert_eq!(model_roster_request["request"], "roundtable_model_roster");
         assert_eq!(capability, "listen_in_roster");
     }
 

@@ -40,6 +40,44 @@ struct State {
     remote_owner: Option<RemoteOwner>,
     grants: HashMap<String, String>,
     model_grants: HashMap<String, String>,
+    model_participants: HashMap<String, ModelParticipantSummary>,
+    remote_model_participants: HashMap<(String, String), Vec<ModelParticipantSummary>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelParticipantSummary {
+    pub node: Option<String>,
+    pub label: String,
+    pub status: ModelParticipantStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelParticipantStatus {
+    Starting,
+    Thinking,
+    Replied,
+    Unavailable,
+}
+
+impl ModelParticipantStatus {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Thinking => "thinking",
+            Self::Replied => "replied",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "starting" => Some(Self::Starting),
+            "thinking" => Some(Self::Thinking),
+            "replied" => Some(Self::Replied),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +146,8 @@ impl AgentRoundtable {
             state.remote_owner = None;
             state.grants.clear();
             state.model_grants.clear();
+            state.model_participants.clear();
+            state.remote_model_participants.clear();
         }
         Ok(session)
     }
@@ -132,8 +172,12 @@ impl AgentRoundtable {
         if !locked(workers).insert(worker_key.clone()) {
             return Ok(false);
         }
+        self.set_model_participant_status(&session.id, node_name.as_deref(), &model_label, ModelParticipantStatus::Starting);
         let roundtable = self.clone();
         let cleanup_key = worker_key.clone();
+        let failed_session_id = session.id.clone();
+        let failed_node_name = node_name.clone();
+        let failed_model_label = model_label.clone();
         let started = thread::Builder::new().name("opendive-listen-in-model".to_owned()).spawn(move || {
             let stop = Stop::default();
             let watcher_done = Arc::new(AtomicBool::default());
@@ -152,6 +196,7 @@ impl AgentRoundtable {
                     }
                 })
             };
+            roundtable.set_model_participant_status(&session.id, node_name.as_deref(), &model_label, ModelParticipantStatus::Thinking);
             let result = run_text_participant(&roundtable, &session, node_name.as_deref(), &model_label, &mut *model, &stop);
             watcher_done.store(true, Ordering::Release);
             let _ = watcher.join();
@@ -162,11 +207,23 @@ impl AgentRoundtable {
                 )
             {
                 crate::log::write(&format!("Listen In model participant {model_label} ended: {error}"));
+                roundtable.set_model_participant_status(
+                    &session.id,
+                    node_name.as_deref(),
+                    &model_label,
+                    ModelParticipantStatus::Unavailable,
+                );
             }
             locked(workers).remove(&cleanup_key);
         });
         if started.is_err() {
             locked(workers).remove(&worker_key);
+            self.set_model_participant_status(
+                &failed_session_id,
+                failed_node_name.as_deref(),
+                &failed_model_label,
+                ModelParticipantStatus::Unavailable,
+            );
             return Err("The configured model participant could not start.".to_owned());
         }
         Ok(true)
@@ -256,6 +313,65 @@ impl AgentRoundtable {
         opendive_roundtable_store::RoomStore::new(&self.root).connected_client_summaries(session_id)
     }
 
+    pub fn local_model_participants(&self, session_id: &str) -> Result<Vec<ModelParticipantSummary>, String> {
+        if !self.is_active(session_id) {
+            return Err("The OpenDive Listen In room is no longer active.".to_owned());
+        }
+        let state = locked(&self.state);
+        let prefix = format!("{session_id}:");
+        Ok(state
+            .model_participants
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, participant)| participant.clone())
+            .collect())
+    }
+
+    pub fn update_remote_model_participants(
+        &self,
+        session_id: &str,
+        authenticated_node: &str,
+        participants: &[ModelParticipantSummary],
+    ) -> Result<(), String> {
+        if !self.is_active(session_id)
+            || !valid_identity(authenticated_node)
+            || participants.len() > 64
+            || participants.iter().any(|participant| !valid_identity(&participant.label))
+        {
+            return Err("The remote OpenDive Listen In model roster is invalid.".to_owned());
+        }
+        let mut participants = participants.to_vec();
+        for participant in &mut participants {
+            participant.node = Some(authenticated_node.to_owned());
+        }
+        locked(&self.state)
+            .remote_model_participants
+            .insert((session_id.to_owned(), authenticated_node.to_owned()), participants);
+        Ok(())
+    }
+
+    pub fn clear_remote_model_participants(&self, session_id: &str, authenticated_node: &str) {
+        locked(&self.state)
+            .remote_model_participants
+            .remove(&(session_id.to_owned(), authenticated_node.to_owned()));
+    }
+
+    fn set_model_participant_status(&self, session_id: &str, node: Option<&str>, label: &str, status: ModelParticipantStatus) {
+        let key = format!("{session_id}:{}:{label}", node.unwrap_or("local"));
+        let mut state = locked(&self.state);
+        if state.active_id.as_deref() != Some(session_id) {
+            return;
+        }
+        state.model_participants.insert(
+            key,
+            ModelParticipantSummary {
+                node: node.map(str::to_owned),
+                label: label.to_owned(),
+                status,
+            },
+        );
+    }
+
     pub fn update_remote_mcp_clients(
         &self,
         session_id: &str,
@@ -320,6 +436,8 @@ impl AgentRoundtable {
         state.remote_owner = Some(owner);
         state.grants.clear();
         state.model_grants.clear();
+        state.model_participants.clear();
+        state.remote_model_participants.clear();
         Ok(true)
     }
 
@@ -412,6 +530,8 @@ impl AgentRoundtable {
         state.remote_owner = None;
         state.grants.clear();
         state.model_grants.clear();
+        state.model_participants.clear();
+        state.remote_model_participants.clear();
     }
 
     /// Adds a public message after the caller has authenticated its Fleet node identity.
@@ -437,6 +557,8 @@ impl AgentRoundtable {
             state.remote_owner = None;
             state.grants.clear();
             state.model_grants.clear();
+            state.model_participants.clear();
+            state.remote_model_participants.clear();
             return Vec::new();
         };
         let now = now_ms();
@@ -448,6 +570,8 @@ impl AgentRoundtable {
             state.remote_owner = None;
             state.grants.clear();
             state.model_grants.clear();
+            state.model_participants.clear();
+            state.remote_model_participants.clear();
             return Vec::new();
         }
 
@@ -471,7 +595,7 @@ impl AgentRoundtable {
     }
 
     /// Returns short-lived MCP presence and public speakers for the active room.
-    pub fn roster_labels(&self) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
+    pub fn roster_labels(&self) -> Result<Option<(Vec<String>, Vec<String>, Vec<String>)>, String> {
         let Some(session) = self.read_active()? else {
             return Ok(None);
         };
@@ -502,7 +626,31 @@ impl AgentRoundtable {
             .collect::<Vec<_>>();
         observed.sort();
         observed.dedup();
-        Ok(Some((connected, observed)))
+        let state = locked(&self.state);
+        let prefix = format!("{}:", session.id);
+        let mut models = state
+            .model_participants
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, participant)| format!("{} ({})", participant.label, participant.status.label()))
+            .chain(
+                state
+                    .remote_model_participants
+                    .iter()
+                    .filter(|((session_id, _), _)| session_id == &session.id)
+                    .flat_map(|(_, participants)| participants)
+                    .map(|participant| {
+                        let identity = participant
+                            .node
+                            .as_deref()
+                            .map_or_else(|| participant.label.clone(), |node| format!("{node} · {}", participant.label));
+                        format!("{identity} ({})", participant.status.label())
+                    }),
+            )
+            .collect::<Vec<_>>();
+        models.sort();
+        models.dedup();
+        Ok(Some((connected, observed, models)))
     }
 
     fn read_active(&self) -> Result<Option<RoundtableSession>, String> {
@@ -698,8 +846,12 @@ fn run_text_participant(
                     session.topic
                 );
                 let camera = crate::fleet::roundtable_context_frame(&session.id);
+                roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Thinking);
                 match model.answer_text_with_camera(SYSTEM, &prompt, camera.as_ref(), stop) {
-                    Ok(answer) => post_model_answer(&store, session, node_name, model_label, &answer)?,
+                    Ok(answer) => {
+                        post_model_answer(&store, session, node_name, model_label, &answer)?;
+                        roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Replied);
+                    }
                     Err(opendive_core::ModelError::Stopped) => return Ok(()),
                     Err(error) => return Err(error.to_string()),
                 }
@@ -726,9 +878,11 @@ fn run_text_participant(
             trigger.identity()
         );
         let camera = crate::fleet::roundtable_context_frame(&session.id);
+        roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Thinking);
         match model.answer_text_with_camera(SYSTEM, &prompt, camera.as_ref(), stop) {
             Ok(answer) => {
                 post_model_answer(&store, session, node_name, model_label, &answer)?;
+                roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Replied);
                 cursor = next_cursor;
             }
             Err(opendive_core::ModelError::Stopped) => return Ok(()),
@@ -927,6 +1081,56 @@ mod tests {
         assert_eq!(message.source_node.as_deref(), Some("rjs-air"));
         assert_eq!(message.speaker.as_deref(), Some("OpenAI · gpt-test"));
         assert_eq!(message.text, "A concise model contribution.");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let participant = loop {
+            let participants = room.local_model_participants(&session.id).unwrap();
+            if participants
+                .iter()
+                .any(|participant| participant.status == ModelParticipantStatus::Replied)
+            {
+                break participants
+                    .into_iter()
+                    .find(|participant| participant.status == ModelParticipantStatus::Replied)
+                    .unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "the model roster did not report its reply");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(participant.node.as_deref(), Some("rjs-air"));
+        assert_eq!(participant.label, "OpenAI · gpt-test");
+        assert_eq!(room.roster_labels().unwrap().unwrap().2, ["OpenAI · gpt-test (replied)".to_owned()]);
+
+        room.stop();
+        let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
+    fn remote_model_roster_uses_authenticated_node_and_clears_only_its_room() {
+        let local = temp_root();
+        let room = AgentRoundtable::new(&local);
+        let session = room.start("OpenDive model status", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
+        room.update_remote_model_participants(
+            &session.id,
+            "RJ Air",
+            &[ModelParticipantSummary {
+                node: None,
+                label: "OpenAI · gpt-test".to_owned(),
+                status: ModelParticipantStatus::Replied,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(
+            room.roster_labels().unwrap().unwrap().2,
+            ["RJ Air · OpenAI · gpt-test (replied)".to_owned()]
+        );
+        room.clear_remote_model_participants("stale-session", "RJ Air");
+        assert_eq!(
+            room.roster_labels().unwrap().unwrap().2,
+            ["RJ Air · OpenAI · gpt-test (replied)".to_owned()]
+        );
+        room.clear_remote_model_participants(&session.id, "RJ Air");
+        assert!(room.roster_labels().unwrap().unwrap().2.is_empty());
 
         room.stop();
         let _ = fs::remove_dir_all(local);
