@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Keep CUDA available on Windows when the local NVCC/Visual Studio pair is compatible, while
+# allowing a CPU build when the installed toolchain cannot compile Candle's CUDA kernels.
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
 # All of it is Rust on purpose: nobody needs CMake, Clang or another compiler to build opendive, and
 # what a processor can do is found out when the app runs, not when it is built.
 [dependencies]
@@ -17,12 +23,7 @@ half = "2"
 opendive-core.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
-ureq = "3"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-candle-core = { version = "0.11", default-features = false, features = ["cuda"] }
-candle-nn = { version = "0.11", default-features = false, features = ["cuda"] }
-candle-transformers = { version = "0.11", default-features = false, features = ["cuda"] }
+ureq.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11", default-features = false, features = ["metal"] }

@@ -208,7 +208,7 @@ impl Whisper {
 }
 
 fn inference_device() -> (Device, &'static str) {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "cuda"))]
     if let Ok(device) = Device::cuda_if_available(0)
         && !device.is_cpu()
     {

@@ -93,6 +93,10 @@ Press **Add a model** and pick one that can read a picture.
 
 Needs [Rust](https://rustup.rs), and on Windows the Visual Studio C++ build tools.
 
+The default Windows build uses CPU Whisper and does not compile CUDA kernels. To enable the
+Windows CUDA Whisper backend when NVCC and Visual Studio match Candle's requirements, build with
+`--features opendive-whisper/cuda`; OpenDive still falls back to CPU if a compatible GPU is absent.
+
 ```sh
 cargo run -p opendive-native   # the app
 cargo test --workspace         # tests, with stand-ins for the screen, mouse and models
