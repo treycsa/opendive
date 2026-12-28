@@ -23,6 +23,11 @@ const ROOM: u32 = 8192;
 /// A short first reply keeps local runs responsive; the agent can ask again from a fresh screen.
 const LONGEST: u32 = 64;
 
+/// The room a warm-up load is given, named on the load itself. A load that names no room is given
+/// the model's whole window by Ollama: 262,144 tokens for qwen3.5, which took about 14 GB of commit
+/// on the Windows tower and crashed it. 16,384 matches the capped serve the tower is run with.
+const WARM_ROOM: u32 = 16_384;
+
 /// Whether goals can be sent to Ollama, for the settings to show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -132,7 +137,7 @@ impl<T: Transport> OllamaModel<T> {
     /// person's first spoken request, while the normal chat request keeps the model warm for ten
     /// minutes after use.
     pub fn warm(&self) -> Result<(), ModelError> {
-        let body = json!({ "model": self.model, "keep_alive": "10m" }).to_string();
+        let body = json!({ "model": self.model, "keep_alive": "10m", "options": { "num_ctx": WARM_ROOM } }).to_string();
         let answer = self
             .transport
             .post(&format!("{ADDRESS}/api/generate"), None, JSON, body.as_bytes())
