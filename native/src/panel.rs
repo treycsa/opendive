@@ -4,12 +4,14 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use opendive_core::roundtable::{ROUNDTABLE_DEFAULT_AGENT_TURNS, ROUNDTABLE_MAX_AGENT_TURNS};
 use opendive_core::{Command, Ending, Mode, Point, Spot, Step};
 
 use crate::cursor_speed::CursorSpeedSetting;
 use crate::desktop::{
-    Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechThreshold, Spent, VoicePreferences, message_of,
+    Desktop, Message, NoiseFilter, Opening, PhrasePause, Progress, Shot, SpeechSpeed, SpeechThreshold, Spent, VoicePreferences, message_of,
 };
 use crate::microphone::MicrophoneSetting;
 use crate::model_settings::{Done, ModelSettings};
@@ -55,6 +57,243 @@ fn spoken_command(words: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed>, bool)> {
+    let mut words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
+    let mut speed = None;
+    for (suffix, value) in [
+        (" at normal speed", SpeechSpeed::Normal),
+        (" at 1x speed", SpeechSpeed::Normal),
+        (" at 1x", SpeechSpeed::Normal),
+        (" at one x speed", SpeechSpeed::Normal),
+        (" at 1.5x speed", SpeechSpeed::Fast),
+        (" at 1.5x", SpeechSpeed::Fast),
+        (" at 1 5x speed", SpeechSpeed::Fast),
+        (" at one point five x speed", SpeechSpeed::Fast),
+        (" at 2x playback", SpeechSpeed::Double),
+        (" at double playback", SpeechSpeed::Double),
+        (" at 2x speed", SpeechSpeed::Double),
+        (" at 2x", SpeechSpeed::Double),
+        (" at two x speed", SpeechSpeed::Double),
+        (" at double speed", SpeechSpeed::Double),
+        (" at twice speed", SpeechSpeed::Double),
+    ] {
+        if words.to_ascii_lowercase().ends_with(suffix) {
+            words = words[..words.len() - suffix.len()].trim_end();
+            speed = Some(value);
+            break;
+        }
+    }
+    let lower = words.to_ascii_lowercase();
+    [
+        "have all agents debate about ",
+        "have all models and agents debate about ",
+        "let all models and agents debate about ",
+        "let all agents debate about ",
+        "have all available agents and subagents discuss ",
+        "let all available agents and subagents discuss ",
+        "have all available agents and subagents talk to each other about ",
+        "let all available agents and subagents talk to each other about ",
+        "have all available agents and subagents argue about ",
+        "let all available agents and subagents argue about ",
+        "let all available agents and subagents debate about ",
+        "let all available agents and subagents debate ",
+        "have all available agents and subagents debate about ",
+        "have all available agents and subagents debate ",
+        "have all agents and subagents debate about ",
+        "have all agents and subagents debate ",
+        "let all agents and subagents debate about ",
+        "have all ais and subagents debate about ",
+        "have all ais, agents, and subagents debate about ",
+        "have all the ais, agents and sub agents debate about ",
+        "have all the ais, agents and subagents debate about ",
+        "have all the ais, agents and subagents debate ",
+        "have all ais, agents and sub agents debate about ",
+        "have all ais, agents and subagents debate about ",
+        "let all ais, agents and subagents debate about ",
+        "let all ais, agents, and subagents debate about ",
+        "let all ais and subagents debate about ",
+        "have all ais and agents debate about ",
+        "let all ais and agents debate about ",
+        "have all agents talk to each other about ",
+        "let all agents talk to each other about ",
+        "have all models and agents talk to each other about ",
+        "let all models and agents talk to each other about ",
+        "have all ais and subagents talk to each other about ",
+        "have all ais, agents, and subagents talk to each other about ",
+        "have all the ais, agents and sub agents talk to each other about ",
+        "have all the ais, agents and subagents talk to each other about ",
+        "have all ais, agents and sub agents talk to each other about ",
+        "have all ais, agents and subagents talk to each other about ",
+        "let all ais, agents and subagents talk to each other about ",
+        "let all ais, agents, and subagents talk to each other about ",
+        "let all ais and subagents talk to each other about ",
+        "have all agents discuss ",
+        "let all agents discuss ",
+        "have all models and agents discuss ",
+        "let all models and agents discuss ",
+        "have all ais and subagents discuss ",
+        "have all ais, agents, and subagents discuss ",
+        "have all the ais, agents and sub agents discuss ",
+        "have all the ais, agents and subagents discuss ",
+        "have all ais, agents and sub agents discuss ",
+        "have all ais, agents and subagents discuss ",
+        "let all ais, agents and subagents discuss ",
+        "let all ais, agents, and subagents discuss ",
+        "let all ais and subagents discuss ",
+        "have all agents argue about ",
+        "let all agents argue about ",
+        "have all models and agents argue about ",
+        "let all models and agents argue about ",
+        "have all ais and subagents argue about ",
+        "have all ais, agents, and subagents argue about ",
+        "have all the ais, agents and sub agents argue about ",
+        "have all the ais, agents and subagents argue about ",
+        "have all ais, agents and sub agents argue about ",
+        "have all ais, agents and subagents argue about ",
+        "let all ais, agents and subagents argue about ",
+        "let all ais, agents, and subagents argue about ",
+        "let all ais and subagents argue about ",
+        "start a live conversation between all agents about ",
+        "start a live conversation between all ais and subagents about ",
+        "start a live conversation between all ais, agents, and subagents about ",
+        "start a live conversation between all the ais, agents and sub agents about ",
+        "start a live conversation between all the ais, agents and subagents about ",
+        "start a live conversation between all ais, agents and sub agents about ",
+        "start a live conversation between all ais, agents and subagents about ",
+        "start a live agent debate about ",
+        "start agent debate about ",
+        "start debate about ",
+        "start agent listen in about ",
+        "start live roundtable about ",
+        "start roundtable about ",
+        "start listen in about ",
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        if !lower.starts_with(prefix) {
+            return None;
+        }
+        let topic = words.get(prefix.len()..)?.trim();
+        if topic.is_empty() {
+            return None;
+        }
+        let include_configured_models = prefix.starts_with("have all ")
+            || prefix.starts_with("let all ")
+            || prefix.starts_with("start a live conversation between all ");
+        let lower_topic = topic.to_ascii_lowercase();
+        let Some(index) = lower_topic.rfind(" for ") else {
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
+        };
+        let count = topic[index + 5..].trim().to_ascii_lowercase();
+        let Some(count) = count
+            .strip_suffix(" replies each")
+            .or_else(|| count.strip_suffix(" replies"))
+            .or_else(|| count.strip_suffix(" rounds"))
+            .or_else(|| count.strip_suffix(" round"))
+        else {
+            return Some((topic, Some(ROUNDTABLE_DEFAULT_AGENT_TURNS), speed, include_configured_models));
+        };
+        let topic = topic[..index]
+            .trim()
+            .trim_end_matches(|character: char| ",.!?".contains(character))
+            .trim();
+        (!topic.is_empty()).then_some((topic, roundtable_count(count), speed, include_configured_models))
+    })
+}
+
+fn listen_in_command(words: &str) -> bool {
+    matches!(
+        spoken_command(words).as_str(),
+        "listen in"
+            | "start listen in"
+            | "start agent listen in"
+            | "listen to all agents"
+            | "listen in on all agents"
+            | "start listen in on all agents"
+            | "start live listen in"
+    )
+}
+
+fn roundtable_count(value: &str) -> Option<u8> {
+    let value = value.trim();
+    match value {
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        _ => value
+            .parse::<u8>()
+            .ok()
+            .filter(|count| (1..=ROUNDTABLE_MAX_AGENT_TURNS).contains(count)),
+    }
+}
+
+fn speech_speed_command(words: &str) -> Option<SpeechSpeed> {
+    match spoken_command(words).as_str() {
+        "set speech speed to normal"
+        | "set speech speed to 1x"
+        | "set spoken speed to normal"
+        | "speak at normal speed"
+        | "talk at normal speed" => Some(SpeechSpeed::Normal),
+        "set speech speed to 1.5x"
+        | "set speech speed to 1 5x"
+        | "set speech speed to one point five x"
+        | "set spoken speed to 1.5x"
+        | "set spoken speed to 1 5x"
+        | "speak at 1.5x"
+        | "speak at 1 5x"
+        | "talk at 1.5x"
+        | "talk at 1 5x" => Some(SpeechSpeed::Fast),
+        "set speech speed to 2x"
+        | "set speech speed to two x"
+        | "set spoken speed to 2x"
+        | "speak at 2x"
+        | "talk at 2x"
+        | "double speech speed" => Some(SpeechSpeed::Double),
+        _ => None,
+    }
+}
+
+fn speech_speed_label(speed: SpeechSpeed) -> &'static str {
+    match speed {
+        SpeechSpeed::Normal => "1×",
+        SpeechSpeed::Fast => "1.5×",
+        SpeechSpeed::Double => "2×",
+    }
+}
+
+fn roster_names(values: &[String]) -> String {
+    const VISIBLE: usize = 6;
+    let shown = values.iter().take(VISIBLE).cloned().collect::<Vec<_>>();
+    let rest = values.len().saturating_sub(shown.len());
+    let summary = if shown.is_empty() { "none".to_owned() } else { shown.join(", ") };
+    if rest == 0 {
+        summary
+    } else {
+        format!("{summary}, and {rest} more")
+    }
+}
+
+fn listen_in_roster_update(connected: &[String], observed: &[String]) -> String {
+    format!(
+        "Connected MCP clients (self-reported names; presence only): {}. Participants who have posted: {}.",
+        roster_names(connected),
+        roster_names(observed)
+    )
+}
+
+fn listen_in_connection_update(connected: &[String]) -> String {
+    if connected.is_empty() {
+        return "No MCP clients are connected yet. Ask each agent host to join this Listen In room.".to_owned();
+    }
+    format!(
+        "MCP clients connected: {}. This confirms the MCP server is present, not that an AI is responding.",
+        roster_names(connected)
+    )
 }
 
 pub(crate) fn voice_stop(words: &str) -> bool {
@@ -192,6 +431,8 @@ pub struct SettingsView {
     pub shortcut: ShortcutSetting,
     pub voice_preferences: VoicePreferences,
     pub voice_preferences_problem: String,
+    /// Saved source-local camera preview approvals.
+    pub camera_auto_approval_count: usize,
     pub push_to_talk: PushToTalkSetting,
     pub cursor_speed: CursorSpeedSetting,
     /// Local Chrome companion pairing state, when available on this desktop.
@@ -229,6 +470,17 @@ impl SettingsView {
 
 /// How many of the microphone's levels are kept to be drawn: the last few seconds.
 pub const LEVELS: usize = 60;
+const MODEL_INVITE_CONFIRM_WINDOW: Duration = Duration::from_secs(30);
+const MODEL_INVITE_MAX_WAIT: Duration = Duration::from_secs(90);
+const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After reading this disclosure, type no to cancel. To start without configured models or invite configured models, wait until this message finishes; within 30 seconds, say or type MCP only, or say start with configured models or type yes.";
+
+struct PendingModelInvite {
+    topic: String,
+    max_agent_turns: u8,
+    speech_ticket: Option<u64>,
+    disclosure_finished_at: Option<Instant>,
+    expires_at: Instant,
+}
 
 pub struct Panel {
     desktop: Rc<dyn Desktop>,
@@ -257,6 +509,8 @@ pub struct Panel {
     spent: Spent,
     error: String,
     voice: Voice,
+    /// A normally muted companion listens locally only for this camera session's decision or stop.
+    camera_command_listening: bool,
     /// Avoid repeating the same spoken warning for every empty phrase in a noisy room.
     empty_transcript_reported: bool,
     mute_available: bool,
@@ -297,8 +551,18 @@ pub struct Panel {
     pending_invite: Option<crate::fleet::Invitation>,
     current_invite: Option<crate::fleet::Invitation>,
     pub fleet_targets: Vec<crate::fleet::Target>,
+    pending_camera: Option<crate::fleet::CameraInvite>,
+    camera: Option<crate::fleet::CameraSession>,
     fleet_request: u64,
     fleet_checking: bool,
+    /// Live, user-started audio for updates emitted by actual OpenDive runs.
+    listen_in_active: bool,
+    /// A configured-model room waits here until the user confirms provider disclosure.
+    pending_model_invite: Option<PendingModelInvite>,
+    /// Pauses live update audio without ending an active fleet or desktop run.
+    listen_in_muted: bool,
+    /// Last roster announced during the current room, for change-only voice and transcript updates.
+    listen_in_roster: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl Panel {
@@ -337,6 +601,7 @@ impl Panel {
             spent: Spent::default(),
             error: String::new(),
             voice: if start_muted { Voice::Off } else { Voice::Listening },
+            camera_command_listening: false,
             empty_transcript_reported: false,
             mute_available,
             announced_voice_ready: false,
@@ -364,8 +629,14 @@ impl Panel {
             pending_invite: None,
             current_invite: None,
             fleet_targets: Vec::new(),
+            pending_camera: None,
+            camera: None,
             fleet_request: 0,
             fleet_checking: false,
+            listen_in_active: false,
+            pending_model_invite: None,
+            listen_in_muted: false,
+            listen_in_roster: None,
         }
     }
 
@@ -662,6 +933,192 @@ impl Panel {
         self.save_voice_preferences(settings);
     }
 
+    pub fn set_speech_speed(&mut self, value: SpeechSpeed) {
+        let mut settings = self.desktop.voice_preferences();
+        settings.speech_speed = value;
+        self.save_voice_preferences(settings);
+    }
+
+    pub fn listen_in_active(&self) -> bool {
+        self.listen_in_active
+    }
+
+    pub fn listen_in_muted(&self) -> bool {
+        self.listen_in_muted
+    }
+
+    pub fn listen_in_roster_status(&self) -> Option<String> {
+        self.listen_in_active.then(|| {
+            self.listen_in_roster.as_ref().map_or_else(
+                || "Checking connected MCP clients…".to_owned(),
+                |(connected, observed)| listen_in_roster_update(connected, observed),
+            )
+        })
+    }
+
+    pub fn toggle_listen_in(&mut self) {
+        if self.pending_model_invite.take().is_some() {
+            self.desktop.speak("Configured model invitations cancelled; no room was started.");
+            self.entries.push(Entry::Note {
+                text: "Configured model invitations cancelled; no room was started.".into(),
+                about: None,
+            });
+            return;
+        }
+        if self.listen_in_active {
+            self.listen_in_active = false;
+            self.listen_in_muted = false;
+            self.listen_in_roster = None;
+            self.desktop.stop_roundtable();
+            self.desktop.stop_speaking();
+            self.entries.push(Entry::Note {
+                text: "Listen-in stopped.".into(),
+                about: None,
+            });
+            return;
+        }
+
+        self.start_listen_in("OpenDive agent roundtable", ROUNDTABLE_DEFAULT_AGENT_TURNS, false);
+    }
+
+    fn start_listen_in(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
+        if self.listen_in_active {
+            return;
+        }
+        if include_configured_models {
+            let speed = self.desktop.voice_preferences().speech_speed;
+            self.pending_model_invite = Some(PendingModelInvite {
+                topic: topic.trim().to_owned(),
+                max_agent_turns,
+                speech_ticket: None,
+                disclosure_finished_at: None,
+                expires_at: Instant::now() + MODEL_INVITE_MAX_WAIT,
+            });
+            let speech_ticket = self.desktop.speak_confirmable(MODEL_INVITE_DISCLOSURE, speed);
+            if let Some(pending) = self.pending_model_invite.as_mut() {
+                pending.speech_ticket = speech_ticket;
+            }
+            self.entries.push(Entry::Note {
+                text: format!(
+                    "{} Waiting for confirmation before inviting configured models · {}",
+                    MODEL_INVITE_DISCLOSURE,
+                    topic.trim()
+                ),
+                about: None,
+            });
+            return;
+        }
+        self.start_listen_in_now(topic, max_agent_turns, false);
+    }
+
+    fn start_listen_in_now(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
+        if self.listen_in_active {
+            return;
+        }
+        if let Err(problem) = self.desktop.start_roundtable(topic, max_agent_turns, include_configured_models) {
+            self.entries.push(Entry::Note {
+                text: problem,
+                about: None,
+            });
+            return;
+        }
+        self.listen_in_active = true;
+        self.listen_in_muted = false;
+        self.listen_in_roster = None;
+        let speed = self.desktop.voice_preferences().speech_speed;
+        let model_notice = if include_configured_models {
+            " Configured models on enrolled nodes may send the topic and public room text to their selected providers, which may be remote. No screen, microphone, or camera is sent to those models."
+        } else {
+            " Microphone audio and camera frames stay local."
+        };
+        self.desktop.speak_at_speed(
+            &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed.{model_notice} Press M to mute, or say stop listen-in."),
+            speed,
+        );
+        self.entries.push(Entry::Note {
+            text: format!(
+                "Listen-in on · {} · {max_agent_turns} replies per participant{}",
+                topic.trim(),
+                if include_configured_models {
+                    " · configured models invited; providers may be remote"
+                } else {
+                    ""
+                }
+            ),
+            about: None,
+        });
+    }
+
+    /// Handles typed Listen In requests before they reach the computer-control model.
+    fn handle_listen_in_command(&mut self, words: &str) -> bool {
+        if let Some(speed) = speech_speed_command(words) {
+            self.set_speech_speed(speed);
+            let label = speech_speed_label(speed);
+            self.desktop.speak_at_speed(&format!("Speech speed set to {label}."), speed);
+            self.entries.push(Entry::Note {
+                text: format!("Speech speed set to {label}."),
+                about: None,
+            });
+            return true;
+        }
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+            if let Some(max_agent_turns) = max_agent_turns {
+                if let Some(speed) = speed {
+                    self.set_speech_speed(speed);
+                }
+                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+            } else {
+                self.desktop.speak("Choose between one and six agent replies per participant.");
+            }
+            return true;
+        }
+        if listen_in_command(words) {
+            if !self.listen_in_active {
+                self.toggle_listen_in();
+            }
+            return true;
+        }
+        match spoken_command(words).as_str() {
+            "stop listen in" | "end listen in" | "stop agent listen in" => {
+                if self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                true
+            }
+            "mute listen in" | "mute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = true;
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in muted. Say “unmute listen-in” to resume.".into(),
+                        about: None,
+                    });
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            "unmute listen in" | "unmute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = false;
+                    self.speak_live_update("OpenDive", "listen-in audio resumed");
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn speak_live_update(&self, identity: &str, text: &str) {
+        if !self.listen_in_active || self.listen_in_muted {
+            return;
+        }
+        self.desktop
+            .speak_live_update(identity, text, self.desktop.voice_preferences().speech_speed);
+    }
+
     fn save_voice_preferences(&mut self, settings: VoicePreferences) {
         let result = self.desktop.save_voice_preferences(settings);
         if let Some(view) = self.settings_mut() {
@@ -704,6 +1161,88 @@ impl Panel {
     /// Takes what came back from the computer, in the order it came.
     pub fn receive(&mut self, message: Message) {
         match message {
+            Message::CameraInvite(invite) => {
+                if !self.pages.is_empty() || self.pending_camera.is_some() || self.camera.is_some() || self.pending_invite.is_some() {
+                    invite.decide(false);
+                    return;
+                }
+                let auto_approved = self.desktop.camera_auto_approved(&invite.from_id);
+                self.entries.push(Entry::Asked(format!(
+                    "{} asks to preview {}. Frames go only to {}.",
+                    invite.from, invite.session.source, invite.recipient
+                )));
+                self.pending_camera = Some(invite);
+                if auto_approved {
+                    let controller = self
+                        .pending_camera
+                        .as_ref()
+                        .map_or("the saved controller", |invite| invite.from.as_str());
+                    self.entries.push(Entry::Note {
+                        text: format!("Camera request from {controller} was approved by this computer's saved setting."),
+                        about: None,
+                    });
+                    if self.voice == Voice::Off {
+                        self.start_camera_command_listening(false);
+                    }
+                    self.accept_camera();
+                } else if self.voice == Voice::Off {
+                    self.start_camera_command_listening(true);
+                } else {
+                    self.desktop.speak(
+                        "A camera preview request is waiting. Say allow camera to remember this controller, allow camera once for this preview, or decline camera.",
+                    );
+                }
+            }
+            Message::CameraStarted(session) => {
+                if self.camera.as_ref().is_some_and(|active| active.id != session.id) {
+                    if let Some(active) = &self.camera {
+                        active.request_stop();
+                    }
+                }
+                self.pending_camera = None;
+                self.camera = Some(session.clone());
+                self.entries.push(Entry::Note {
+                    text: format!("Camera preview starting: {} → {}.", session.source, session.recipient),
+                    about: None,
+                });
+            }
+            Message::CameraChanged(id) => {
+                if let Some(session) = self.camera.as_ref().filter(|session| session.id == id) {
+                    session.clear_notification();
+                }
+            }
+            Message::CameraEnded { id, state } => {
+                let was_pending = self.pending_camera.as_ref().is_some_and(|invite| invite.id == id);
+                let was_active = self.camera.as_ref().is_some_and(|session| session.id == id);
+                if was_pending {
+                    self.pending_camera = None;
+                }
+                if was_active {
+                    self.camera = None;
+                    self.entries.push(Entry::Note {
+                        text: match state {
+                            crate::fleet::State::Declined => "Camera preview declined.".into(),
+                            crate::fleet::State::Expired => "Camera preview request expired.".into(),
+                            crate::fleet::State::Failed => "Camera preview ended because capture or transport failed.".into(),
+                            _ => "Camera preview stopped.".into(),
+                        },
+                        about: None,
+                    });
+                } else if was_pending {
+                    self.entries.push(Entry::Note {
+                        text: match state {
+                            crate::fleet::State::Declined => "Camera preview declined.".into(),
+                            crate::fleet::State::Expired => "Camera preview request expired.".into(),
+                            crate::fleet::State::Failed => "Camera preview could not start.".into(),
+                            _ => "Camera preview request closed.".into(),
+                        },
+                        about: None,
+                    });
+                }
+                if was_pending || was_active {
+                    self.end_camera_command_listening();
+                }
+            }
             Message::FleetOverview { request_id, rows } => {
                 if self.fleet_request == request_id {
                     self.fleet_checking = false;
@@ -852,6 +1391,9 @@ impl Panel {
                         self.line.clear();
                     }
                 }
+                if self.listen_in_active {
+                    self.speak_live_update(&format!("OpenDive ({})", self.model), &format!("working on turn {turn}"));
+                }
                 self.working = true;
                 self.asking = true;
                 self.waiting = false;
@@ -862,6 +1404,7 @@ impl Panel {
             Progress::Step(step) => {
                 self.asking = false;
                 let spot = step.spot;
+                let live_update = (!is_spoken(&step.command)).then(|| step_title(&step.command));
                 if let Command::Ask { .. } = step.command {
                     // In dry-run the question is only shown: nothing waits for an answer.
                     self.asked = step.performed;
@@ -869,6 +1412,9 @@ impl Panel {
                     return;
                 }
                 self.entries.push(Entry::Step(step));
+                if let Some(text) = live_update {
+                    self.speak_live_update(&format!("OpenDive ({})", self.model), &text);
+                }
                 if let Some(spot) = spot {
                     self.last_spot = Some(spot);
                     self.aim = Some(spot);
@@ -923,6 +1469,59 @@ impl Panel {
                 self.hear_audio(open, &words, Some(audio));
             }
             Progress::LocalNote(text) => self.entries.push(Entry::Note { text, about: None }),
+            Progress::AgentUpdate { identity, text } => {
+                self.speak_live_update(&identity, &text);
+                self.entries.push(Entry::Note {
+                    text: format!("{identity} · {text}"),
+                    about: None,
+                });
+            }
+            Progress::AgentMessage { id, identity, text } => {
+                if self.listen_in_active && !self.listen_in_muted {
+                    let speed = self.desktop.voice_preferences().speech_speed;
+                    if !self.desktop.speak_agent_message(&id, &identity, &text, speed) {
+                        self.entries.push(Entry::Note {
+                            text: "Listen-in speech queue is full; the agent message remains visible.".into(),
+                            about: None,
+                        });
+                    }
+                }
+                self.entries.push(Entry::Note {
+                    text: format!("{identity}: {text}"),
+                    about: None,
+                });
+            }
+            Progress::AgentRoster {
+                active,
+                connected,
+                observed,
+            } => {
+                if !self.listen_in_active {
+                    return;
+                }
+                if !active {
+                    self.listen_in_active = false;
+                    self.listen_in_muted = false;
+                    self.listen_in_roster = None;
+                    self.desktop.stop_roundtable();
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in ended because its room expired or stopped on another OpenDive node.".into(),
+                        about: None,
+                    });
+                    return;
+                }
+                let next = (connected, observed);
+                if self.listen_in_roster.as_ref() == Some(&next) {
+                    return;
+                }
+                let connected_changed = self.listen_in_roster.as_ref().is_none_or(|(previous, _)| previous != &next.0);
+                self.listen_in_roster = Some(next.clone());
+                if connected_changed {
+                    let update = listen_in_connection_update(&next.0);
+                    self.speak_live_update("OpenDive", &update);
+                }
+            }
             Progress::VoiceStop => {
                 if self.voice != Voice::Off {
                     self.desktop.stop_speaking();
@@ -938,7 +1537,14 @@ impl Panel {
             }
             Progress::MicrophoneFailed(message) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.levels.clear();
+                if self.pending_model_invite.take().is_some() {
+                    self.entries.push(Entry::Note {
+                        text: "Configured model confirmation cancelled because microphone input failed.".into(),
+                        about: None,
+                    });
+                }
                 self.desktop.stop_speaking();
                 self.error = message.clone();
                 self.desktop.speak(&message);
@@ -988,12 +1594,83 @@ impl Panel {
     }
 
     fn stop_by_voice(&mut self) {
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled.".into(),
+                about: None,
+            });
+        }
         self.decline_fleet();
+        self.stop_camera();
         self.awaiting_note = false;
         self.awaiting_note_append = false;
         if self.busy && !self.stopping {
             self.stopping = true;
             self.desktop.stop();
+        }
+    }
+
+    fn resolve_pending_model_invite(&mut self, response: &str, spoken: bool) -> Option<bool> {
+        let pending = self.pending_model_invite.as_ref()?;
+        let (topic, max_agent_turns, speech_ticket, known_finished_at, hard_expires_at) = (
+            pending.topic.clone(),
+            pending.max_agent_turns,
+            pending.speech_ticket,
+            pending.disclosure_finished_at,
+            pending.expires_at,
+        );
+        let now = Instant::now();
+        let finished_at = known_finished_at.or_else(|| speech_ticket.and_then(|ticket| self.desktop.speech_completed_at(ticket)));
+        if known_finished_at.is_none()
+            && finished_at.is_some()
+            && let Some(pending) = self.pending_model_invite.as_mut()
+        {
+            pending.disclosure_finished_at = finished_at;
+        }
+        if now >= hard_expires_at || finished_at.is_some_and(|at| now >= at + MODEL_INVITE_CONFIRM_WINDOW) {
+            self.pending_model_invite = None;
+            self.desktop.speak("Configured model confirmation expired. No room was started.");
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation expired; no room was started.".into(),
+                about: None,
+            });
+            return Some(true);
+        }
+        let command = spoken_command(response);
+        if (!spoken && is_yes(response))
+            || matches!(
+                command.as_str(),
+                "start with configured models" | "invite configured models" | "yes start with configured models"
+            )
+        {
+            if finished_at.is_none() {
+                return if spoken { Some(true) } else { Some(false) };
+            }
+            self.pending_model_invite = None;
+            self.start_listen_in_now(&topic, max_agent_turns, true);
+            Some(true)
+        } else if matches!(
+            command.as_str(),
+            "mcp only" | "start mcp only" | "agents only" | "start with agents only"
+        ) {
+            if finished_at.is_none() {
+                return if spoken { Some(true) } else { Some(false) };
+            }
+            self.pending_model_invite = None;
+            self.start_listen_in_now(&topic, max_agent_turns, false);
+            Some(true)
+        } else if is_no(response) || matches!(command.as_str(), "cancel" | "cancel listen in" | "stop") {
+            self.pending_model_invite = None;
+            self.desktop.speak("Configured model invitations cancelled.");
+            self.entries.push(Entry::Note {
+                text: "Configured model invitations cancelled; no room was started.".into(),
+                about: None,
+            });
+            Some(true)
+        } else if spoken && finished_at.is_none() {
+            Some(true)
+        } else {
+            Some(false)
         }
     }
 
@@ -1019,8 +1696,114 @@ impl Panel {
         if self.error == EMPTY_TRANSCRIPT {
             self.error.clear();
         }
-        self.desktop.stop_speaking();
         if self.stopping {
+            self.desktop.stop_speaking();
+            return;
+        }
+        if self.pending_model_invite.is_some() {
+            if self.resolve_pending_model_invite(words, true) == Some(false) {
+                self.desktop
+                    .speak("Say start with configured models to confirm, MCP only to start without them, or no to cancel.");
+            }
+            return;
+        }
+        self.desktop.stop_speaking();
+        if let Some(speed) = speech_speed_command(words) {
+            self.set_speech_speed(speed);
+            let label = speech_speed_label(speed);
+            self.desktop.speak_at_speed(&format!("Speech speed set to {label}."), speed);
+            self.entries.push(Entry::Note {
+                text: format!("Speech speed set to {label}."),
+                about: None,
+            });
+            return;
+        }
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+            if let Some(max_agent_turns) = max_agent_turns {
+                if let Some(speed) = speed {
+                    self.set_speech_speed(speed);
+                }
+                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+            } else {
+                self.desktop.speak("Choose between one and six agent replies per participant.");
+            }
+            return;
+        }
+        if spoken_command(words) == "forget camera approvals" {
+            self.forget_camera_approvals();
+            return;
+        }
+        if self.pending_camera.is_some() {
+            match spoken_command(words).as_str() {
+                "allow camera" | "always allow camera" | "remember camera controller" => self.always_allow_camera(),
+                "allow camera once" | "allow once" | "approve camera" | "approve camera once" | "start camera preview" => {
+                    self.accept_camera()
+                }
+                "decline camera" | "reject camera" | "stop camera" | "cancel camera" | "stop" | "cancel" => self.decline_camera(),
+                _ => self
+                    .desktop
+                    .speak("Say allow camera to remember this exact controller, allow camera once for this preview, or decline camera for the named preview."),
+            }
+            return;
+        }
+        if self.camera_command_listening {
+            if self.camera.is_some()
+                && matches!(
+                    spoken_command(words).as_str(),
+                    "stop camera" | "stop sharing" | "turn camera off" | "stop"
+                )
+            {
+                self.stop_camera();
+            } else {
+                self.desktop
+                    .speak("Camera sharing is active. Say stop camera to end it, or press M to mute.");
+            }
+            return;
+        }
+        if listen_in_command(words) {
+            if !self.listen_in_active {
+                self.toggle_listen_in();
+            }
+            return;
+        }
+        match spoken_command(words).as_str() {
+            "stop listen in" | "end listen in" | "stop agent listen in" => {
+                if self.listen_in_active {
+                    self.toggle_listen_in();
+                }
+                return;
+            }
+            "mute listen in" | "mute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = true;
+                    self.desktop.stop_speaking();
+                    self.entries.push(Entry::Note {
+                        text: "Listen-in muted. Say “unmute listen-in” to resume.".into(),
+                        about: None,
+                    });
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                return;
+            }
+            "unmute listen in" | "unmute agent audio" => {
+                if self.listen_in_active {
+                    self.listen_in_muted = false;
+                    self.speak_live_update("OpenDive", "listen-in audio resumed");
+                } else {
+                    self.desktop.speak("Listen-in is off.");
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.camera.is_some()
+            && matches!(
+                spoken_command(words).as_str(),
+                "stop camera" | "stop sharing" | "turn camera off" | "stop"
+            )
+        {
+            self.stop_camera();
             return;
         }
         if voice_stop(words) && (self.busy || (!self.review_transcript && self.pages.is_empty())) {
@@ -1251,6 +2034,138 @@ impl Panel {
         }
     }
 
+    pub fn review_camera(&self) -> Option<opendive_mesh::RunId> {
+        self.pending_camera.as_ref().map(|invite| invite.id)
+    }
+
+    pub fn camera(&self) -> Option<&crate::fleet::CameraSession> {
+        self.camera.as_ref()
+    }
+
+    pub fn accept_camera(&mut self) {
+        let _ = self.accept_pending_camera();
+    }
+
+    fn accept_pending_camera(&mut self) -> Option<crate::fleet::CameraSession> {
+        if !self.pages.is_empty() {
+            return None;
+        }
+        let invite = self.pending_camera.take()?;
+        if !invite.decide(true) {
+            self.error = "The camera request is no longer active.".into();
+            self.end_camera_command_listening();
+            return None;
+        }
+        let session = invite.session.clone();
+        self.camera = Some(session.clone());
+        self.error.clear();
+        self.desktop.speak(
+            "Camera sharing is starting. Approve the system camera permission. Say stop camera to end sharing; your audio stays on this Mac.",
+        );
+        Some(session)
+    }
+
+    pub fn always_allow_camera(&mut self) {
+        let Some(invite) = self.pending_camera.as_ref() else {
+            return;
+        };
+        let controller_id = invite.from_id.clone();
+        let controller_name = invite.from.clone();
+        let invite_id = invite.id;
+        let Some(session) = self.accept_pending_camera() else {
+            return;
+        };
+        if session.id != invite_id {
+            return;
+        }
+        match self.desktop.remember_camera_controller(&controller_id) {
+            Ok(()) => {
+                self.entries.push(Entry::Note {
+                    text: format!("Saved camera auto-approval for {controller_name}. Say “forget camera approvals” to revoke it."),
+                    about: None,
+                });
+                self.accept_camera();
+            }
+            Err(problem) => {
+                self.error = message_of(&problem);
+                self.desktop.speak(
+                    "This camera preview is running for this request, but automatic approval was not saved. Say stop camera to end it.",
+                );
+            }
+        }
+    }
+
+    pub fn forget_camera_approvals(&mut self) {
+        self.stop_camera();
+        match self.desktop.clear_camera_approvals() {
+            Ok(()) => {
+                self.error.clear();
+                if let Some(settings) = self.settings_mut() {
+                    settings.camera_auto_approval_count = 0;
+                }
+                self.entries.push(Entry::Note {
+                    text: "Saved camera auto-approvals were cleared.".into(),
+                    about: None,
+                });
+                self.desktop.speak("Saved camera approvals cleared.");
+            }
+            Err(problem) => {
+                self.error = message_of(&problem);
+                self.desktop.speak("Saved camera approvals could not be cleared.");
+            }
+        }
+    }
+
+    pub fn decline_camera(&mut self) {
+        if let Some(invite) = self.pending_camera.take() {
+            invite.decide(false);
+            self.end_camera_command_listening();
+            self.entries.push(Entry::Note {
+                text: "Camera preview declined.".into(),
+                about: None,
+            });
+        }
+    }
+
+    pub fn stop_camera(&mut self) {
+        if let Some(session) = &self.camera {
+            session.request_stop();
+        }
+        if let Some(invite) = &self.pending_camera {
+            invite.session.request_stop();
+            invite.decide(false);
+        }
+        self.end_camera_command_listening();
+    }
+
+    fn start_camera_command_listening(&mut self, announce_request: bool) {
+        if self.voice != Voice::Off {
+            return;
+        }
+        self.camera_command_listening = true;
+        self.announced_voice_ready = true;
+        self.voice = Voice::Listening;
+        self.levels.clear();
+        self.desktop.listen();
+        if announce_request {
+            self.desktop.speak(
+                "I am listening only for this camera request on this Mac. Say allow camera to remember this exact controller, allow camera once for this preview, or decline camera. After approval, say stop camera to end sharing. Your audio stays here.",
+            );
+        }
+    }
+
+    fn end_camera_command_listening(&mut self) {
+        if !self.camera_command_listening {
+            return;
+        }
+        self.camera_command_listening = false;
+        if self.voice != Voice::Off {
+            self.voice = Voice::Off;
+            self.desktop.stop_listening();
+        }
+        self.levels.clear();
+    }
+
     pub fn stop_target(&mut self, name: &str) {
         if let Some(target) = self.fleet_targets.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
             target.stop.ask();
@@ -1284,7 +2199,9 @@ impl Panel {
 
     /// The box is written in.
     pub fn type_line(&mut self, line: &str) {
-        self.desktop.stop_speaking();
+        if self.pending_model_invite.is_none() {
+            self.desktop.stop_speaking();
+        }
         self.error.clear();
         line.clone_into(&mut self.line);
     }
@@ -1299,6 +2216,26 @@ impl Panel {
         if !self.can_send() {
             return;
         }
+        if self.pending_model_invite.is_some() {
+            let words = self.line.trim().to_owned();
+            match self.resolve_pending_model_invite(&words, false) {
+                Some(true) => self.line.clear(),
+                Some(false) => self.error = "Wait for the provider disclosure to finish before choosing Start with configured models or MCP only. Type No to cancel now.".into(),
+                None => {}
+            }
+            return;
+        }
+        let words = self.line.trim().to_owned();
+        if self.pending_invite.is_none() && self.pending_camera.is_none() && self.handle_listen_in_command(&words) {
+            self.line.clear();
+            self.error.clear();
+            return;
+        }
+        if spoken_command(&self.line) == "forget camera approvals" {
+            self.line.clear();
+            self.forget_camera_approvals();
+            return;
+        }
         if self.pending_invite.is_some() {
             match spoken_command(&self.line).as_str() {
                 "accept fleet goal" | "run fleet goal" => {
@@ -1310,6 +2247,31 @@ impl Panel {
                     self.decline_fleet();
                 }
                 _ => self.error = "Choose Run here or Decline before sending another task.".into(),
+            }
+            return;
+        }
+        if self.pending_camera.is_some() {
+            match spoken_command(&self.line).as_str() {
+                "allow camera" | "always allow camera" | "remember camera controller" => {
+                    self.line.clear();
+                    self.always_allow_camera();
+                }
+                "allow camera once" | "allow once" | "approve camera" | "approve camera once" | "start camera preview" => {
+                    self.line.clear();
+                    self.accept_camera();
+                }
+                "forget camera approvals" => {
+                    self.line.clear();
+                    self.forget_camera_approvals();
+                }
+                "decline camera" | "reject camera" | "stop camera" => {
+                    self.line.clear();
+                    self.decline_camera();
+                }
+                _ => {
+                    self.error =
+                        "Say or type Allow camera to remember this controller, Allow camera once for one preview, or Decline camera.".into()
+                }
             }
             return;
         }
@@ -1328,6 +2290,10 @@ impl Panel {
 
     /// The Yes of the quick answers.
     pub fn press_yes(&mut self) {
+        if self.pending_model_invite.is_some() {
+            self.resolve_pending_model_invite("yes", false);
+            return;
+        }
         match self.answer() {
             Some(Answer::Approval(id)) => self.approve(id),
             Some(Answer::Question) => {
@@ -1339,6 +2305,10 @@ impl Panel {
 
     /// The No of the quick answers.
     pub fn press_no(&mut self) {
+        if self.pending_model_invite.is_some() {
+            self.resolve_pending_model_invite("no", false);
+            return;
+        }
         if self.answer().is_some() {
             self.steer("No");
         }
@@ -1395,16 +2365,41 @@ impl Panel {
         if !self.pages.is_empty() || matches!(self.offer, Some(Offer::Fetching(_))) {
             return;
         }
-        self.toggle_mute();
+        self.toggle_microphone();
     }
 
-    /// Toggles hands-free listening from the panel-scoped M shortcut.
+    /// M mutes live agent audio while Listen In is active. Otherwise it toggles the microphone.
     pub fn toggle_mute(&mut self) {
+        if self.listen_in_active {
+            self.listen_in_muted = !self.listen_in_muted;
+            self.desktop.stop_speaking();
+            if !self.listen_in_muted {
+                self.speak_live_update("OpenDive", "listen-in audio resumed");
+            } else {
+                self.entries.push(Entry::Note {
+                    text: "Listen-in muted. Press M to resume.".into(),
+                    about: None,
+                });
+            }
+            return;
+        }
+        self.toggle_microphone();
+    }
+
+    /// Opens or closes the microphone from its button, independent of Listen In playback.
+    fn toggle_microphone(&mut self) {
         self.awaiting_note = false;
         self.awaiting_note_append = false;
+        if self.pending_model_invite.take().is_some() {
+            self.entries.push(Entry::Note {
+                text: "Configured model confirmation cancelled because the microphone was toggled.".into(),
+                about: None,
+            });
+        }
         self.desktop.stop_speaking();
         if self.voice != Voice::Off {
             self.voice = Voice::Off;
+            self.camera_command_listening = false;
             self.empty_transcript_reported = false;
             if self.error == EMPTY_TRANSCRIPT {
                 self.error.clear();
@@ -1414,6 +2409,7 @@ impl Panel {
             self.desktop.speak("Microphone muted.");
             return;
         }
+        self.camera_command_listening = false;
         self.review_transcript = self.desktop.voice_preferences().review_transcript;
         self.voice = Voice::Listening;
         self.empty_transcript_reported = false;
@@ -1434,7 +2430,9 @@ impl Panel {
         }
         match listened {
             Ok(true) => {
-                if !self.announced_voice_ready {
+                if self.camera_command_listening {
+                    // The approved camera session is the only purpose of this local mic use.
+                } else if !self.announced_voice_ready {
                     self.announced_voice_ready = true;
                     if self.mute_available {
                         self.desktop.speak(VOICE_READY);
@@ -1448,12 +2446,14 @@ impl Panel {
             }
             Ok(false) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.offer = Some(Offer::Asked);
                 self.desktop
                     .speak("Voice input is not ready. Open voice settings to download the local speech model.");
             }
             Err(failure) => {
                 self.voice = Voice::Off;
+                self.camera_command_listening = false;
                 self.error = message_of(&failure);
                 self.desktop.speak(&self.error);
             }
@@ -1579,11 +2579,13 @@ impl Panel {
         }
     }
 
-    pub fn minimize(&self) {
+    pub fn minimize(&mut self) {
+        self.pending_model_invite = None;
         self.desktop.minimize();
     }
 
-    pub fn close(&self) {
+    pub fn close(&mut self) {
+        self.pending_model_invite = None;
         self.desktop.close();
     }
 
@@ -1657,7 +2659,14 @@ impl Panel {
     /// Shows these pages. A page that comes in front starts again from what is saved, as a new one would.
     fn show_pages(&mut self, pages: Vec<Page>) {
         if !pages.is_empty() {
+            if self.pending_model_invite.take().is_some() {
+                self.entries.push(Entry::Note {
+                    text: "Configured model confirmation cancelled because the panel page changed.".into(),
+                    about: None,
+                });
+            }
             self.decline_fleet();
+            self.decline_camera();
         }
         self.awaiting_note = false;
         self.awaiting_note_append = false;
@@ -1684,6 +2693,7 @@ impl Panel {
                 voice_language: VoiceLanguageSetting::new(Rc::clone(&self.desktop)),
                 voice_preferences: self.desktop.voice_preferences(),
                 voice_preferences_problem: String::new(),
+                camera_auto_approval_count: self.desktop.camera_auto_approval_count(),
                 push_to_talk: PushToTalkSetting::new(Rc::clone(&self.desktop), self.mac),
                 chrome_companion: self.desktop.chrome_companion_status(),
                 chrome_companion_reset_pending: false,
@@ -1747,5 +2757,253 @@ impl Panel {
         if self.page() == Some(Page::Model) {
             self.leave_model(Done { changed: false });
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_in_command_tests {
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use super::{Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, listen_in_command, roundtable_topic};
+    use crate::fakes::FakeDesktop;
+
+    #[test]
+    fn direct_listen_in_phrases_start_the_shared_agent_room() {
+        for phrase in [
+            "listen in",
+            "start agent listen in",
+            "listen to all agents",
+            "listen in on all agents",
+            "start live listen in",
+        ] {
+            assert!(listen_in_command(phrase), "not recognized: {phrase}");
+        }
+        assert!(!listen_in_command("stop listen in"));
+    }
+
+    #[test]
+    fn natural_all_agent_debate_phrases_keep_the_topic_and_two_times_speed() {
+        for phrase in [
+            "Have all agents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+
+            "Let all AIs and subagents debate about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents talk to each other about how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs, agents and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents discuss how to reduce OpenDive voice latency at 2x speed",
+            "Have all agents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Let all agents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Have all AIs and subagents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Let all AIs and subagents argue about how to reduce OpenDive voice latency at 2x speed",
+            "Start a live conversation between all agents about how to reduce OpenDive voice latency at 2x speed",
+            "Start a live conversation between all AIs and subagents about how to reduce OpenDive voice latency at 2x speed",
+        ] {
+            assert_eq!(
+                roundtable_topic(phrase),
+                Some(("how to reduce OpenDive voice latency", Some(2), Some(SpeechSpeed::Double), true)),
+                "not recognized: {phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn natural_agent_discussion_phrase_keeps_the_requested_reply_limit() {
+        let phrase = "Have all available agents and subagents debate OpenDive latency and Skydive parity for six replies each at 2x playback";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("OpenDive latency and Skydive parity", Some(6), Some(SpeechSpeed::Double), true))
+        );
+        let phrase =
+            "Have all the AIs, agents and sub agents argue about OpenDive parity for six replies each at 2x playback";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double), true))
+        );
+        let phrase = "Have all AIs and subagents talk to each other about faster public review loops for six rounds at 2x speed";
+        assert_eq!(
+            roundtable_topic(phrase),
+            Some(("faster public review loops", Some(6), Some(SpeechSpeed::Double), true))
+        );
+    }
+
+    #[test]
+    fn documented_agent_discussion_phrases_and_invalid_reply_limit_are_handled() {
+        assert_eq!(
+            roundtable_topic("Let all agents discuss OpenDive parity at 2x"),
+            Some(("OpenDive parity", Some(2), Some(SpeechSpeed::Double), true))
+        );
+        assert_eq!(
+            roundtable_topic("Start agent debate about OpenDive parity for six rounds at 2x speed"),
+            Some(("OpenDive parity", Some(6), Some(SpeechSpeed::Double), false))
+        );
+        assert_eq!(
+            roundtable_topic("Have all agents discuss OpenDive parity for seven rounds"),
+            Some(("OpenDive parity", None, None, true))
+        );
+    }
+
+    #[test]
+    fn explicit_all_models_and_agents_invites_configured_node_models() {
+        assert_eq!(
+            roundtable_topic("Start a live conversation between all AIs, agents, and subagents about OpenDive parity at 2x speed"),
+            Some((
+                "OpenDive parity",
+                Some(ROUNDTABLE_DEFAULT_AGENT_TURNS),
+                Some(SpeechSpeed::Double),
+                true
+            ))
+        );
+        assert_eq!(
+            roundtable_topic("Start agent debate about OpenDive parity at 2x speed"),
+            Some((
+                "OpenDive parity",
+                Some(ROUNDTABLE_DEFAULT_AGENT_TURNS),
+                Some(SpeechSpeed::Double),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn configured_model_room_waits_for_spoken_or_typed_confirmation() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 3, true);
+
+        assert!(!panel.listen_in_active());
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(desktop.spoken.borrow().iter().any(|line| line.contains("may be remote")));
+
+        desktop.disclosure_finished.set(false);
+        panel.type_line("yes");
+        panel.submit();
+        assert!(!panel.listen_in_active());
+        assert!(panel.pending_model_invite.is_some());
+        assert!(desktop.roundtables.borrow().is_empty());
+
+        desktop.disclosure_finished.set(true);
+        panel.type_line("yes");
+        panel.submit();
+        assert!(panel.listen_in_active());
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 3, true)]);
+    }
+
+    #[test]
+    fn typed_all_agent_discussion_routes_to_the_roundtable_confirmation_flow() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.type_line("Have all AIs, agents, and subagents discuss OpenDive parity for six rounds at 2x speed");
+        panel.submit();
+
+        assert!(!panel.busy());
+        assert!(!panel.listen_in_active());
+        assert!(panel.pending_model_invite.is_some());
+        assert!(desktop.sent("send ").is_empty());
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+
+        panel.type_line("Start with configured models");
+        panel.submit();
+
+        assert!(panel.listen_in_active());
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 6, true)]);
+        assert!(desktop.sent("send ").is_empty());
+    }
+    #[test]
+    fn spoken_confirmation_needs_the_specific_phrase_and_expires() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finished.set(false);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert_eq!(desktop.spoken.borrow().len(), 1);
+
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "yes");
+        assert!(desktop.roundtables.borrow().is_empty());
+        panel.hear(true, "start with configured models");
+        assert_eq!(desktop.roundtables.borrow().len(), 1);
+        assert!(desktop.roundtables.borrow()[0].2);
+
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        if let Some(pending) = panel.pending_model_invite.as_mut() {
+            pending.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn spoken_consent_expires_thirty_seconds_after_playback_completion() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finish_time.set(Some(Instant::now() - Duration::from_secs(31)));
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn mcp_only_starts_without_models_and_no_cancels_before_room_creation() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        desktop.disclosure_finished.set(false);
+        panel.hear(true, "MCP only");
+        assert!(desktop.roundtables.borrow().is_empty());
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "MCP only");
+        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 2, false)]);
+
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.hear(true, "no");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(!panel.listen_in_active());
+    }
+
+    #[test]
+    fn stopping_voice_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.stop_by_voice();
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+    }
+
+    #[test]
+    fn microphone_failure_cancels_pending_model_consent() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.start_listen_in("OpenDive parity", 2, true);
+        panel.progress(Progress::MicrophoneFailed("Input failed.".into()));
+
+        assert!(panel.pending_model_invite.is_none());
+        assert!(panel.entries.iter().any(|entry| matches!(
+            entry,
+            super::Entry::Note { text, .. } if text.contains("microphone input failed")
+        )));
+        desktop.disclosure_finished.set(true);
+        panel.hear(true, "start with configured models");
+        assert!(desktop.roundtables.borrow().is_empty());
     }
 }

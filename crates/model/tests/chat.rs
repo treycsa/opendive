@@ -1,4 +1,4 @@
-use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size, Turn};
+use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size, Stop, TextModel, Turn};
 use opendive_model::fakes::FakeTransport;
 use opendive_model::{ChatModel, Config, HttpTransport, Transport};
 
@@ -47,6 +47,33 @@ fn the_question_goes_to_the_chat_address_with_the_key() {
     assert_eq!(posted[0].url, "https://api.openai.com/v1/chat/completions");
     assert_eq!(posted[0].key.as_deref(), Some("sk-test"));
     assert_eq!(posted[0].body["model"], "test-model");
+}
+
+#[test]
+fn text_conversation_uses_only_public_text_and_can_be_stopped() {
+    let reply = r#"{"choices":[{"message":{"content":"The node-local model should speak under its own name."}}]}"#;
+    let transport = FakeTransport::answering(200, reply);
+    let mut model = ChatModel::new(config(), transport.clone());
+    let stop = Stop::default();
+
+    assert_eq!(
+        model
+            .answer_text("public-participant rules", "Topic and public transcript", &stop)
+            .unwrap(),
+        "The node-local model should speak under its own name."
+    );
+    let request = &transport.posted()[0].body;
+    assert_eq!(request["messages"][0]["content"], "public-participant rules");
+    assert_eq!(request["messages"][1]["content"], "Topic and public transcript");
+    assert!(request.get("tools").is_none());
+    assert!(request.to_string().find("image").is_none());
+
+    let stopped_transport = FakeTransport::answering(200, reply);
+    let mut model = ChatModel::new(config(), stopped_transport.clone());
+    let stopped = Stop::default();
+    stopped.ask();
+    assert_eq!(model.answer_text("system", "prompt", &stopped), Err(ModelError::Stopped));
+    assert!(stopped_transport.posted().is_empty());
 }
 
 #[test]

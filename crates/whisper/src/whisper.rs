@@ -33,6 +33,9 @@ const VOCABULARY: usize = 51865;
 /// needs only some quiet after the words.
 const SHORTEST_LOOK: usize = 6;
 const QUIET_AFTER: usize = 2;
+/// Spoken stop commands are checked from a short tail while another voice is playing. Keeping
+/// this window small avoids making interruption detection wait on the rest of an utterance.
+const STOP_ONLY_SECONDS: usize = 3;
 
 /// It looks at the sound this many times a second.
 const LOOKS: usize = SAMPLE_RATE / HOP_LENGTH;
@@ -114,15 +117,30 @@ impl Whisper {
 
     /// The words said in `sound`, of which the first 30 seconds are heard. Empty when there were none.
     pub fn words(&mut self, sound: &Sound) -> Result<String, WhisperError> {
-        self.write_down(&at_rate(sound, SAMPLE_RATE))
+        self.write_down(&at_rate(sound, SAMPLE_RATE), true)
             .map_err(|error| WhisperError::Failed(error.to_string()))
     }
 
-    fn write_down(&mut self, samples: &[f32]) -> candle_core::Result<String> {
+    /// The words at the end of a phrase that might interrupt speech. This is deliberately a
+    /// short, single-pass check; a slow stop detector would make hands-free conversation feel stuck.
+    pub fn stop_words(&mut self, sound: &Sound) -> Result<String, WhisperError> {
+        let samples = at_rate(sound, SAMPLE_RATE);
+        let from = samples.len().saturating_sub(STOP_ONLY_SECONDS * SAMPLE_RATE);
+        self.write_down(&samples[from..], false)
+            .map_err(|error| WhisperError::Failed(error.to_string()))
+    }
+
+    fn write_down(&mut self, samples: &[f32], retry_full_context: bool) -> candle_core::Result<String> {
         let samples = &samples[..samples.len().min(CHUNK_LENGTH * SAMPLE_RATE)];
         let seconds = samples.len().div_ceil(SAMPLE_RATE);
         let most = (seconds * FASTEST).min(self.config.max_target_positions / 2);
-        for look in [(seconds + QUIET_AFTER).clamp(SHORTEST_LOOK, CHUNK_LENGTH), CHUNK_LENGTH] {
+        let short_look = (seconds + QUIET_AFTER).clamp(SHORTEST_LOOK, CHUNK_LENGTH);
+        let looks = if retry_full_context && short_look < CHUNK_LENGTH {
+            vec![short_look, CHUNK_LENGTH]
+        } else {
+            vec![short_look]
+        };
+        for look in looks {
             let seen = self.look(samples, look)?;
             if let Some(written) = self.write(&seen, most)? {
                 return Ok(said(&written));

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/platform", "crates/model", "crates/whisper", "crates/window", "crates/mcp", "crates/mesh", "native"]
+members = ["crates/core", "crates/platform", "crates/model", "crates/whisper", "crates/window", "crates/mcp", "crates/mesh", "crates/roundtable-store", "native"]
 
 [workspace.package]
-version = "0.1.43"
+version = "0.1.45"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -16,6 +16,7 @@ opendive-model = { path = "crates/model" }
 opendive-mesh = { path = "crates/mesh" }
 opendive-whisper = { path = "crates/whisper" }
 opendive-window = { path = "crates/window" }
+opendive-roundtable-store = { path = "crates/roundtable-store" }
 base64 = "0.22"
 dotenvy = "0.15"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

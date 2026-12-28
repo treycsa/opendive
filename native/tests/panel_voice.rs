@@ -2,7 +2,7 @@ mod common;
 
 use common::{DRY_RUN, ctrl_space, open, start, strings};
 use opendive_core::{Ending, Mode};
-use opendive_native::desktop::Progress;
+use opendive_native::desktop::{Progress, SpeechSpeed};
 use opendive_native::fakes::{FakeDesktop, step};
 use opendive_native::panel::{Answer, Offer, VOICE_READY, Voice};
 use opendive_native::shortcut::KeyPress;
@@ -19,6 +19,140 @@ fn without_voice() -> FakeDesktop {
     let desktop = FakeDesktop::default();
     desktop.no_voice.set(true);
     desktop
+}
+
+#[test]
+fn listen_in_speaks_named_live_agent_updates_and_mutes_without_stopping_the_run() {
+    let mut window = open();
+    window.panel.toggle_listen_in();
+    assert!(window.panel.listen_in_active());
+    window.run("open settings");
+    window.asking(1);
+    assert_eq!(window.panel.stop_button(), Some(true));
+
+    window.tell(Progress::AgentUpdate {
+        identity: "RJ Desktop Tower".into(),
+        text: "waiting for local approval".into(),
+    });
+    assert_eq!(
+        window.desktop.spoken.borrow().last().unwrap(),
+        "RJ Desktop Tower: waiting for local approval"
+    );
+    assert!(
+        window
+            .list()
+            .iter()
+            .any(|line| line.contains("RJ Desktop Tower · waiting for local approval"))
+    );
+
+    window.tell(Progress::AgentMessage {
+        id: "00000000000000000000000000000001".into(),
+        identity: "Muse Code / Reviewer".into(),
+        text: "The local speech queue preserves each public message.".into(),
+    });
+    assert_eq!(
+        window.desktop.spoken.borrow().last().unwrap(),
+        "Muse Code / Reviewer: The local speech queue preserves each public message."
+    );
+    assert!(window.list().iter().any(|line| line.contains("Muse Code / Reviewer:")));
+
+    let spoken = window.desktop.spoken.borrow().len();
+    window.panel.toggle_mute();
+    assert!(window.panel.listen_in_muted());
+    window.tell(Progress::AgentUpdate {
+        identity: "RJ Air".into(),
+        text: "working on turn 2".into(),
+    });
+    window.tell(Progress::AgentMessage {
+        id: "00000000000000000000000000000002".into(),
+        identity: "Claude Code".into(),
+        text: "This message stays visible while audio is muted.".into(),
+    });
+    assert_eq!(window.desktop.spoken.borrow().len(), spoken);
+    assert!(
+        window
+            .list()
+            .iter()
+            .any(|line| line.contains("This message stays visible while audio is muted."))
+    );
+    assert_eq!(window.panel.stop_button(), Some(true));
+
+    window.panel.toggle_mute();
+    assert!(!window.panel.listen_in_muted());
+    assert_eq!(window.desktop.spoken.borrow().last().unwrap(), "OpenDive: listen-in audio resumed");
+    window.finish(Ending::Done { summary: "Done".into() });
+    window.panel.toggle_listen_in();
+    assert!(!window.panel.listen_in_active());
+}
+
+#[test]
+fn speech_speed_presets_match_the_listen_in_choices() {
+    assert_eq!(SpeechSpeed::Normal.multiplier(), 1.0);
+    assert_eq!(SpeechSpeed::Fast.multiplier(), 1.5);
+    assert_eq!(SpeechSpeed::Double.multiplier(), 2.0);
+}
+
+#[test]
+fn voice_can_change_spoken_speed_without_submitting_a_desktop_goal() {
+    let mut window = open();
+
+    window.say("Set speech speed to 2x.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+    assert_eq!(window.desktop.spoken.borrow().last().unwrap(), "Speech speed set to 2×.");
+
+    window.say("Set spoken speed to 1.5x.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Fast);
+    window.say("Set speech speed to normal.");
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Normal);
+    assert!(window.sent("send").is_empty());
+}
+
+#[test]
+fn hands_free_commands_control_listen_in_without_submitting_a_desktop_goal() {
+    let mut window = open();
+
+    window.say("Start listen in.");
+    assert!(window.panel.listen_in_active());
+    window.say("Mute listen in.");
+    assert!(window.panel.listen_in_muted());
+    window.say("Unmute listen in.");
+    assert!(!window.panel.listen_in_muted());
+    window.say("Stop listen in.");
+    assert!(!window.panel.listen_in_active());
+    assert!(window.sent("send").is_empty());
+}
+
+#[test]
+fn voice_can_start_a_topic_roundtable_without_sending_it_as_a_desktop_goal() {
+    let mut window = open();
+
+    window.say("Start roundtable about OpenDive latency and agent parity.");
+
+    assert!(window.panel.listen_in_active());
+    assert!(window.list().iter().any(|line| line.contains("OpenDive latency and agent parity")));
+    assert!(window.sent("send").is_empty());
+    window.say("Stop listen in.");
+    assert!(!window.panel.listen_in_active());
+}
+
+#[test]
+fn voice_can_start_a_six_reply_debate_at_double_speed_in_one_command() {
+    let mut window = open();
+
+    window.say("Start agent debate about OpenDive parity for six rounds at 2x speed.");
+
+    assert!(window.panel.listen_in_active());
+    assert_eq!(window.desktop.voice_preferences.borrow().speech_speed, SpeechSpeed::Double);
+    assert!(
+        window
+            .list()
+            .iter()
+            .any(|line| line.contains("OpenDive parity · 6 replies per participant"))
+    );
+    assert!(window.sent("send").is_empty());
+
+    window.say("Stop listen in.");
+    assert!(!window.panel.listen_in_active());
 }
 
 #[test]
@@ -82,7 +216,10 @@ fn spoken_stop_during_approval_cannot_be_followed_by_consent() {
     let mut window = open();
     window.run("send message");
     window.asking(1);
-    window.tell(Progress::Approval { id: 9, question: "Send?".to_owned() });
+    window.tell(Progress::Approval {
+        id: 9,
+        question: "Send?".to_owned(),
+    });
     window.say("Cancel!");
     window.say("Yes");
     window.type_line("yes");
@@ -121,7 +258,10 @@ fn microphone_check_keeps_listening_and_does_not_swallow_commands() {
 fn no_microphone_callbacks_explain_that_the_selected_input_is_not_delivering_audio() {
     let mut window = open();
 
-    window.tell(Progress::NoSound { callbacks: 0, nonzero_values: 0 });
+    window.tell(Progress::NoSound {
+        callbacks: 0,
+        nonzero_values: 0,
+    });
 
     assert!(window.note().contains("No microphone audio has arrived for 5 seconds"));
     assert!(window.note().contains("selected microphone is awake and connected"));
@@ -133,7 +273,10 @@ fn no_microphone_callbacks_explain_that_the_selected_input_is_not_delivering_aud
 fn silent_microphone_callbacks_do_not_blame_privacy_settings() {
     let mut window = open();
 
-    window.tell(Progress::NoSound { callbacks: 20, nonzero_values: 0 });
+    window.tell(Progress::NoSound {
+        callbacks: 20,
+        nonzero_values: 0,
+    });
 
     assert!(window.note().contains("The selected microphone is delivering silence"));
     assert!(window.note().contains("check the headset mute"));

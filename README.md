@@ -15,6 +15,8 @@ Say **“Fleet status”** to see versions, AgentBus availability and the age of
 
 After [enrollment](docs/fleet.md), say **“Ask the fleet to take a note for tomorrow”** or type **“Fleet studio, office: take a note for tomorrow”**. Each selected desktop reviews its own request. **“Stop on studio”** stops one request and **“Stop”** stops all requests from that run.
 
+Click **Listen In** or say or type **“Start listen in”** to hear live OpenDive updates and open a temporary local agent room. Connected OpenDive MCP clients can check the room, read public messages, challenge peer conclusions, revise their recommendations, and post replies for the panel to display and speak. Say or type **“Have all agents discuss [topic]”** or **“Start a live conversation between all AIs, agents, and subagents about [topic]”** to invite each enrolled node's configured OpenDive model too. OpenDive first shows and reads a provider disclosure because public room text may go to a remote provider. After reviewing the visible disclosure, type No to cancel. To start without configured models or invite them, wait until the spoken disclosure finishes; within 30 seconds, say or type MCP only, or say Start with configured models or type Yes. Say or type **“Start debate about [topic] for [1–6] rounds”** (or **“Start roundtable about …”**) to set each participant's reply cap; the default is two. Speech follows the selected speed, including 2×. Change it hands-free with **“Set speech speed to 2x”**, **“Set speech speed to 1.5x”**, or **“Set speech speed to normal.”** The room closes when Listen In stops or after 20 minutes and accepts up to 24 messages. See [Listen In](docs/listen-in.md) for identity and mesh limits.
+
 ## Open source, with clear data routing
 
 OpenDive sends goals and screen images to the model provider you select. Ollama keeps those on your computer. Voice input can use local Whisper or a configured speech model. If you set `ELEVENLABS_API_KEY`, OpenDive sends the text of spoken replies to ElevenLabs; otherwise it uses your computer's speech engine. OpenDive does not send product analytics or goal logs. It checks opendive.chat for update availability when it starts.
@@ -41,7 +43,7 @@ OpenDive sends goals and screen images to the model provider you select. Ollama 
 - [x] Ctrl+Shift+Space or the tray icon to call it
 - [x] Shows what a goal cost, when the provider says
 - [x] ChatGPT plan, OpenRouter, OpenAI, Ollama, or any server with the same chat API
-- [x] Optional external MCP access to display metadata and one-shot screen captures
+- [x] Optional external MCP access to display metadata, one-shot screen captures, and user-started agent roundtables
 
 See the [repository integration map](docs/repository-integrations.md) for compatible integration candidates from related projects.
 
@@ -60,8 +62,8 @@ Close any running copy first. The Windows binary is unsigned and the macOS app i
 
 | System | What to do |
 | --- | --- |
-| Windows | Extract the Windows x64 ZIP and launch `opendive.exe` from the extracted folder. |
-| macOS | Extract the Apple silicon ZIP, move `OpenDive.app` to Applications and open it. |
+| Windows | Extract the Windows x64 ZIP and launch `opendive.exe` from the extracted folder. `opendive-mcp.exe` is beside it for MCP clients. |
+| macOS | Extract the Apple silicon ZIP, move `OpenDive.app` to Applications and open it. Its MCP server is inside `OpenDive.app/Contents/MacOS`. |
 
 ## Chrome companion
 
@@ -97,7 +99,7 @@ cargo test --workspace         # tests, with stand-ins for the screen, mouse and
 pnpm --dir web install && pnpm --dir web dev   # the website
 ```
 
-For an external MCP client, see [screen access over stdio](docs/mcp-screen.md). The server only lists displays and returns a requested still image; it has no desktop input tools or network listener.
+For external MCP clients, see [local MCP tools](docs/mcp-screen.md). The stdio server provides read-only display and screen capture tools, plus the user-started local Listen In roundtable. It has no desktop input tools or network listener.
 
 ## Code signing policy
 

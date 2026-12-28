@@ -20,6 +20,7 @@ pub mod log;
 pub mod model;
 pub mod phrases;
 pub mod prompt;
+pub mod roundtable;
 pub mod session;
 pub mod sound;
 
@@ -38,7 +39,7 @@ pub use frame::Frame;
 pub use gate::{Danger, Front, Risk, Target};
 pub use geometry::{Bounds, Display, FrameMap, OutsideFrame, Point, Scale, Size, Spot};
 pub use launch::{App, Folder, Launcher, OpenError, Thing, Window};
-pub use model::{Ask, Model, ModelError, Turn};
+pub use model::{Ask, Model, ModelError, TextModel, Turn};
 pub use phrases::{NoiseFilter, PhrasePause, PhraseSettings, Phrases, SpeechThreshold};
 pub use session::{FRAME_WIDTH, Session};
 pub use sound::Sound;

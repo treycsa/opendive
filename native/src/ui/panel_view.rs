@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 use opendive_window::menu::{self, Place};
 
-use crate::desktop::{Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechThreshold, Spot, VisionMode};
+use crate::desktop::{
+    Message, Microphone, Mode, NoiseFilter, PhrasePause, PointerSpeed, Shot, SpeechSpeed, SpeechThreshold, Spot, VisionMode,
+};
 use crate::model_settings::{CUSTOM, PROVIDERS, Said};
 use crate::panel::{Answer, Entry, LEVELS, Offer, Page, Panel, Voice, is_spoken};
 use crate::preview::{Area as PictureArea, frame_point};
@@ -58,6 +60,8 @@ pub struct PanelView {
     focused: u64,
     /// The picture of the screen, decoded once for each shot.
     picture: Option<(Arc<[u8]>, Arc<Image>)>,
+    /// The newest authenticated camera frame, decoded once for each preview update.
+    camera_picture: Option<(Arc<[u8]>, Arc<Image>)>,
     /// Where the picture was drawn, to find the place that was clicked.
     picture_area: Rc<Cell<Option<PictureArea>>>,
     /// The panel's own focus, which keys come to when nothing in it has the keyboard: on a page with
@@ -138,6 +142,7 @@ impl PanelView {
             model_name,
             focused: 0,
             picture: None,
+            camera_picture: None,
             picture_area: Rc::default(),
             own: cx.focus_handle(),
             held: Held::default(),
@@ -236,6 +241,18 @@ impl PanelView {
         {
             let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, shot.preview.to_vec()));
             self.picture = Some((shot.preview.clone(), image));
+        }
+        if let Some(frame) = self.panel.camera().and_then(|session| session.latest()) {
+            if !self
+                .camera_picture
+                .as_ref()
+                .is_some_and(|(bytes, _)| Arc::ptr_eq(bytes, &frame.jpeg))
+            {
+                let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, frame.jpeg.to_vec()));
+                self.camera_picture = Some((frame.jpeg, image));
+            }
+        } else {
+            self.camera_picture = None;
         }
         let listed = (self.panel.entries().len(), self.panel.status());
         if listed != self.listed {
@@ -518,6 +535,58 @@ impl PanelView {
                 ))
                 .child(div().flex().gap(px(8.)).child(decline).child(approve));
         }
+        if let Some(id) = self.panel.review_camera() {
+            let s = self.style;
+            let allow = push_button(
+                "camera-allow",
+                "Allow camera once",
+                Kind::Default,
+                true,
+                s,
+                self.handle("camera-allow", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_camera() == Some(id) {
+                    panel.accept_camera();
+                }
+            }));
+            let decline = push_button(
+                "camera-decline",
+                "Decline",
+                Kind::Plain,
+                true,
+                s,
+                self.handle("camera-decline", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_camera() == Some(id) {
+                    panel.decline_camera();
+                }
+            }));
+            let always = push_button(
+                "camera-always-allow",
+                "Always allow this controller",
+                Kind::Plain,
+                true,
+                s,
+                self.handle("camera-always-allow", cx).as_ref(),
+            )
+            .on_click(self.on(cx, move |panel| {
+                if panel.review_camera() == Some(id) {
+                    panel.always_allow_camera();
+                }
+            }));
+            body = body
+                .child(controls::note(
+                    "Review the named source and recipient. “Allow camera once” starts one preview. “Always allow this controller” remembers this exact enrolled controller on this Mac. By voice, say “allow camera” to remember this controller, “allow camera once” for one preview, or “decline camera”.",
+                    s.c.secondary,
+                    s,
+                ))
+                .child(div().flex().flex_wrap().gap(px(8.)).child(decline).child(allow).child(always));
+        }
+        if self.panel.camera().is_some() {
+            body = body.child(self.camera_preview());
+        }
         if !self.panel.fleet_targets.is_empty() {
             let s = self.style;
             let mut stops = div().flex().flex_wrap().gap(px(6.));
@@ -662,6 +731,104 @@ impl PanelView {
             None => info,
         };
         div().flex_shrink_0().child(frame).child(info)
+    }
+
+    fn camera_preview(&self) -> impl IntoElement {
+        let s = self.style;
+        let c = s.c;
+        let Some(session) = self.panel.camera() else {
+            return div().into_any_element();
+        };
+        let status = if session.stop_requested() {
+            "Stopping camera sharing…".to_owned()
+        } else if session.active() {
+            "Camera active".to_owned()
+        } else {
+            "Waiting for camera permission or first frame".to_owned()
+        };
+        let image = self
+            .camera_picture
+            .as_ref()
+            .filter(|_| session.latest().is_some())
+            .map(|(_, image)| image.clone());
+        let mut preview = div()
+            .id("camera-preview")
+            .test_support()
+            .w_full()
+            .max_h(px(260.))
+            .aspect_ratio(4. / 3.)
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(s.m.group_radius))
+            .bg(c.group)
+            .border_1()
+            .border_color(c.separator)
+            .role(Role::Image)
+            .aria_label(format!("Camera preview from {} to {}", session.source, session.recipient));
+        if let Some(image) = image {
+            preview = preview.child(img(image).size_full().object_fit(ObjectFit::Contain));
+        } else {
+            preview = preview
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(controls::note(status.clone(), c.secondary, s));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(controls::note(
+                format!("{status} · {} → {} · say “stop camera” to end", session.source, session.recipient),
+                if session.active() { c.accent } else { c.secondary },
+                s,
+            ))
+            .child(preview)
+            .into_any_element()
+    }
+
+    fn camera_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.style;
+        let c = s.c;
+        let Some(session) = self.panel.camera() else {
+            return div().into_any_element();
+        };
+        let id = session.id;
+        let stop = push_button(
+            "camera-stop",
+            "Stop camera",
+            Kind::Plain,
+            !session.stop_requested(),
+            s,
+            self.handle("camera-stop", cx).as_ref(),
+        )
+        .on_click(self.on(cx, move |panel| {
+            if panel.camera().is_some_and(|active| active.id == id) {
+                panel.stop_camera();
+            }
+        }));
+        div()
+            .id("camera-sharing-indicator")
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(c.group)
+            .child(controls::note(
+                format!(
+                    "{} · {} → {}",
+                    if session.active() { "Camera sharing" } else { "Camera request" },
+                    session.source,
+                    session.recipient
+                ),
+                if session.active() { c.success } else { c.secondary },
+                s,
+            ))
+            .child(stop)
+            .into_any_element()
     }
 
     /// The steps as a timeline: each goal the person gave is a stop on it, with what was done for it
@@ -851,13 +1018,21 @@ impl PanelView {
         let c = s.c;
         let panel = &self.panel;
         // The microphone: pressed once to say things instead of writing them, and again to stop.
-        let (words, kind) = match panel.voice() {
-            Voice::Off if panel.mute_available() => ("Unmute (M)", Kind::Plain),
-            Voice::Listening if panel.mute_available() => ("Listening · M mutes", Kind::Live),
-            Voice::Writing if panel.mute_available() => ("Writing… · M mutes", Kind::Live),
-            Voice::Off => ("Unmute · M unavailable", Kind::Plain),
-            Voice::Listening => ("Listening · M unavailable", Kind::Live),
-            Voice::Writing => ("Writing… · M unavailable", Kind::Live),
+        let (words, kind) = if panel.listen_in_active() {
+            match panel.voice() {
+                Voice::Off => ("Mic off", Kind::Plain),
+                Voice::Listening => ("Listening", Kind::Live),
+                Voice::Writing => ("Writing…", Kind::Live),
+            }
+        } else {
+            match panel.voice() {
+                Voice::Off if panel.mute_available() => ("Unmute (M)", Kind::Plain),
+                Voice::Listening if panel.mute_available() => ("Listening · M mutes", Kind::Live),
+                Voice::Writing if panel.mute_available() => ("Writing… · M mutes", Kind::Live),
+                Voice::Off => ("Unmute · M unavailable", Kind::Plain),
+                Voice::Listening => ("Listening · M unavailable", Kind::Live),
+                Voice::Writing => ("Writing… · M unavailable", Kind::Live),
+            }
         };
         let talk = icon_button("talk", words, IconName::Mic, kind, true, s, self.handle("talk", cx).as_ref())
             .aria_keyshortcuts(if panel.mute_available() {
@@ -865,7 +1040,7 @@ impl PanelView {
             } else {
                 "Control+Space"
             })
-            .aria_description("M toggles microphone mute while the OpenDive panel is focused and no text field is active. M remains typeable in the goal and settings fields.")
+            .aria_description("This button toggles microphone input. M mutes live Listen-in audio while Listen In is active; otherwise M toggles microphone input. M remains typeable in text fields.")
             .on_click(self.on(cx, Panel::press_talk));
         let modes = [(Mode::DryRun, "Dry-run"), (Mode::Drive, "Drive")];
         let focus = (0..modes.len()).map(|index| self.handle(format!("mode-{index}"), cx)).collect();
@@ -880,6 +1055,20 @@ impl PanelView {
         } else {
             link("model", "Add a model", s, self.handle("model", cx).as_ref())
         };
+        let listen_in = quiet_button(
+            "listen-in",
+            if !panel.listen_in_active() {
+                "Listen in"
+            } else if panel.listen_in_muted() {
+                "Audio muted"
+            } else {
+                "Live updates"
+            },
+            s,
+            self.handle("listen-in", cx).as_ref(),
+        )
+        .aria_description("Starts or stops spoken updates from active OpenDive agent runs. While active, press M to mute or resume audio, or say stop listen-in.")
+        .on_click(self.on(cx, Panel::toggle_listen_in));
         let model = if panel.model_locked() {
             model.opacity(0.5)
         } else {
@@ -891,6 +1080,7 @@ impl PanelView {
             .gap(px(6.))
             .child(mode)
             .child(div().flex_1().min_w_0().flex().justify_end().child(model))
+            .child(listen_in)
             .child(talk);
         if let Some(can_stop) = panel.stop_button() {
             let stop = icon_button(
@@ -926,6 +1116,7 @@ impl PanelView {
         });
 
         let (note, failed) = panel.note();
+        let roster_status = panel.listen_in_roster_status();
         let note_color = if failed {
             c.danger
         } else if panel.mode() == Mode::Drive {
@@ -934,7 +1125,7 @@ impl PanelView {
             c.tertiary
         };
         let focused = self.command.read(cx).focus_handle(cx).is_focused(window);
-        let card = group(s)
+        let mut card = group(s)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_note(paths, window, cx)))
             .rounded(px(16.))
             .p(px(8.))
@@ -950,6 +1141,17 @@ impl PanelView {
                     .child(bare_field(&self.command, "Command", s)),
             )
             .child(buttons);
+        if let Some(status) = roster_status {
+            card = card.child(
+                div()
+                    .id("listen-in-roster")
+                    .test_support()
+                    .px(px(4.))
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .child(controls::note(status, c.secondary, s)),
+            );
+        }
         div().flex_shrink_0().flex().flex_col().gap(px(8.)).child(card).child(
             div()
                 .px(px(6.))
@@ -1342,6 +1544,30 @@ impl PanelView {
                 })
                 .collect(),
         );
+        let speed_options = [
+            (SpeechSpeed::Normal, "1×"),
+            (SpeechSpeed::Fast, "1.5×"),
+            (SpeechSpeed::Double, "2×"),
+        ];
+        let speed = segmented(
+            "speech-speed",
+            "Spoken playback speed",
+            &speed_options,
+            settings.voice_preferences.speech_speed,
+            true,
+            160.,
+            s,
+            (0..speed_options.len())
+                .map(|index| self.handle(format!("speech-speed-{index}"), cx))
+                .collect(),
+            speed_options
+                .iter()
+                .map(|(value, _)| {
+                    let value = *value;
+                    self.listener(cx, move |panel| panel.set_speech_speed(value))
+                })
+                .collect(),
+        );
         card = card
             .child(rule(s))
             .child(controls::row("Voice activity", Some("Applies next time you open Talk.".into()), s))
@@ -1353,7 +1579,14 @@ impl PanelView {
                 "Remote microphone use",
                 Some("Local only keeps transcription on this computer. Allow remote sends speech to the selected provider and may use paid API calls.".into()),
                 s,
-            ).child(remote_audio));
+            ).child(remote_audio))
+            .child(rule(s))
+            .child(controls::row(
+                "Speech speed",
+                Some("Applies to spoken replies and live Listen-in updates.".into()),
+                s,
+            )
+            .child(speed));
         if !settings.voice_preferences_problem.is_empty() {
             card = card.child(
                 div()
@@ -1560,8 +1793,38 @@ impl PanelView {
                 card = card.child(controls::row("Local CCTV", Some("Opens in your browser".into()), s).child(wall));
             }
         }
+        let camera_approval_count = settings.camera_auto_approval_count;
+        let camera_approval_summary = match camera_approval_count {
+            0 => "No controllers remembered · previews ask first".to_owned(),
+            1 => "One enrolled controller remembered · previews start automatically".to_owned(),
+            count => format!("{count} enrolled controllers remembered · previews start automatically"),
+        };
+        let camera_approval_row = controls::row("Camera auto-approval", Some(camera_approval_summary.into()), s);
+        let camera_approval_row = if camera_approval_count > 0 {
+            camera_approval_row.child(
+                push_button(
+                    "forget-camera-approvals",
+                    "Forget saved approvals",
+                    Kind::Plain,
+                    true,
+                    s,
+                    self.handle("forget-camera-approvals", cx).as_ref(),
+                )
+                .on_click(self.on(cx, Panel::forget_camera_approvals)),
+            )
+        } else {
+            camera_approval_row
+        };
+        card = card
+            .child(rule(s))
+            .child(camera_approval_row)
+            .child(div().px(px(12.)).pb(px(10.)).child(controls::note(
+            "Only the exact enrolled controller identity is remembered. Choose “Always allow this controller” or say “allow camera” during its request. Say “allow camera once” for one preview. Forget saved approvals here. macOS still controls camera permission.",
+                c.secondary,
+                s,
+            )));
         card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
-            "Say “Ask the fleet to…” or type “Fleet name, name: goal”. Each desktop reviews its own request. Say “Stop on” and its name, or “Stop” for all.",
+            "Say “Ask the fleet to…” for separate desktop goals. Say “Open camera preview on a Mac name” for a private preview here; that Mac must have camera permission. Say “stop camera” anytime. Camera frames are not sent to models yet.",
             c.secondary,s)));
         let discovering_peers = settings.mesh_request_id.is_some();
         let refresh_peers = push_button(
@@ -1908,6 +2171,7 @@ impl Render for PanelView {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .child(self.title_bar(cx))
+            .child(self.camera_status(cx))
             .child(page)
     }
 }

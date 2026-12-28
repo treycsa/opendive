@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+dirs = "7"
 opendive-core.workspace = true
+opendive-roundtable-store.workspace = true
 opendive-platform.workspace = true
 serde_json.workspace = true
 

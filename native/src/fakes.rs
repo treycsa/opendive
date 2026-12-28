@@ -8,12 +8,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 
 use opendive_core::{Ending, Mode, Place, Point, Spot, Step, Written};
 
 use crate::desktop::{
-    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved, Shot, Size, Spent, Summon,
-    VoicePreferences,
+    Change, CodexState, Desktop, Display, Message, Microphone, OllamaState, Opening, PointerSpeed, Progress, Provider, PushToTalk, Saved,
+    Shot, Size, Spent, Summon, VoicePreferences,
 };
 
 /// A 1280×720 picture of a 1920×1080 screen. Its JPEG is a stand-in: tests never hold a real one.
@@ -86,6 +87,8 @@ pub struct FakeDesktop {
     pub requests: RefCell<Vec<String>>,
     /// Spoken phrases, kept separately from request tracking for voice-feedback assertions.
     pub spoken: RefCell<Vec<String>>,
+    /// Rooms the panel actually opened, including whether configured providers were authorized.
+    pub roundtables: RefCell<Vec<(String, u8, bool)>>,
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
@@ -103,6 +106,12 @@ pub struct FakeDesktop {
     /// The setup saved in the app, and the key that goes with it.
     pub saved: RefCell<Option<Saved>>,
     pub voice_preferences: RefCell<VoicePreferences>,
+    /// Whether tracked disclosure audio has finished playing in panel tests.
+    pub disclosure_finished: Cell<bool>,
+    /// Completion timestamp used by the strict consent-window test.
+    pub disclosure_finish_time: Cell<Option<Instant>>,
+    /// Controller identities this test desktop will auto-approve for camera previews.
+    pub camera_auto_approvals: RefCell<Vec<String>>,
     pub saved_key: RefCell<String>,
     /// What Codex says of itself. Nothing while it has not answered: then it never does.
     pub codex: RefCell<Option<CodexState>>,
@@ -121,6 +130,8 @@ pub struct FakeDesktop {
     pub no_microphone: RefCell<String>,
     /// Whether the voice file must be downloaded before the microphone can be opened.
     pub no_voice: Cell<bool>,
+    /// Whether this companion begins with microphone input muted.
+    pub initially_muted: Cell<bool>,
     /// A goal is open on this side: it has been sent and has not ended.
     goal: Cell<bool>,
     /// The voice file is being downloaded, and has not come yet.
@@ -135,8 +146,12 @@ impl Default for FakeDesktop {
         Self {
             requests: RefCell::default(),
             spoken: RefCell::default(),
+            roundtables: RefCell::default(),
             current: Cell::new(Mode::DryRun),
-            available_microphones: RefCell::new(vec![Microphone { id: "test:microphone".to_owned(), name: "Test microphone".to_owned() }]),
+            available_microphones: RefCell::new(vec![Microphone {
+                id: "test:microphone".to_owned(),
+                name: "Test microphone".to_owned(),
+            }]),
             selected_microphone: RefCell::default(),
             voice_language: RefCell::default(),
             cursor_speed: Cell::new(PointerSpeed::Normal),
@@ -147,6 +162,9 @@ impl Default for FakeDesktop {
             refusal: RefCell::default(),
             saved: RefCell::default(),
             voice_preferences: RefCell::default(),
+            disclosure_finished: Cell::new(true),
+            disclosure_finish_time: Cell::default(),
+            camera_auto_approvals: RefCell::default(),
             saved_key: RefCell::default(),
             codex: RefCell::new(Some(CodexState::Missing)),
             ollama: RefCell::new(OllamaState::Missing),
@@ -162,6 +180,7 @@ impl Default for FakeDesktop {
             no_saving: RefCell::default(),
             no_microphone: RefCell::default(),
             no_voice: Cell::new(false),
+            initially_muted: Cell::new(false),
             goal: Cell::new(false),
             fetching: Cell::new(false),
             outbox: RefCell::default(),
@@ -277,7 +296,9 @@ impl Desktop for FakeDesktop {
     fn set_microphone(&self, microphone: Option<Microphone>) -> Result<Option<Microphone>, String> {
         self.request(format!(
             "setMicrophone {}",
-            microphone.as_ref().map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
+            microphone
+                .as_ref()
+                .map_or_else(|| "auto".to_owned(), |device| device.id.to_string())
         ));
         if microphone
             .as_ref()
@@ -332,6 +353,37 @@ impl Desktop for FakeDesktop {
     fn save_voice_preferences(&self, settings: VoicePreferences) -> Result<(), String> {
         self.request("saveVoicePreferences");
         *self.voice_preferences.borrow_mut() = settings;
+        Ok(())
+    }
+
+    fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        self.camera_auto_approvals.borrow().iter().any(|saved| saved == controller_id)
+    }
+
+    fn camera_auto_approval_count(&self) -> usize {
+        self.camera_auto_approvals.borrow().len()
+    }
+
+    fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        self.request("rememberCameraController");
+        let refusal = self.no_saving.borrow().clone();
+        if !refusal.is_empty() {
+            return Err(refusal);
+        }
+        let mut saved = self.camera_auto_approvals.borrow_mut();
+        if !saved.iter().any(|current| current == controller_id) {
+            saved.push(controller_id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        self.request("clearCameraApprovals");
+        let refusal = self.no_saving.borrow().clone();
+        if !refusal.is_empty() {
+            return Err(refusal);
+        }
+        self.camera_auto_approvals.borrow_mut().clear();
         Ok(())
     }
 
@@ -439,7 +491,10 @@ impl Desktop for FakeDesktop {
 
     fn set_push_to_talk(&self, keys: Option<&str>) -> Result<Option<PushToTalk>, String> {
         self.request(format!("setPushToTalk {}", keys.unwrap_or("null")));
-        let setting = keys.map(|keys| PushToTalk { keys: keys.to_owned(), taken: false });
+        let setting = keys.map(|keys| PushToTalk {
+            keys: keys.to_owned(),
+            taken: false,
+        });
         *self.push_to_talk.borrow_mut() = setting.clone();
         Ok(setting)
     }
@@ -541,6 +596,10 @@ impl Desktop for FakeDesktop {
         self.answer(Message::Listened(listened));
     }
 
+    fn start_muted(&self) -> bool {
+        self.initially_muted.get()
+    }
+
     fn push_to_talk_down(&self) {
         self.request("pushToTalkDown");
         self.tell(Progress::PushToTalkDown);
@@ -570,6 +629,25 @@ impl Desktop for FakeDesktop {
 
     fn speak(&self, text: &str) {
         self.spoken.borrow_mut().push(text.to_owned());
+    }
+
+    fn speak_confirmable(&self, text: &str, speed: crate::desktop::SpeechSpeed) -> Option<u64> {
+        self.speak_at_speed(text, speed);
+        Some(1)
+    }
+
+    fn speech_completed_at(&self, ticket: u64) -> Option<Instant> {
+        if ticket != 1 || !self.disclosure_finished.get() {
+            return None;
+        }
+        Some(self.disclosure_finish_time.get().unwrap_or_else(Instant::now))
+    }
+
+    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
+        self.roundtables
+            .borrow_mut()
+            .push((topic.to_owned(), max_agent_turns, include_configured_models));
+        Ok(())
     }
 
     fn open_logs(&self) -> Result<(), String> {

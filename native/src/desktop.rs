@@ -6,6 +6,7 @@
 //! never waits, and a test can tell it exactly what happened in exactly that order.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,29 @@ pub struct VoicePreferences {
     /// Explicit permission to send microphone audio or transcripts to a remote speech service.
     /// False keeps transcription on this computer and never sends the raw phrase to Realtime.
     pub allow_remote_audio: bool,
+    /// Playback speed for spoken replies and live agent updates.
+    pub speech_speed: SpeechSpeed,
+}
+
+/// The rate used for spoken feedback. The fastest setting is useful for listening to frequent
+/// updates without making the audio queue grow faster than it can play.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeechSpeed {
+    #[default]
+    Normal,
+    Fast,
+    Double,
+}
+
+impl SpeechSpeed {
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Fast => 1.5,
+            Self::Double => 2.0,
+        }
+    }
 }
 
 /// The setup saved in the app. The key itself never comes back: only how it ends, or nothing for
@@ -198,6 +222,24 @@ pub enum Progress {
     /// A local-only cancellation recognized while speech output was playing.
     VoiceStop,
     LocalNote(String),
+    /// A short update from an actual OpenDive agent session. Identity is the enrolled desktop name
+    /// for a remote fleet member or the selected model label for the local run.
+    AgentUpdate {
+        identity: String,
+        text: String,
+    },
+    /// A real public message posted by an MCP client to the user-started OpenDive agent room.
+    AgentMessage {
+        id: String,
+        identity: String,
+        text: String,
+    },
+    /// MCP processes connected to the active Listen In room and identities that have posted.
+    AgentRoster {
+        active: bool,
+        connected: Vec<String>,
+        observed: Vec<String>,
+    },
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
     /// What was said could not be written down, with why.
@@ -225,6 +267,13 @@ pub enum Message {
     FleetInvite(crate::fleet::Invitation),
     FleetClosed(opendive_mesh::RunId),
     FleetTargets(Vec<crate::fleet::Target>),
+    CameraInvite(crate::fleet::CameraInvite),
+    CameraStarted(crate::fleet::CameraSession),
+    CameraChanged(opendive_mesh::RunId),
+    CameraEnded {
+        id: opendive_mesh::RunId,
+        state: crate::fleet::State,
+    },
     FleetOverview {
         request_id: u64,
         rows: Vec<String>,
@@ -291,6 +340,22 @@ pub trait Desktop {
     /// Saves voice input preferences.
     fn save_voice_preferences(&self, _settings: VoicePreferences) -> Result<(), String> {
         Ok(())
+    }
+    /// Whether this enrolled mesh controller has a locally saved camera-preview approval.
+    fn camera_auto_approved(&self, _controller_id: &str) -> bool {
+        false
+    }
+    /// Number of saved camera-preview controller approvals on this computer.
+    fn camera_auto_approval_count(&self) -> usize {
+        0
+    }
+    /// Remembers one enrolled controller for future camera previews on this computer.
+    fn remember_camera_controller(&self, _controller_id: &str) -> Result<(), String> {
+        Err("Saved camera approvals are unavailable on this desktop.".to_owned())
+    }
+    /// Removes every saved camera-preview approval on this computer.
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        Err("Saved camera approvals are unavailable on this desktop.".to_owned())
     }
     /// Saves a setup, or says why it was not saved.
     fn save_settings(&self, change: Change) -> Result<(), String>;
@@ -365,6 +430,37 @@ pub trait Desktop {
     fn stop_listening(&self);
     /// Speaks a completed response with ElevenLabs when configured, or the computer's speech engine.
     fn speak(&self, _text: &str) {}
+    /// Speaks at a selected rate. Implementations that do not support rate control keep normal
+    /// speech behavior.
+    fn speak_at_speed(&self, text: &str, _speed: SpeechSpeed) {
+        self.speak(text);
+    }
+    /// Starts spoken disclosure and returns its completion ticket when playback can be tracked.
+    /// `speech_completed` remains false if playback was interrupted or failed.
+    fn speak_confirmable(&self, text: &str, speed: SpeechSpeed) -> Option<u64> {
+        self.speak_at_speed(text, speed);
+        None
+    }
+    /// When a tracked disclosure finished playing on this computer. Cancelled and failed speech has none.
+    fn speech_completed_at(&self, _ticket: u64) -> Option<Instant> {
+        None
+    }
+    /// Queues a short Listen In progress update without interrupting an utterance already playing.
+    fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
+        self.speak_at_speed(&format!("{identity}: {text}"), speed);
+    }
+    /// Queues one visible agent message without coalescing it with another message from that agent.
+    fn speak_agent_message(&self, id: &str, identity: &str, text: &str, speed: SpeechSpeed) -> bool {
+        let _ = id;
+        self.speak_live_update(identity, text, speed);
+        true
+    }
+    /// Opens the temporary room that connected OpenDive MCP clients can post into.
+    fn start_roundtable(&self, _topic: &str, _max_agent_turns: u8, _include_configured_models: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Closes the temporary room and removes its messages from this computer.
+    fn stop_roundtable(&self) {}
     /// Stops any current spoken response.
     fn stop_speaking(&self) {}
     /// Opens the folder the log is in.

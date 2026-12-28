@@ -7,8 +7,9 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -16,26 +17,33 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use opendive_core::log as words;
+use opendive_core::roundtable::RoundtableSession;
 use opendive_core::{
     Agent, Command, Consent, Ending, Error, Event, Executor, FRAME_WIDTH, Mode, Model, ModelError, Phrases, Said, Session, Sound, Step,
-    Stop, Written,
+    Stop, TextModel, Written,
 };
 use opendive_model::{
-    ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex,
-    ollama, update,
+    ChatModel, CodexModel, Config, LocalWhisper, OllamaModel, Provider, RealtimeModel, Settings, SpeechModel, Spent, codex, ollama, update,
 };
 use opendive_platform::{Listening, Speaking, SystemControls, SystemLauncher, SystemScreen};
 use opendive_whisper::{Whisper, download};
 
 use crate::chrome_companion::ChromeCompanion;
-use crate::desktop::{Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, Summon, VoicePreferences};
+use crate::desktop::{
+    Change, Desktop, Message, Microphone, PointerSpeed, Progress, PushToTalk, Saved, Shot, SpeechSpeed, Summon, VoicePreferences,
+};
 use crate::hotkeys::{Keys, Pressed};
 use crate::input::MainInput;
+use crate::listen_in::ListenInSpeechQueue;
 use crate::log;
+use crate::roundtable::AgentRoundtable;
 
 /// What the app is known as to the system, and the folder its settings, its key and the voice file
 /// are kept under. Versions before this one used it too, so those carry over.
 pub const IDENTIFIER: &str = "com.opendive.app";
+
+const MAX_CAMERA_APPROVALS: usize = 12;
+const MAX_CAMERA_APPROVALS_BYTES: u64 = 8 * 1024;
 
 /// How finely the panel's copy of the picture is kept, from 1 to 100.
 const PREVIEW_QUALITY: u8 = 72;
@@ -73,6 +81,54 @@ fn use_remote_speech(allow_remote_audio: bool, realtime_audio_selected: bool) ->
 
 type Computer = Session<SystemScreen, MainInput>;
 
+/// Invites this node's selected model into an already user-started Listen In room. Its worker gets
+/// only the topic and public text transcript; the provider receives no screen, microphone or camera.
+pub(crate) fn start_configured_model_participant(
+    roundtable: Arc<AgentRoundtable>,
+    settings_path: &Path,
+    node_name: Option<String>,
+    session: RoundtableSession,
+    counter: Counter,
+) -> Result<bool, String> {
+    let settings = Settings::read(settings_path).ok_or_else(|| "This desktop has no saved model setup.".to_owned())?;
+    let (provider, model_name, model): (&str, String, Box<dyn TextModel>) = match settings.provider {
+        Provider::ChatGpt => (
+            "ChatGPT",
+            settings.model.clone().unwrap_or_else(|| "subscription default".to_owned()),
+            Box::new(CodexModel::installed(settings.model.clone())),
+        ),
+        Provider::Ollama => {
+            let model_name = settings.model.clone().unwrap_or_default();
+            ("Ollama", model_name.clone(), Box::new(OllamaModel::installed(model_name)))
+        }
+        provider => {
+            let config = Config::from_settings(&settings).map_err(|error| error.to_string())?;
+            if config.is_realtime_vision() {
+                return Err("The selected OpenAI Realtime model cannot join a text-only Listen In room.".to_owned());
+            }
+            let name = config.model.clone();
+            let label = match provider {
+                Provider::OpenRouter => "OpenRouter",
+                Provider::OpenAi => "OpenAI",
+                Provider::Other => "Custom server",
+                Provider::ChatGpt | Provider::Ollama => unreachable!(),
+            };
+            let model_counter = counter.clone();
+            (
+                label,
+                name,
+                Box::new(ChatModel::over_http(config).with_spent(move |spent| model_counter.count(spent))),
+            )
+        }
+    };
+    let label: String = format!("{provider} · {model_name}")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(80)
+        .collect();
+    roundtable.start_text_participant(session, node_name, label, model)
+}
+
 /// Load local speech recognition only when a custom server needs a fallback.
 fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>) -> Option<Writer> {
     let started = Instant::now();
@@ -84,12 +140,20 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
         }
     };
     log::write(&format!("local Whisper loaded in {} ms", started.elapsed().as_millis()));
-    Some(Box::new(move |sound, _| {
+    Some(Box::new(move |sound, purpose| {
         let started = Instant::now();
-        match whisper.words(sound) {
+        let stop_only = purpose == SpeechPurpose::LocalStopOnly;
+        let words = if stop_only {
+            whisper.stop_words(sound)
+        } else {
+            whisper.words(sound)
+        };
+        match words {
             Ok(words) => {
+                let audio_ms = sound.duration().as_millis();
+                let purpose = if stop_only { "stop-only" } else { "transcript" };
                 log::write(&format!(
-                    "local speech transcription took {} ms ({} characters)",
+                    "local {purpose} speech recognition took {} ms for {audio_ms} ms audio ({} characters)",
                     started.elapsed().as_millis(),
                     words.chars().count()
                 ));
@@ -97,8 +161,9 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
             }
             Err(error) => {
                 let error = error.to_string();
+                let purpose = if stop_only { "stop-only" } else { "transcript" };
                 log::write(&format!(
-                    "local speech transcription failed after {} ms: {}",
+                    "local {purpose} speech recognition failed after {} ms: {}",
                     started.elapsed().as_millis(),
                     words::reason(&error)
                 ));
@@ -193,6 +258,90 @@ impl Folders {
         self.config.join("settings.json")
     }
 
+    fn camera_approvals(&self) -> PathBuf {
+        self.config.join("camera-approvals.json")
+    }
+
+    fn saved_camera_approvals(&self) -> Vec<String> {
+        let file = self.camera_approvals();
+        let Ok(metadata) = fs::metadata(&file) else {
+            return Vec::new();
+        };
+        if metadata.len() > MAX_CAMERA_APPROVALS_BYTES {
+            return Vec::new();
+        }
+        let saved = fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .unwrap_or_default();
+        let mut approvals = Vec::new();
+        for id in saved {
+            if valid_camera_controller_id(&id) && !approvals.iter().any(|saved| saved == &id) {
+                approvals.push(id);
+                if approvals.len() == MAX_CAMERA_APPROVALS {
+                    break;
+                }
+            }
+        }
+        approvals
+    }
+
+    pub fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        valid_camera_controller_id(controller_id) && self.saved_camera_approvals().iter().any(|saved| saved == controller_id)
+    }
+
+    pub fn camera_auto_approval_count(&self) -> usize {
+        self.saved_camera_approvals().len()
+    }
+
+    pub fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        if !valid_camera_controller_id(controller_id) {
+            return Err("The camera controller identity is invalid.".to_owned());
+        }
+        let mut approvals = self.saved_camera_approvals();
+        if approvals.iter().any(|saved| saved == controller_id) {
+            return Ok(());
+        }
+        if approvals.len() >= MAX_CAMERA_APPROVALS {
+            return Err("The saved camera-approval list is full. Forget old approvals first.".to_owned());
+        }
+        approvals.push(controller_id.to_owned());
+        let path = self.camera_approvals();
+        fs::create_dir_all(&self.config).map_err(|_| "The camera approval folder could not be created.".to_owned())?;
+        let bytes =
+            serde_json::to_vec_pretty(&approvals).map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            let mut file = options
+                .open(&path)
+                .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|_| "The camera approval could not be protected on this computer.".to_owned())?;
+            file.set_len(0)
+                .and_then(|()| file.write_all(&bytes))
+                .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        }
+        #[cfg(not(unix))]
+        options
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(|_| "The camera approval could not be saved on this computer.".to_owned())?;
+        Ok(())
+    }
+
+    pub fn clear_camera_approvals(&self) -> Result<(), String> {
+        match fs::remove_file(self.camera_approvals()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Saved camera approvals could not be removed from this computer.".to_owned()),
+        }
+    }
+
     fn microphone(&self) -> PathBuf {
         self.config.join("microphone")
     }
@@ -235,6 +384,13 @@ impl Folders {
             .and_then(|bytes| std::fs::write(&file, bytes))
             .map_err(|error| format!("Voice activity settings could not be saved: {error}"))
     }
+}
+
+fn valid_camera_controller_id(controller_id: &str) -> bool {
+    !controller_id.is_empty()
+        && controller_id.len() <= 256
+        && controller_id.trim() == controller_id
+        && !controller_id.chars().any(char::is_control)
 }
 
 /// The local model to prewarm, only when the saved local setup names a model Ollama lists here.
@@ -359,6 +515,52 @@ mod warmup_tests {
     }
 }
 
+#[cfg(test)]
+mod camera_approval_tests {
+    use super::Folders;
+
+    fn folders(name: &str) -> Folders {
+        let config = std::env::temp_dir().join(format!("opendive-camera-approval-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        Folders {
+            local: config.join("local"),
+            config,
+        }
+    }
+
+    #[test]
+    fn saved_camera_approval_is_exactly_scoped_and_can_be_removed() {
+        let folders = folders("scope");
+        folders.remember_camera_controller("controller-node-id").unwrap();
+
+        assert!(folders.camera_auto_approved("controller-node-id"));
+        assert!(!folders.camera_auto_approved("another-controller"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(folders.camera_approvals()).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+
+        folders.clear_camera_approvals().unwrap();
+        assert!(!folders.camera_auto_approved("controller-node-id"));
+        let _ = std::fs::remove_dir_all(folders.config);
+    }
+
+    #[test]
+    fn camera_approval_list_rejects_bad_ids_and_stays_bounded() {
+        let folders = folders("limit");
+        assert!(folders.remember_camera_controller("bad\nnode").is_err());
+        for number in 0..12 {
+            folders.remember_camera_controller(&format!("controller-{number}")).unwrap();
+        }
+        assert!(folders.remember_camera_controller("controller-13").is_err());
+        let _ = std::fs::remove_dir_all(folders.config);
+    }
+}
+
 impl Recording {
     fn tell(&self, progress: Progress) {
         self.signals.send(Signal::Recording(self.id, Message::Progress(progress)));
@@ -398,6 +600,10 @@ pub struct SystemDesktop {
     keys: Keys,
     speaking: Arc<Mutex<Option<Speaking>>>,
     speaking_active: Arc<Playback>,
+    speech_completion: Arc<Mutex<Option<(u64, Instant)>>>,
+    listen_in_speech: ListenInSpeechQueue,
+    roundtable: Arc<AgentRoundtable>,
+    roundtable_feed_stop: Arc<AtomicBool>,
     recording: Cell<u64>,
     listening: Cell<Option<Arc<AtomicBool>>>,
     holding: Cell<bool>,
@@ -411,7 +617,7 @@ impl SystemDesktop {
     /// The app starts in drive. Dry-run is there to be picked. The keys are taken here, so this is
     /// made on the thread that draws the windows.
     pub fn new(folders: Folders, signals: Signals) -> Self {
-        crate::fleet::start(&folders.local, signals.clone());
+        let roundtable = Arc::new(AgentRoundtable::new(&folders.local));
         schedule_local_model_warmup(&folders);
         let remote_audio_allowed = Arc::new(AtomicBool::new(folders.read_voice_preferences().allow_remote_audio));
         let pointer_speed = Arc::new(AtomicU8::new(
@@ -432,28 +638,110 @@ impl SystemDesktop {
             let signals = signals.clone();
             move |pressed| signals.send(Signal::Key(pressed))
         });
+        let speaking = Arc::new(Mutex::new(None));
+        let speaking_active = Arc::new(Playback::default());
+        let speech_completion = Arc::new(Mutex::new(None));
+        let listen_in_speech = ListenInSpeechQueue::default();
+        start_listen_in_speech_worker(listen_in_speech.clone(), speaking.clone(), speaking_active.clone());
+        let roundtable_feed_stop = Arc::new(AtomicBool::default());
+        start_roundtable_feed(roundtable.clone(), signals.clone(), roundtable_feed_stop.clone());
+        let fleet_local = folders.local.clone();
+        let fleet_settings = folders.settings();
+        let desk = Arc::new(Desk {
+            session: Mutex::new(session),
+            stop,
+            said: Said::default(),
+            consent: Consent::default(),
+            working: AtomicBool::default(),
+            fetching: Mutex::default(),
+            counting: Arc::default(),
+            folders,
+            signals,
+            chrome,
+        });
+        crate::fleet::start(
+            &fleet_local,
+            &fleet_settings,
+            desk.counter(),
+            desk.signals.clone(),
+            roundtable.clone(),
+        );
         Self {
-            desk: Arc::new(Desk {
-                session: Mutex::new(session),
-                stop,
-                said: Said::default(),
-                consent: Consent::default(),
-                working: AtomicBool::default(),
-                fetching: Mutex::default(),
-                counting: Arc::default(),
-                folders,
-                signals,
-                chrome,
-            }),
+            desk,
             keys,
-            speaking: Arc::default(),
-            speaking_active: Arc::default(),
+            speaking,
+            speaking_active,
+            speech_completion,
+            listen_in_speech,
+            roundtable,
+            roundtable_feed_stop,
             recording: Cell::default(),
             listening: Cell::default(),
             holding: Cell::default(),
             pointer_speed,
             languages: sys_locale::get_locales().collect(),
             remote_audio_allowed,
+        }
+    }
+
+    fn start_speech(&self, text: &str, speed: SpeechSpeed, track_completion: bool) -> Option<u64> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        self.stop_speaking();
+        let started = Instant::now();
+        match opendive_platform::speak_at_speed(text, speed.multiplier()) {
+            Ok(speech) => {
+                let id = speech.id();
+                *locked(&self.speaking) = Some(speech);
+                let speaking = self.speaking.clone();
+                let speaking_active = self.speaking_active.clone();
+                let speech_completion = self.speech_completion.clone();
+                thread::spawn(move || {
+                    let mut fallback_logged = false;
+                    let mut playback_started = false;
+                    loop {
+                        thread::sleep(Duration::from_millis(40));
+                        let mut current = locked(&speaking);
+                        let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
+                            return;
+                        };
+                        if speech.used_local_fallback() && !fallback_logged {
+                            log::write(&format!(
+                                "speech switched to local voice after {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            fallback_logged = true;
+                        }
+                        if speech.is_finished() {
+                            log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
+                            let completed_naturally = speech.completed();
+                            current.take();
+                            if track_completion && completed_naturally {
+                                *locked(&speech_completion) = Some((id, Instant::now()));
+                            }
+                            speaking_active.set(false);
+                            return;
+                        }
+                        let active = speech.is_active();
+                        if active && !playback_started {
+                            log::write(&format!(
+                                "spoken response playback became active in {} ms",
+                                started.elapsed().as_millis()
+                            ));
+                            playback_started = true;
+                        }
+                        speaking_active.set(active);
+                    }
+                });
+                Some(id)
+            }
+            Err(error) => {
+                self.speaking_active.set(false);
+                log::write(&format!("spoken response failed: {}", words::reason(&error)));
+                None
+            }
         }
     }
 
@@ -533,6 +821,17 @@ impl SystemDesktop {
 
     pub fn holding_talk(&self) -> bool {
         self.holding.get()
+    }
+}
+
+impl Drop for SystemDesktop {
+    fn drop(&mut self) {
+        self.listen_in_speech.close();
+        self.roundtable_feed_stop.store(true, Ordering::Release);
+        if let Some(speech) = locked(&self.speaking).take() {
+            speech.stop();
+        }
+        self.roundtable.stop();
     }
 }
 
@@ -665,6 +964,22 @@ impl Desktop for SystemDesktop {
         self.desk.folders.save_voice_preferences(settings)?;
         self.remote_audio_allowed.store(settings.allow_remote_audio, Ordering::Release);
         Ok(())
+    }
+
+    fn camera_auto_approved(&self, controller_id: &str) -> bool {
+        self.desk.folders.camera_auto_approved(controller_id)
+    }
+
+    fn camera_auto_approval_count(&self) -> usize {
+        self.desk.folders.camera_auto_approval_count()
+    }
+
+    fn remember_camera_controller(&self, controller_id: &str) -> Result<(), String> {
+        self.desk.folders.remember_camera_controller(controller_id)
+    }
+
+    fn clear_camera_approvals(&self) -> Result<(), String> {
+        self.desk.folders.clear_camera_approvals()
     }
 
     fn save_settings(&self, change: Change) -> Result<(), String> {
@@ -889,60 +1204,58 @@ impl Desktop for SystemDesktop {
     }
 
     fn speak(&self, text: &str) {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        self.stop_speaking();
-        let started = Instant::now();
-        match opendive_platform::speak(text) {
-            Ok(speech) => {
-                let id = speech.id();
-                *locked(&self.speaking) = Some(speech);
-                let speaking = self.speaking.clone();
-                let speaking_active = self.speaking_active.clone();
-                thread::spawn(move || {
-                    let mut fallback_logged = false;
-                    let mut playback_started = false;
-                    loop {
-                        thread::sleep(Duration::from_millis(40));
-                        let mut current = locked(&speaking);
-                        let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
-                            return;
-                        };
-                        if speech.used_local_fallback() && !fallback_logged {
-                            log::write(&format!(
-                                "speech switched to local voice after {} ms",
-                                started.elapsed().as_millis()
-                            ));
-                            fallback_logged = true;
-                        }
-                        if speech.is_finished() {
-                            log::write(&format!("spoken response finished in {} ms", started.elapsed().as_millis()));
-                            current.take();
-                            speaking_active.set(false);
-                            return;
-                        }
-                        let active = speech.is_active();
-                        if active && !playback_started {
-                            log::write(&format!(
-                                "spoken response playback became active in {} ms",
-                                started.elapsed().as_millis()
-                            ));
-                            playback_started = true;
-                        }
-                        speaking_active.set(active);
-                    }
-                });
-            }
-            Err(error) => {
-                self.speaking_active.set(false);
-                log::write(&format!("spoken response failed: {}", words::reason(&error)));
+        self.speak_at_speed(text, crate::desktop::SpeechSpeed::Normal);
+    }
+
+    fn speak_at_speed(&self, text: &str, speed: crate::desktop::SpeechSpeed) {
+        let _ = self.start_speech(text, speed, false);
+    }
+
+    fn speak_confirmable(&self, text: &str, speed: SpeechSpeed) -> Option<u64> {
+        self.start_speech(text, speed, true)
+    }
+
+    fn speech_completed_at(&self, ticket: u64) -> Option<Instant> {
+        locked(&self.speech_completion)
+            .as_ref()
+            .filter(|(completed_ticket, _)| *completed_ticket == ticket)
+            .map(|(_, finished_at)| *finished_at)
+    }
+
+    fn speak_live_update(&self, identity: &str, text: &str, speed: SpeechSpeed) {
+        self.listen_in_speech.update(identity, text, speed);
+    }
+
+    fn speak_agent_message(&self, id: &str, identity: &str, text: &str, speed: SpeechSpeed) -> bool {
+        self.listen_in_speech.message(id, identity, text, speed)
+    }
+
+    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
+        let session = self.roundtable.start(topic, max_agent_turns)?;
+        if include_configured_models {
+            if let Err(error) = start_configured_model_participant(
+                self.roundtable.clone(),
+                &self.desk.folders.settings(),
+                None,
+                session.clone(),
+                self.desk.counter(),
+            ) {
+                log::write(&format!("local configured model did not join Listen In: {error}"));
             }
         }
+        crate::fleet::start_listen_in(session, self.roundtable.clone(), include_configured_models);
+        Ok(())
+    }
+
+    fn stop_roundtable(&self) {
+        if let Some(session_id) = self.roundtable.active_session_id() {
+            crate::fleet::stop_listen_in(&session_id, &self.roundtable);
+        }
+        self.roundtable.stop();
     }
 
     fn stop_speaking(&self) {
+        self.listen_in_speech.cancel();
         if let Some(speech) = locked(&self.speaking).take() {
             speech.stop();
         }
@@ -960,6 +1273,153 @@ impl Desktop for SystemDesktop {
     fn close(&self) {
         self.stop_speaking();
         self.desk.signals.send(Signal::Close);
+    }
+}
+
+fn start_listen_in_speech_worker(queue: ListenInSpeechQueue, speaking: Arc<Mutex<Option<Speaking>>>, speaking_active: Arc<Playback>) {
+    let started = thread::Builder::new().name("opendive-listen-in-speech".to_owned()).spawn(move || {
+        loop {
+            let Some(request) = queue.next() else {
+                break;
+            };
+            if !queue.should_play(&request) {
+                continue;
+            }
+
+            // Let a reply the user just requested finish before starting queued progress speech.
+            loop {
+                if !queue.should_play(&request) {
+                    break;
+                }
+                let mut current = locked(&speaking);
+                if current.as_ref().is_some_and(Speaking::is_finished) {
+                    current.take();
+                    speaking_active.set(false);
+                }
+                if current.is_none() {
+                    break;
+                }
+                drop(current);
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !queue.should_play(&request) {
+                continue;
+            }
+
+            let text = format!("{}: {}", request.identity, request.text);
+            let started = Instant::now();
+            let speech = match opendive_platform::speak_with_voice_slot(&text, request.speed.multiplier(), request.voice_slot) {
+                Ok(speech) => speech,
+                Err(error) => {
+                    log::write(&format!("listen-in speech failed: {}", words::reason(&error)));
+                    continue;
+                }
+            };
+            let id = speech.id();
+            if !queue.should_play(&request) {
+                speech.stop();
+                continue;
+            }
+            {
+                let mut current = locked(&speaking);
+                if current.is_some() {
+                    speech.stop();
+                    let _ = queue.requeue_if_current(&request);
+                    continue;
+                }
+                *current = Some(speech);
+            }
+
+            let mut fallback_logged = false;
+            let mut playback_started = false;
+            loop {
+                thread::sleep(Duration::from_millis(40));
+                let mut current = locked(&speaking);
+                if !queue.is_current(request.generation) {
+                    if let Some(speech) = current.take().filter(|speech| speech.id() == id) {
+                        speech.stop();
+                    }
+                    speaking_active.set(false);
+                    break;
+                }
+                let Some(speech) = current.as_ref().filter(|speech| speech.id() == id) else {
+                    break;
+                };
+                let active = speech.is_active();
+                if !active && !queue.should_play(&request) {
+                    if let Some(speech) = current.take().filter(|speech| speech.id() == id) {
+                        speech.stop();
+                    }
+                    speaking_active.set(false);
+                    break;
+                }
+                if speech.used_local_fallback() && !fallback_logged {
+                    log::write(&format!(
+                        "listen-in speech switched to local voice after {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                    fallback_logged = true;
+                }
+                if speech.is_finished() {
+                    current.take();
+                    speaking_active.set(false);
+                    log::write(&format!("listen-in utterance finished in {} ms", started.elapsed().as_millis()));
+                    break;
+                }
+                if active && !playback_started {
+                    log::write(&format!("listen-in playback became active in {} ms", started.elapsed().as_millis()));
+                    playback_started = true;
+                }
+                speaking_active.set(active);
+            }
+        }
+    });
+    if started.is_err() {
+        log::write("listen-in speech queue could not start");
+    }
+}
+
+fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, stop: Arc<AtomicBool>) {
+    if thread::Builder::new()
+        .name("opendive-agent-room-feed".to_owned())
+        .spawn(move || {
+            let mut last_roster = None;
+            let mut roster_checked_at = Instant::now() - Duration::from_secs(1);
+            while !stop.load(Ordering::Acquire) {
+                for message in roundtable.poll() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let identity = message.identity();
+                    signals.tell(Progress::AgentMessage {
+                        id: message.id,
+                        identity,
+                        text: message.text,
+                    });
+                }
+                if roster_checked_at.elapsed() >= Duration::from_secs(1) {
+                    roster_checked_at = Instant::now();
+                    if let Ok(roster) = roundtable.roster_labels() {
+                        if roster != last_roster {
+                            let (active, connected, observed) = match &roster {
+                                Some((connected, observed)) => (true, connected.clone(), observed.clone()),
+                                None => (false, Vec::new(), Vec::new()),
+                            };
+                            signals.tell(Progress::AgentRoster {
+                                active,
+                                connected,
+                                observed,
+                            });
+                            last_roster = roster;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+        })
+        .is_err()
+    {
+        log::write("OpenDive agent room feed could not start");
     }
 }
 
@@ -1454,14 +1914,15 @@ impl Desk {
 }
 
 /// Adds what an answer cost to the total, and tells the panel both.
-struct Counter {
+#[derive(Clone)]
+pub(crate) struct Counter {
     file: PathBuf,
     signals: Signals,
     counting: Arc<Mutex<()>>,
 }
 
 impl Counter {
-    fn count(&self, spent: Spent) {
+    pub(crate) fn count(&self, spent: Spent) {
         let _counting = locked(&self.counting);
         let mut total = Spent::read(&self.file);
         total += spent;

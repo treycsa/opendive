@@ -4,7 +4,7 @@
 //! model be told not to think first, and be given room for everything it is sent.
 
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Model, ModelError, Scale};
+use opendive_core::{Ask, Model, ModelError, Scale, Stop, TextModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -255,6 +255,81 @@ impl<T: Transport> Model for OllamaModel<T> {
             return Err(ModelError::Stopped);
         }
         if reply.is_empty() { Err(ModelError::Blank) } else { Ok(reply) }
+    }
+}
+
+impl<T: Transport + Send> TextModel for OllamaModel<T> {
+    fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        let body = json!({
+            "model": self.model,
+            "stream": true,
+            "think": false,
+            "keep_alive": "10m",
+            "options": { "num_ctx": ROOM, "num_predict": 256 },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": prompt },
+            ],
+        })
+        .to_string();
+        let mut pending = Vec::new();
+        let mut reply = String::new();
+        let mut finished = false;
+        let mut failure = None;
+        let answer = self
+            .transport
+            .post_stream_ndjson_until(
+                &format!("{ADDRESS}/api/chat"),
+                None,
+                JSON,
+                body.as_bytes(),
+                &mut |chunk| {
+                    pending.extend_from_slice(chunk);
+                    while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+                        let line: Vec<u8> = pending.drain(..=end).collect();
+                        match ollama_line(&line[..end], &mut reply, &mut |_| {}) {
+                            Ok(done) => finished |= done,
+                            Err(error) => {
+                                failure = Some(error);
+                                return false;
+                            }
+                        }
+                        if finished {
+                            return false;
+                        }
+                    }
+                    true
+                },
+                &mut || stop.asked(),
+            )
+            .map_err(|reason| ModelError::Unreachable(format!("{reason} Check that Ollama is running.")))?
+            .ok_or(ModelError::Stopped)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if !(200..300).contains(&answer.status) {
+            answer.json().map_err(sightless)?;
+            return Err(answer.unreadable());
+        }
+        if !pending.is_empty() && !finished {
+            finished = ollama_line(&pending, &mut reply, &mut |_| {})?;
+        }
+        if stop.asked() {
+            return Err(ModelError::Stopped);
+        }
+        if !finished {
+            return Err(ModelError::Unreadable(
+                "Ollama ended the conversation before its answer finished.".to_owned(),
+            ));
+        }
+        if reply.trim().is_empty() {
+            Err(ModelError::Blank)
+        } else {
+            Ok(reply)
+        }
     }
 }
 
