@@ -537,6 +537,7 @@ fn handle(
                         Some(fleet.local.name.clone()),
                         session,
                         participant_counter.clone(),
+                        None,
                     )
                     .map(|_| ())
                 });
