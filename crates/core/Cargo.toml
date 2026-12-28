@@ -12,6 +12,7 @@ default = []
 chrome-companion = []
 
 [dependencies]
+earshot.workspace = true
 image.workspace = true
 
 serde.workspace = true

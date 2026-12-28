@@ -1,6 +1,6 @@
-//! What an open microphone hears, cut into the things a person said: a phrase starts when the
-//! sound gets loud and ends once it has been quiet for a moment. Quiet is never kept, so it is
-//! never sent anywhere.
+//! What an open microphone hears, cut into the things a person said: a phrase starts when a local
+//! speech detector finds a voice above the user's level and noise settings, then ends after a
+//! quiet moment. Quiet is never kept, so it is never sent anywhere.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::sound::Sound;
 
 /// The sound is judged in pieces this long.
-const PIECE: Duration = Duration::from_millis(20);
+const PIECE: Duration = Duration::from_millis(16);
 
 /// How much of the quiet before a phrase is kept with it, so its first sound is whole.
 const LEAD: Duration = Duration::from_millis(300);
@@ -24,7 +24,7 @@ const LONGEST: Duration = Duration::from_secs(30);
 /// How fast the level of the room follows the quiet pieces, from 0 to 1.
 const ROOM_FOLLOWS: f32 = 0.1;
 
-/// The lowest sound level that starts a phrase.
+/// The lowest VAD confidence that starts a phrase.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpeechThreshold {
@@ -35,6 +35,14 @@ pub enum SpeechThreshold {
 }
 
 impl SpeechThreshold {
+    fn probability(self) -> f32 {
+        match self {
+            Self::Quiet => 0.35,
+            Self::Normal => 0.5,
+            Self::Loud => 0.65,
+        }
+    }
+
     fn level(self) -> f32 {
         match self {
             Self::Quiet => 0.005,
@@ -84,7 +92,7 @@ impl PhrasePause {
     }
 }
 
-/// Voice activity preferences. Defaults keep the detector's earlier behavior.
+/// Voice activity preferences for hands-free phrases.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhraseSettings {
@@ -93,7 +101,7 @@ pub struct PhraseSettings {
     pub pause: PhrasePause,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Phrases {
     settings: PhraseSettings,
     /// Samples a second of the sound heard so far.
@@ -106,6 +114,19 @@ pub struct Phrases {
     phrase: Option<Phrase>,
     /// The level of the room when nobody speaks.
     room: f32,
+    /// Speech probability from the local, streaming VAD.
+    detector: earshot::Detector,
+}
+
+impl std::fmt::Debug for Phrases {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Phrases")
+            .field("settings", &self.settings)
+            .field("rate", &self.rate)
+            .field("speaking", &self.speaking())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +144,10 @@ struct Phrase {
 impl Phrases {
     /// Uses the supplied preferences for phrases heard from now on.
     pub fn with_settings(settings: PhraseSettings) -> Self {
-        Self { settings, ..Self::default() }
+        Self {
+            settings,
+            ..Self::default()
+        }
     }
 
     /// Takes the next sound the microphone heard and gives the phrases that ended in it, oldest
@@ -137,11 +161,11 @@ impl Phrases {
                 ..Self::default()
             };
         }
-        let piece = samples_in(self.rate, PIECE).max(1);
+        let piece_len = samples_in(self.rate, PIECE).max(1);
         self.rest.extend_from_slice(sound.samples());
-        let whole = self.rest.len() - self.rest.len() % piece;
+        let whole = self.rest.len() - self.rest.len() % piece_len;
         let heard: Vec<i16> = self.rest.drain(..whole).collect();
-        heard.chunks_exact(piece).filter_map(|piece| self.take(piece)).collect()
+        heard.chunks_exact(piece_len).filter_map(|piece| self.take(piece)).collect()
     }
 
     /// Whether someone is in the middle of saying something.
@@ -152,7 +176,15 @@ impl Phrases {
     /// Takes one piece, and gives the phrase it ended, if it ended one worth keeping.
     fn take(&mut self, piece: &[i16]) -> Option<Sound> {
         let level = level(piece);
-        let loud = level > self.settings.threshold.level().max(self.room * self.settings.noise_filter.multiplier());
+        let score = self.detector.predict_i16(&vad_frame(piece));
+        let voice = score >= self.settings.threshold.probability();
+        let loud = voice
+            && level
+                > self
+                    .settings
+                    .threshold
+                    .level()
+                    .max(self.room * self.settings.noise_filter.multiplier());
         let Some(phrase) = &mut self.phrase else {
             if loud {
                 let mut phrase = Phrase::default();
@@ -183,6 +215,25 @@ impl Phrases {
         let said = phrase.loud * piece.len() >= samples_in(self.rate, SHORTEST);
         said.then(|| Sound::new(self.rate, phrase.samples))
     }
+}
+
+/// Earshot consumes a 16 ms, 16 kHz frame. The microphone is already reduced to roughly speech
+/// rate, but devices such as 44.1 kHz inputs leave it at 22.05 kHz, so resample each VAD frame.
+fn vad_frame(piece: &[i16]) -> [i16; 256] {
+    let mut frame = [0; 256];
+    if piece.len() <= 1 {
+        return frame;
+    }
+    let last = piece.len() - 1;
+    let denominator = (frame.len() - 1) as f64;
+    for (index, output) in frame.iter_mut().enumerate() {
+        let position = index as f64 * last as f64 / denominator;
+        let left = position.floor() as usize;
+        let right = (left + 1).min(last);
+        let fraction = position - left as f64;
+        *output = (f64::from(piece[left]) * (1.0 - fraction) + f64::from(piece[right]) * fraction).round() as i16;
+    }
+    frame
 }
 
 /// How many samples that much time is.
