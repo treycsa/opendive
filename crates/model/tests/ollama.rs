@@ -195,6 +195,25 @@ fn text_conversation_uses_local_text_without_images_and_honors_stop() {
 }
 
 #[test]
+fn opted_in_listen_in_answer_sends_one_camera_image_to_local_ollama() {
+    let reply = r#"{"message":{"role":"assistant","content":"The camera shows the setup."},"done":true}"#;
+    let transport = FakeTransport::answering(200, reply);
+    let mut model = OllamaModel::new("qwen3.5:9b".into(), transport.clone());
+    let camera = common::camera_frame();
+
+    assert_eq!(
+        model
+            .answer_text_with_camera("public rules", "Topic and public transcript", Some(&camera), &Stop::default())
+            .unwrap(),
+        "The camera shows the setup."
+    );
+    let request = &transport.posted()[0].body;
+    assert_eq!(request["messages"][1]["images"].as_array().unwrap().len(), 1);
+    assert!(request["messages"][1]["content"].as_str().unwrap().contains("latest still"));
+    assert!(request["messages"][1]["images"][0].as_str().unwrap().starts_with("/9j/"));
+}
+
+#[test]
 fn a_goal_is_asked_with_the_picture_and_without_thinking_first() {
     let transport = FakeTransport::answering(200, r##"{"message":{"role":"assistant","content":"click #3"},"done":true}"##);
 

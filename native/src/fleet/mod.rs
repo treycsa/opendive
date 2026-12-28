@@ -3,7 +3,9 @@
 mod camera;
 mod transport;
 
-pub(crate) use camera::{CameraInvite, CameraSession, model_context_frame};
+pub(crate) use camera::{
+    CameraInvite, CameraSession, model_context_frame, roundtable_context_frame, roundtable_share_enabled, set_roundtable_share_enabled,
+};
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

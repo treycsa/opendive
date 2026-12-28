@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Model, ModelError, Scale, Stop, TextModel};
+use opendive_core::{Ask, CameraFrame, Model, ModelError, Scale, Stop, TextModel};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -211,6 +211,16 @@ impl<W: Wire> Model for CodexModel<W> {
 
 impl<W: Wire + Send> TextModel for CodexModel<W> {
     fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        self.answer_text_with_camera(system, prompt, None, stop)
+    }
+
+    fn answer_text_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
         if stop.asked() {
             return Err(ModelError::Stopped);
         }
@@ -219,7 +229,7 @@ impl<W: Wire + Send> TextModel for CodexModel<W> {
             Some(running) => running,
             None => self.connect()?,
         };
-        let reply = client.ask_text(&model, system, prompt, stop);
+        let reply = client.ask_text(&model, system, prompt, camera, stop);
         if reply.is_ok() {
             self.running = Some((client, model));
         }
@@ -363,7 +373,14 @@ impl<W: Wire> Client<W> {
     }
 
     /// One public conversation answer with no image or computer environment.
-    fn ask_text(&mut self, model: &str, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+    fn ask_text(
+        &mut self,
+        model: &str,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
         let servers = self.servers_off(stop)?;
         let started = self.request(
             "thread/start",
@@ -380,14 +397,21 @@ impl<W: Wire> Client<W> {
             stop,
         )?;
         let thread = id_in(&started, "thread")?;
+        let mut input = vec![json!({ "type": "text", "text": prompt, "text_elements": [] })];
+        if let Some(camera) = camera {
+            input.push(json!({
+                "type": "text",
+                "text": "The next image is the latest still from the user's camera, shared for this Listen In room.",
+                "text_elements": []
+            }));
+            input.push(json!({ "type": "image", "url": camera_url(camera, 1280)?, "detail": "high" }));
+        }
         let started = self.request(
             "turn/start",
             json!({
                 "threadId": thread,
                 "effort": "low",
-                "input": [
-                    { "type": "text", "text": prompt, "text_elements": [] },
-                ],
+                "input": input,
             }),
             stop,
         )?;

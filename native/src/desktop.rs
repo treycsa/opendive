@@ -456,11 +456,21 @@ pub trait Desktop {
         true
     }
     /// Opens the temporary room that connected OpenDive MCP clients can post into.
-    fn start_roundtable(&self, _topic: &str, _max_agent_turns: u8, _include_configured_models: bool) -> Result<(), String> {
+    fn start_roundtable(
+        &self,
+        _topic: &str,
+        _max_agent_turns: u8,
+        _include_configured_models: bool,
+        _include_camera: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
     /// Closes the temporary room and removes its messages from this computer.
     fn stop_roundtable(&self) {}
+    /// Revokes the camera still permission for the current Listen In room.
+    fn stop_roundtable_camera_sharing(&self) -> Result<(), String> {
+        Err("Listen In camera sharing is not active on this desktop.".to_owned())
+    }
     /// Stops any current spoken response.
     fn stop_speaking(&self) {}
     /// Opens the folder the log is in.

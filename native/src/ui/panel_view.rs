@@ -821,6 +821,18 @@ impl PanelView {
                 panel.set_camera_model_sharing(!model_sharing);
             }
         }));
+        let room_sharing = session.roundtable_shared_with_any_room();
+        let room_share = room_sharing.then(|| {
+            push_button(
+                "camera-roundtable-share-stop",
+                "Stop room feed",
+                Kind::Plain,
+                session.active() && !session.stop_requested(),
+                s,
+                self.handle("camera-roundtable-share-stop", cx).as_ref(),
+            )
+            .on_click(self.on(cx, Panel::stop_listen_in_camera_sharing))
+        });
         div()
             .id("camera-sharing-indicator")
             .test_support()
@@ -833,9 +845,10 @@ impl PanelView {
             .bg(c.group)
             .child(controls::note(
                 format!(
-                    "{} · model stills {} · {} → {}",
+                    "{} · model stills {} · Listen In stills {} · {} → {}",
                     if session.active() { "Camera sharing" } else { "Camera request" },
                     if model_sharing { "on" } else { "off" },
+                    if room_sharing { "on" } else { "off" },
                     session.source,
                     session.recipient
                 ),
@@ -843,6 +856,7 @@ impl PanelView {
                 s,
             ))
             .child(model_share)
+            .when_some(room_share, |container, button| container.child(button))
             .child(stop)
             .into_any_element()
     }

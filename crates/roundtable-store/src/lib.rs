@@ -290,6 +290,27 @@ impl RoomStore {
             .collect())
     }
 
+    /// Confirms that one exact local MCP stdio connection still owns a fresh room lease.
+    pub fn has_connected_client(&self, session_id: &str, connection_id: &str, client_name: &str) -> Result<bool, String> {
+        let session = self.require_session(session_id)?;
+        if !valid_id(connection_id) {
+            return Ok(false);
+        }
+        let path = presence_path(&self.root, session_id, connection_id);
+        let Ok(metadata) = fs::metadata(&path) else { return Ok(false) };
+        if metadata.len() > MAX_PRESENCE_BYTES || !presence_is_fresh(&metadata) {
+            return Ok(false);
+        }
+        let Ok(bytes) = fs::read(path) else { return Ok(false) };
+        let Ok(lease) = serde_json::from_slice::<PresenceLease>(&bytes) else {
+            return Ok(false);
+        };
+        if self.require_session(session_id)? != session {
+            return Ok(false);
+        }
+        Ok(lease.client_name == client_name)
+    }
+
     /// Returns bounded summaries suitable for a grant-authenticated Fleet roster reply.
     pub fn connected_client_summaries(&self, session_id: &str) -> Result<Vec<McpClientSummary>, String> {
         Ok(self
@@ -895,9 +916,24 @@ mod tests {
         assert!(clients[0].last_seen_at_ms <= now_ms());
         assert_eq!(clients[1].name, "Muse Code");
         assert_eq!(clients[1].connections, 1);
+        assert!(
+            store
+                .has_connected_client(&session.id, "00000000000000000000000000000003", "Muse Code")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_connected_client(&session.id, "00000000000000000000000000000004", "Muse Code")
+                .unwrap()
+        );
 
         store.remove_presence(&session.id, "00000000000000000000000000000001");
         assert_eq!(store.connected_clients(&session.id).unwrap()[0].connections, 1);
+        assert!(
+            !store
+                .has_connected_client(&session.id, "00000000000000000000000000000001", "Codex")
+                .unwrap()
+        );
         let _ = fs::remove_dir_all(root);
     }
 
