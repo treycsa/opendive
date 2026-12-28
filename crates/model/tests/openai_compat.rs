@@ -3,6 +3,8 @@ use opendive_model::fakes::FakeTransport;
 use opendive_model::openai_compat::{OpenAiCompatConfig, OpenAiCompatModel};
 use serde_json::json;
 
+mod common;
+
 fn picture() -> Frame {
     let size = Size::new(64, 36);
     let display = Display {
@@ -18,6 +20,7 @@ fn ask(picture: &Frame) -> Ask<'_> {
     Ask {
         goal: "open the settings",
         picture,
+        camera: None,
         controls: "#3 button \"Save\" 10 20\n",
         past: &[],
     }
@@ -87,4 +90,30 @@ fn the_enabled_stub_speaks_the_chat_shape() {
     assert_eq!(posted[0].url, "http://127.0.0.1:8080/chat/completions");
     assert_eq!(posted[0].body["model"], json!("qwen-local"));
     assert_eq!(posted[0].body["messages"][1]["content"][1]["type"], json!("image_url"));
+}
+
+#[test]
+fn an_explicitly_shared_camera_still_is_added_to_the_enabled_provider_request() {
+    let config = OpenAiCompatConfig::from_env(|name| match name {
+        opendive_model::openai_compat::ENABLED => Some("1".to_owned()),
+        opendive_model::openai_compat::BASE_URL => Some("http://127.0.0.1:8080".to_owned()),
+        opendive_model::openai_compat::MODEL => Some("qwen-local".to_owned()),
+        _ => None,
+    });
+    let transport = FakeTransport::answering(200, r#"{"choices":[{"message":{"content":"wait 100"}}]}"#);
+    let screen = picture();
+    let camera = common::camera_frame();
+    let mut request = ask(&screen);
+    request.camera = Some(&camera);
+
+    OpenAiCompatModel::new(config, transport.clone()).next(&request).unwrap();
+
+    let content = &transport.posted()[0].body["messages"][1]["content"];
+    assert!(content[2]["text"].as_str().unwrap().contains("live camera still"));
+    assert!(
+        content[3]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/")
+    );
 }

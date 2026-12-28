@@ -3,7 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Frame, Model, ModelError, Scale, Stop, TextModel};
+use opendive_core::{Ask, CameraFrame, Frame, Model, ModelError, Scale, Stop, TextModel};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -46,15 +46,28 @@ impl<T: Transport> ChatModel<T> {
     }
 
     fn body(&self, ask: &Ask<'_>) -> Result<Value, ModelError> {
+        let mut content = vec![
+            json!({ "type": "text", "text": question(ask.goal, ask.controls, ask.past) }),
+            // "high" keeps the picture at its own size, so a pixel the model names is a pixel of it.
+            json!({ "type": "image_url", "image_url": { "url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail() } }),
+        ];
+        if let Some(camera) = ask.camera {
+            content.push(
+                json!({ "type": "text", "text": "The next image is a live camera still from the user, separate from the desktop screen." }),
+            );
+            content.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": camera_url(camera, self.config.vision_mode.frame_width())?,
+                    "detail": self.config.vision_mode.detail()
+                }
+            }));
+        }
         Ok(json!({
             "model": self.config.model,
             "messages": [
                 { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
-                { "role": "user", "content": [
-                    { "type": "text", "text": question(ask.goal, ask.controls, ask.past) },
-                    // "high" keeps the picture at its own size, so a pixel the model names is a pixel of it.
-                    { "type": "image_url", "image_url": { "url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail() } },
-                ] },
+                { "role": "user", "content": content },
             ],
         }))
     }
@@ -373,6 +386,33 @@ fn delta_text(body: &Value) -> Option<String> {
 /// The picture as an image URL, which holds the picture itself.
 pub(crate) fn picture_url(frame: &Frame) -> Result<String, ModelError> {
     Ok(format!("data:image/jpeg;base64,{}", picture(frame)?))
+}
+
+/// The JPEG URL of one explicitly shared camera still, capped at the model's screen-frame width.
+pub(crate) fn camera_url(camera: &CameraFrame, max_width: u32) -> Result<String, ModelError> {
+    Ok(format!("data:image/jpeg;base64,{}", camera_picture(camera, max_width)?))
+}
+
+/// The model-bounded camera JPEG as base64.
+pub(crate) fn camera_picture(camera: &CameraFrame, max_width: u32) -> Result<String, ModelError> {
+    let decoded = image::load_from_memory(&camera.jpeg).map_err(|error| ModelError::Unreadable(error.to_string()))?;
+    if decoded.width() != u32::from(camera.width) || decoded.height() != u32::from(camera.height) {
+        return Err(ModelError::Unreadable("Camera frame dimensions did not match its JPEG.".into()));
+    }
+    let image = if max_width > 0 && decoded.width() > max_width {
+        decoded.resize(
+            max_width,
+            (u64::from(decoded.height()) * u64::from(max_width) / u64::from(decoded.width())).max(1) as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    let mut jpeg = Vec::new();
+    image
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, PICTURE_QUALITY))
+        .map_err(|error| ModelError::Unreadable(error.to_string()))?;
+    Ok(STANDARD.encode(jpeg))
 }
 
 /// The picture as a JPEG, written in base64.

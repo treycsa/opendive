@@ -15,7 +15,7 @@ use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket, client_tls};
 
-use crate::chat::picture_url;
+use crate::chat::{camera_url, picture_url};
 use crate::config::{Config, Provider};
 use crate::spent::{OnSpent, Spent};
 
@@ -27,6 +27,24 @@ const TOTAL: Duration = Duration::from_secs(120);
 const AUDIO_RATE: u32 = 24_000;
 const AUDIO_CHUNK_SAMPLES: usize = 2_400;
 const AUDIO_LIMIT: Duration = Duration::from_secs(30);
+
+fn visual_context(ask: &Ask<'_>, max_width: u32, detail: &str) -> Result<Vec<Value>, ModelError> {
+    let mut content = vec![
+        json!({"type":"input_text", "text": question(ask.goal, ask.controls, ask.past)}),
+        json!({"type":"input_image", "image_url": picture_url(ask.picture)?, "detail": detail}),
+    ];
+    if let Some(camera) = ask.camera {
+        content.push(
+            json!({"type":"input_text", "text":"The next image is a live camera still from the user, separate from the desktop screen."}),
+        );
+        content.push(json!({
+            "type":"input_image",
+            "image_url": camera_url(camera, max_width)?,
+            "detail": detail
+        }));
+    }
+    Ok(content)
+}
 
 pub struct RealtimeModel {
     config: Config,
@@ -138,10 +156,7 @@ impl RealtimeModel {
         }
         input.push(json!({
             "type": "message", "role": "user",
-            "content": [
-                {"type":"input_text", "text": question(ask.goal, ask.controls, ask.past)},
-                {"type":"input_image", "image_url": picture_url(ask.picture)?, "detail": self.config.vision_mode.detail()}
-            ]
+            "content": visual_context(ask, self.config.vision_mode.frame_width(), self.config.vision_mode.detail())?
         }));
         let request = json!({
             "type": "response.create",
@@ -391,8 +406,10 @@ fn rejected(error: &Value) -> ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_audio_events, pcm_at_24khz};
-    use opendive_core::{ModelError, Sound};
+    use std::io::Cursor;
+
+    use super::{append_audio_events, pcm_at_24khz, visual_context};
+    use opendive_core::{Ask, CameraFrame, Display, Frame, ModelError, Point, Size, Sound};
     use serde_json::Value;
 
     #[test]
@@ -453,5 +470,45 @@ mod tests {
         });
         assert!(matches!(result, Err(ModelError::Unreadable(_))));
         assert!(!sent);
+    }
+
+    #[test]
+    fn explicit_camera_context_is_the_second_image_after_the_screen() {
+        let size = Size::new(64, 36);
+        let display = Display {
+            id: 1,
+            origin: Point::new(0, 0),
+            size,
+            primary: true,
+        };
+        let screen = Frame::new(display, size, vec![128; 4 * 64 * 36]).unwrap();
+        let image = image::RgbImage::from_pixel(32, 18, image::Rgb([84, 120, 156]));
+        let mut jpeg = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let camera = CameraFrame {
+            width: 32,
+            height: 18,
+            jpeg: jpeg.into_inner().into(),
+        };
+
+        let content = visual_context(
+            &Ask {
+                goal: "check the user-facing setup",
+                picture: &screen,
+                camera: Some(&camera),
+                controls: "",
+                past: &[],
+            },
+            768,
+            "low",
+        )
+        .unwrap();
+
+        assert_eq!(content[1]["type"], "input_image");
+        assert!(content[2]["text"].as_str().unwrap().contains("live camera still"));
+        assert_eq!(content[3]["type"], "input_image");
+        assert!(content[3]["image_url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
     }
 }

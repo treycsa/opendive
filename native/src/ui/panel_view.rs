@@ -807,6 +807,20 @@ impl PanelView {
                 panel.stop_camera();
             }
         }));
+        let model_sharing = session.model_share_enabled();
+        let model_share = push_button(
+            "camera-model-share",
+            if model_sharing { "Stop model feed" } else { "Share with model" },
+            Kind::Plain,
+            session.active() && !session.stop_requested(),
+            s,
+            self.handle("camera-model-share", cx).as_ref(),
+        )
+        .on_click(self.on(cx, move |panel| {
+            if panel.camera().is_some_and(|active| active.id == id) {
+                panel.set_camera_model_sharing(!model_sharing);
+            }
+        }));
         div()
             .id("camera-sharing-indicator")
             .test_support()
@@ -819,14 +833,16 @@ impl PanelView {
             .bg(c.group)
             .child(controls::note(
                 format!(
-                    "{} · {} → {}",
+                    "{} · model stills {} · {} → {}",
                     if session.active() { "Camera sharing" } else { "Camera request" },
+                    if model_sharing { "on" } else { "off" },
                     session.source,
                     session.recipient
                 ),
                 if session.active() { c.success } else { c.secondary },
                 s,
             ))
+            .child(model_share)
             .child(stop)
             .into_any_element()
     }
@@ -1824,7 +1840,7 @@ impl PanelView {
                 s,
             )));
         card = card.child(div().px(px(12.)).pb(px(10.)).child(controls::note(
-            "Say “Ask the fleet to…” for separate desktop goals. Say “Open camera preview on a Mac name” for a private preview here; that Mac must have camera permission. Say “stop camera” anytime. Camera frames are not sent to models yet.",
+            "Say “Ask the fleet to…” for separate desktop goals. Say “Open camera preview on a Mac name” for a private preview here; that Mac must have camera permission. During an active preview, say “share camera with the current model” to include one latest still in each computer-action model request. The provider may be remote; Listen In participants and MCP clients do not receive these frames. Say “stop sharing camera with the model” to turn this off, or “stop camera” to end the preview.",
             c.secondary,s)));
         let discovering_peers = settings.mesh_request_id.is_some();
         let refresh_peers = push_button(

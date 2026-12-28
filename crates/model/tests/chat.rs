@@ -2,6 +2,8 @@ use opendive_core::{Ask, Display, Frame, Model, ModelError, Point, Scale, Size, 
 use opendive_model::fakes::FakeTransport;
 use opendive_model::{ChatModel, Config, HttpTransport, Transport};
 
+mod common;
+
 fn config() -> Config {
     let vars = [("OPENAI_API_KEY", "sk-test"), ("OPENDIVE_MODEL", "test-model")];
     Config::from_env(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())).unwrap()
@@ -29,6 +31,7 @@ fn ask(transport: &FakeTransport) -> Result<String, ModelError> {
     ChatModel::new(config(), transport.clone()).next(&Ask {
         goal: "open the settings",
         picture: &picture(),
+        camera: None,
         controls: "#3 button \"Save\" 10 20\n",
         past: &past,
     })
@@ -105,6 +108,31 @@ fn the_goal_and_the_earlier_turns_are_sent_with_the_picture() {
 }
 
 #[test]
+fn an_explicitly_shared_camera_still_is_sent_after_the_desktop_screen() {
+    let transport = FakeTransport::answering(200, REPLY);
+    let camera = common::camera_frame();
+    let request = Ask {
+        goal: "check the user-facing setup",
+        picture: &picture(),
+        camera: Some(&camera),
+        controls: "",
+        past: &[],
+    };
+    ChatModel::new(config(), transport.clone()).next(&request).unwrap();
+
+    let content = &transport.posted()[0].body["messages"][1]["content"];
+    assert_eq!(content[1]["type"], "image_url");
+    assert!(content[2]["text"].as_str().unwrap().contains("live camera still"));
+    assert_eq!(content[3]["type"], "image_url");
+    assert!(
+        content[3]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/")
+    );
+}
+
+#[test]
 fn fast_screen_mode_sends_low_detail_for_a_768_pixel_frame() {
     use opendive_model::VisionMode;
 
@@ -124,6 +152,7 @@ fn fast_screen_mode_sends_low_detail_for_a_768_pixel_frame() {
     let ask = Ask {
         goal: "open settings",
         picture: &picture,
+        camera: None,
         controls: "",
         past: &[],
     };
@@ -300,6 +329,7 @@ fn cancel_stalled_http(send_delta: bool) {
     let ask = Ask {
         goal: "open settings",
         picture: &picture(),
+        camera: None,
         controls: "",
         past: &[],
     };
@@ -350,6 +380,7 @@ fn gemini_is_asked_for_places_from_0_to_1000_whoever_serves_it() {
         let ask = Ask {
             goal: "open the settings",
             picture: &picture(),
+            camera: None,
             controls: "",
             past: &[],
         };
