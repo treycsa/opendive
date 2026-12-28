@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report Listen In participant reply counts per authenticated mesh node, so identical model or MCP labels on different nodes keep independent reply budgets.
+
 ## 0.1.47 - 2026-12-28
 
 - Add separate per-room camera consent for Listen In. Configured local models may receive one latest still per public reply, and active MCP clients on the same computer may request one still through a loopback capability; remote Fleet camera delivery and CCTV-frame access remain unavailable.
