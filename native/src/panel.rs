@@ -399,7 +399,8 @@ fn listen_in_roster_update(connected: &[String], observed: &[String]) -> String 
 
 fn listen_in_connection_update(connected: &[String]) -> String {
     if connected.is_empty() {
-        return "No MCP clients are connected yet. Ask each agent host to join this Listen In room.".to_owned();
+        return "No MCP clients are connected yet. Each active agent host needs OpenDive MCP, and enrolled desktops must run the same version."
+            .to_owned();
     }
     format!(
         "MCP clients connected: {}. This confirms the MCP server is present, not that an AI is responding.",
@@ -3420,5 +3421,13 @@ mod listen_in_command_tests {
         desktop.disclosure_finished.set(true);
         panel.hear(true, "start with configured models");
         assert!(desktop.roundtables.borrow().is_empty());
+    }
+
+    #[test]
+    fn listen_in_without_mcp_clients_explains_mesh_version_requirement() {
+        let status = super::listen_in_connection_update(&[]);
+
+        assert!(status.contains("active agent host"));
+        assert!(status.contains("same version"));
     }
 }
