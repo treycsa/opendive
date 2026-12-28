@@ -2,13 +2,11 @@
 
 ## Unreleased
 
-- Route typed all-agent Listen In commands through the same bounded roundtable flow as hands-free speech, including topic, reply limit, and playback speed.
-- Recognize the natural all-AIs, agents, and subagents discussion phrase as a configured-model roundtable request.
-
-- Give each Listen In speaker a stable voice slot, using the configured default voice for the first identity and distinct ElevenLabs or installed system voices for later identities.
-
 ## 0.1.45 - 2026-12-27
 
+- Route typed all-agent Listen In commands through the same bounded roundtable flow as hands-free speech, including topic, reply limit, and playback speed.
+- Recognize the natural all-AIs, agents, and subagents discussion phrase as a configured-model roundtable request.
+- Give each Listen In speaker a stable voice slot, using the configured default voice for the first identity and distinct ElevenLabs or installed system voices for later identities.
 - Add an explicitly selected, one-node macOS webcam preview over the authenticated fleet connection, with local per-session approval, a visible source and recipient, ephemeral bounded frames, and UI or voice stop.
 - Keep camera consent and stop speech local on a start-muted Mac; unrelated speech is not submitted as a task.
 - Keep CCTV feed-health and local-wall behavior separate. This release does not stream CCTV feeds or send webcam frames to models or agents.
