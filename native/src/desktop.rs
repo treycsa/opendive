@@ -455,6 +455,10 @@ pub trait Desktop {
         self.speak_live_update(identity, text, speed);
         true
     }
+    /// Assigns a local speech voice to a Listen In participant for this app session.
+    fn assign_listen_in_voice(&self, _identity: &str, _voice_slot: u8) -> Result<(), String> {
+        Err("Per-participant Listen In voices are not available on this desktop.".to_owned())
+    }
     /// Opens the temporary room that connected OpenDive MCP clients can post into.
     fn start_roundtable(
         &self,

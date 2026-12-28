@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let users list and assign Listen In voices to exact participant identities by typed or hands-free command; apply changes to queued and future speech on the local computer.
+
 ## 0.1.48 - 2026-12-28
 
 - Report Listen In participant reply counts per authenticated mesh node, so identical model or MCP labels on different nodes keep independent reply budgets.

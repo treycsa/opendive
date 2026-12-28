@@ -1250,6 +1250,10 @@ impl Desktop for SystemDesktop {
         self.listen_in_speech.message(id, identity, text, speed)
     }
 
+    fn assign_listen_in_voice(&self, identity: &str, voice_slot: u8) -> Result<(), String> {
+        self.listen_in_speech.set_voice_slot(identity, voice_slot).map_err(str::to_owned)
+    }
+
     fn start_roundtable(
         &self,
         topic: &str,
