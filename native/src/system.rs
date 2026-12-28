@@ -437,6 +437,17 @@ fn schedule_local_model_warmup(folders: &Folders) {
     if thread::Builder::new()
         .name("opendive-ollama-warmup".into())
         .spawn(move || {
+            let free_commit = free_commit_bytes();
+            if !warmup_memory_ok(free_commit) {
+                let seen = free_commit.map_or_else(
+                    || "could not be read".to_owned(),
+                    |bytes| format!("{:.1} GB free", bytes as f64 / 1_073_741_824.0),
+                );
+                log::write(&format!(
+                    "local Ollama warm-up skipped: free commit {seen}; warm-up needs over 12 GB free"
+                ));
+                return;
+            }
             let installed = match ollama::state() {
                 ollama::State::Ready { models } => models.into_iter().map(|model| model.value).collect::<Vec<_>>(),
                 _ => return,
@@ -459,6 +470,78 @@ fn schedule_local_model_warmup(folders: &Folders) {
     {
         log::write("local Ollama warm-up could not start");
     }
+}
+
+/// The least free commit a warm-up may start with, in bytes. Loading the tower's model at its full
+/// window took about 14 GB of commit and crashed the machine when it was already busy; a warm-up is
+/// only ever a head start, so it gives way whenever memory is at all tight.
+const WARMUP_MIN_FREE_COMMIT: u64 = 12 * 1024 * 1024 * 1024;
+
+/// Whether a warm-up may start with this much free commit. An unreadable amount is a no: the load
+/// this gate guards is the one that crashed the tower, so doubt skips the head start, never the gate.
+fn warmup_memory_ok(free_commit: Option<u64>) -> bool {
+    free_commit.is_some_and(|bytes| bytes > WARMUP_MIN_FREE_COMMIT)
+}
+
+/// The memory this machine could still commit: free physical memory plus free page file on Windows,
+/// the pages macOS calls free, inactive or speculative, MemAvailable on Linux. None when the amount
+/// cannot be read, which the warm-up gate treats as a no.
+#[cfg(windows)]
+fn free_commit_bytes() -> Option<u64> {
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$os = Get-CimInstance Win32_OperatingSystem; [uint64]$os.FreePhysicalMemory + [uint64]$os.FreeSpaceInPagingFiles",
+        ])
+        .output()
+        .ok()?;
+    parse_kilobytes(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn free_commit_bytes() -> Option<u64> {
+    let output = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
+    macos_free_bytes(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn free_commit_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:").and_then(parse_kilobytes))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn free_commit_bytes() -> Option<u64> {
+    None
+}
+
+/// A whole number of kilobytes, the shape the memory probes report, as bytes.
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_kilobytes(text: &str) -> Option<u64> {
+    text.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// Free memory in `vm_stat` output: the free, inactive and speculative pages, at the page size the
+/// first line names.
+#[cfg(target_os = "macos")]
+fn macos_free_bytes(vm_stat: &str) -> Option<u64> {
+    let first = vm_stat.lines().next()?;
+    let page_size: u64 = first.split("page size of ").nth(1)?.split(' ').next()?.parse().ok()?;
+    let mut pages: u64 = 0;
+    for line in vm_stat.lines() {
+        let Some((name, rest)) = line.split_once(':') else { continue };
+        if matches!(name.trim(), "Pages free" | "Pages inactive" | "Pages speculative") {
+            pages += rest.trim().trim_end_matches('.').parse::<u64>().ok()?;
+        }
+    }
+    if pages == 0 {
+        return None;
+    }
+    pages.checked_mul(page_size)
 }
 
 /// The recognition thread may spend an entire playback transcribing a previous
@@ -519,7 +602,7 @@ mod playback_tests {
 
 #[cfg(test)]
 mod warmup_tests {
-    use super::{Provider, local_model_to_warm};
+    use super::{Provider, WARMUP_MIN_FREE_COMMIT, local_model_to_warm, parse_kilobytes, warmup_memory_ok};
 
     #[test]
     fn startup_warms_only_the_selected_model_listed_as_local_by_ollama() {
@@ -532,6 +615,36 @@ mod warmup_tests {
         assert_eq!(local_model_to_warm(Provider::Ollama, Some("qwen-cloud"), &installed), None);
         assert_eq!(local_model_to_warm(Provider::ChatGpt, Some("qwen3.5:9b"), &installed), None);
         assert_eq!(local_model_to_warm(Provider::Ollama, None, &installed), None);
+    }
+
+    #[test]
+    fn warmup_needs_over_twelve_gigabytes_of_free_commit() {
+        assert!(warmup_memory_ok(Some(WARMUP_MIN_FREE_COMMIT + 1)));
+        assert!(!warmup_memory_ok(Some(WARMUP_MIN_FREE_COMMIT)));
+        assert!(!warmup_memory_ok(Some(4 * 1024 * 1024 * 1024)));
+        assert!(!warmup_memory_ok(None));
+    }
+
+    #[test]
+    fn kilobyte_readings_become_bytes() {
+        assert_eq!(parse_kilobytes("  1234 kB\n"), Some(1234 * 1024));
+        assert_eq!(parse_kilobytes("1234"), Some(1234 * 1024));
+        assert_eq!(parse_kilobytes("none"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_free_pages_become_bytes() {
+        use super::macos_free_bytes;
+
+        let stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                    Pages free:                                100.\n\
+                    Pages active:                              200.\n\
+                    Pages inactive:                            300.\n\
+                    Pages speculative:                          50.\n";
+
+        assert_eq!(macos_free_bytes(stat), Some(450 * 16384));
+        assert_eq!(macos_free_bytes("nothing useful"), None);
     }
 }
 
