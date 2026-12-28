@@ -1555,13 +1555,70 @@ fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, sto
         .spawn(move || {
             let mut last_roster = None;
             let mut roster_checked_at = Instant::now() - Duration::from_secs(1);
+            let mut remote_speech = std::collections::HashMap::<String, (String, String, u32)>::new();
             while !stop.load(Ordering::Acquire) {
+                for snapshot in roundtable.poll_stream_updates() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let owner = roundtable.is_local_owner(&snapshot.session_id);
+                    if owner && snapshot.source_node.is_none() {
+                        continue;
+                    }
+                    let identity = format!(
+                        "{}OpenDive model / {}",
+                        snapshot
+                            .source_node
+                            .as_deref()
+                            .map_or_else(String::new, |node| format!("{node} · ")),
+                        snapshot.model_label
+                    );
+                    if snapshot.state != opendive_core::roundtable::RoundtableStreamState::Aborted {
+                        signals.tell(Progress::AgentMessageDelta {
+                            turn_id: snapshot.turn_id.clone(),
+                            identity: identity.clone(),
+                            text: snapshot.text.clone(),
+                        });
+                    }
+                    if owner && snapshot.state != opendive_core::roundtable::RoundtableStreamState::Aborted {
+                        let state = remote_speech.entry(snapshot.turn_id.clone()).or_default();
+                        let appended = snapshot
+                            .text
+                            .strip_prefix(&state.0)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| if state.0.is_empty() { snapshot.text.clone() } else { String::new() });
+                        state.0 = snapshot.text.clone();
+                        state.1.push_str(&appended);
+                        while let Some(chunk) = crate::roundtable::take_speech_chunk(
+                            &mut state.1,
+                            snapshot.state == opendive_core::roundtable::RoundtableStreamState::Complete,
+                        ) {
+                            signals.tell(Progress::AgentMessageSpeech {
+                                turn_id: snapshot.turn_id.clone(),
+                                sequence: state.2,
+                                identity: identity.clone(),
+                                text: chunk,
+                            });
+                            state.2 = state.2.saturating_add(1);
+                        }
+                    }
+                    if snapshot.state == opendive_core::roundtable::RoundtableStreamState::Aborted {
+                        signals.tell(Progress::AgentMessageStreamAborted {
+                            turn_id: snapshot.turn_id.clone(),
+                        });
+                        remote_speech.remove(&snapshot.turn_id);
+                    } else if snapshot.state == opendive_core::roundtable::RoundtableStreamState::Complete {
+                        remote_speech.remove(&snapshot.turn_id);
+                    }
+                }
                 for message in roundtable.poll() {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     let identity = message.identity();
-                    let stream_turn = roundtable.take_streamed_message(&message.id);
+                    let stream_turn = roundtable
+                        .take_streamed_message(&message.id)
+                        .or_else(|| roundtable.take_speech_started_message(&message.id));
                     if let Some(turn_id) = stream_turn {
                         signals.tell(Progress::AgentMessageStreamComplete {
                             id: message.id,

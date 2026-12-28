@@ -314,12 +314,25 @@ fn camera_capability_matches(root: &Path, session_id: &str) -> bool {
         && token.is_some_and(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-pub fn read(session_id: &str, limit: usize, after_message_id: Option<&str>, wait_ms: u64) -> Result<Value, String> {
+pub fn read(
+    session_id: &str,
+    limit: usize,
+    after_message_id: Option<&str>,
+    after_stream_cursor: Option<u64>,
+    wait_ms: u64,
+) -> Result<Value, String> {
     let root = root();
-    read_at(&root, session_id, limit, after_message_id, wait_ms)
+    read_at(&root, session_id, limit, after_message_id, after_stream_cursor, wait_ms)
 }
 
-fn read_at(root: &Path, session_id: &str, limit: usize, after_message_id: Option<&str>, wait_ms: u64) -> Result<Value, String> {
+fn read_at(
+    root: &Path,
+    session_id: &str,
+    limit: usize,
+    after_message_id: Option<&str>,
+    after_stream_cursor: Option<u64>,
+    wait_ms: u64,
+) -> Result<Value, String> {
     if wait_ms > 5_000 {
         return Err("wait_ms must be between 0 and 5000.".to_owned());
     }
@@ -328,13 +341,22 @@ fn read_at(root: &Path, session_id: &str, limit: usize, after_message_id: Option
     }
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     let mut cursor = after_message_id.map(str::to_owned);
-    let mut wait_for_next = after_message_id.is_none() && wait_ms > 0;
+    let mut stream_cursor = after_stream_cursor;
+    let mut establish_wait_baseline = wait_ms > 0;
     loop {
         let session = require_session_at(root, session_id)?;
         let messages = read_messages_at(root, &session)?;
-        if wait_for_next {
-            cursor = messages.last().map(|message| message.id.clone());
-            wait_for_next = false;
+        let store = opendive_roundtable_store::RoomStore::new(root);
+        let mut stream_page = store.read_stream_after(&session.id, stream_cursor)?;
+        if establish_wait_baseline {
+            if cursor.is_none() {
+                cursor = messages.last().map(|message| message.id.clone());
+            }
+            if stream_cursor.is_none() {
+                stream_cursor = Some(stream_page.cursor);
+            }
+            establish_wait_baseline = false;
+            stream_page = store.read_stream_after(&session.id, stream_cursor)?;
         }
         let cursor_index = match cursor.as_deref() {
             Some(id) => Some(
@@ -351,8 +373,14 @@ fn read_at(root: &Path, session_id: &str, limit: usize, after_message_id: Option
         if pending.len() > limit {
             pending.drain(..pending.len() - limit);
         }
-        if !pending.is_empty() || wait_ms == 0 || std::time::Instant::now() >= deadline {
+        if !pending.is_empty() || !stream_page.updates.is_empty() || wait_ms == 0 || std::time::Instant::now() >= deadline {
             let next_cursor = pending.last().map(|message| message.id.clone()).or(cursor);
+            let next_stream_cursor = stream_page
+                .updates
+                .iter()
+                .take(limit)
+                .last()
+                .map_or(stream_page.cursor, |stream| stream.cursor);
             let messages = pending
                 .into_iter()
                 .map(|message| {
@@ -363,7 +391,32 @@ fn read_at(root: &Path, session_id: &str, limit: usize, after_message_id: Option
                     Ok(value)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            return Ok(json!({ "session_id": session.id, "messages": messages, "cursor": next_cursor }));
+            let stream_updates = stream_page
+                .updates
+                .into_iter()
+                .take(limit)
+                .map(|stream| {
+                    let identity = format!(
+                        "{}OpenDive model / {}",
+                        stream.source_node.as_deref().map_or_else(String::new, |node| format!("{node} · ")),
+                        stream.model_label
+                    );
+                    let mut value =
+                        serde_json::to_value(&stream).map_err(|_| "The transient agent streams could not be read.".to_owned())?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("owner_relayed");
+                        fields.insert("identity".to_owned(), json!(identity));
+                    }
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(json!({
+                "session_id": session.id,
+                "messages": messages,
+                "cursor": next_cursor,
+                "stream_updates": stream_updates,
+                "stream_cursor": next_stream_cursor,
+            }));
         }
         thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(std::time::Instant::now())));
     }
@@ -591,13 +644,58 @@ mod tests {
 
         let posted = post_at(&root, &session.id, "Muse Code", Some("Reviewer"), "Use the shorter playback queue.").unwrap();
         let messages = read_messages_at(&root, &session).unwrap();
-        let response = read_at(&root, &session.id, 24, None, 0).unwrap();
+        let response = read_at(&root, &session.id, 24, None, None, 0).unwrap();
 
         assert_eq!(posted["accepted"], true);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].identity(), "Muse Code / Reviewer");
         assert_eq!(response["messages"][0]["identity"], "Muse Code / Reviewer");
         assert_eq!(messages[0].text, "Use the shorter playback queue.");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_exposes_transient_streams_with_a_separate_cursor() {
+        let root = test_root();
+        let session = write_session(&root, 4, now_ms() + 60_000);
+        let store = opendive_roundtable_store::RoomStore::new(&root);
+        let stream = opendive_core::roundtable::RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: "fedcba9876543210fedcba9876543210".to_owned(),
+            source_node: None,
+            model_label: "Qwen local".to_owned(),
+            sequence: 0,
+            delta: "Draft answer".to_owned(),
+            replace_text: false,
+            state: opendive_core::roundtable::RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        store.append_stream_update(&stream, Some("rjs-air"), false).unwrap();
+
+        let first = read_at(&root, &session.id, 24, None, None, 0).unwrap();
+        assert_eq!(first["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(first["stream_updates"][0]["text"], "Draft answer");
+        assert_eq!(first["stream_updates"][0]["identity"], "rjs-air · OpenDive model / Qwen local");
+        assert!(first["stream_cursor"].as_u64().unwrap() > 0);
+
+        let next = read_at(&root, &session.id, 24, None, first["stream_cursor"].as_u64(), 0).unwrap();
+        assert!(next["stream_updates"].as_array().unwrap().is_empty());
+        assert_eq!(next["stream_cursor"], first["stream_cursor"]);
+
+        let next_update = opendive_core::roundtable::RoundtableStreamUpdate {
+            sequence: 1,
+            delta: " is complete.".to_owned(),
+            ..stream
+        };
+        let writer_store = store.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            writer_store.append_stream_update(&next_update, Some("rjs-air"), false).unwrap();
+        });
+        let waited = read_at(&root, &session.id, 24, None, first["stream_cursor"].as_u64(), 1_000).unwrap();
+        writer.join().unwrap();
+        assert_eq!(waited["stream_updates"][0]["text"], "Draft answer is complete.");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -845,7 +943,7 @@ mod tests {
             post_at(&root_for_writer, &session_id, "Muse Code", Some("Reviewer"), "Second thought.").unwrap();
         });
 
-        let received = read_at(&root, &session.id, 24, first["message_id"].as_str(), 1_000).unwrap();
+        let received = read_at(&root, &session.id, 24, first["message_id"].as_str(), None, 1_000).unwrap();
         writer.join().unwrap();
 
         assert_eq!(received["messages"].as_array().unwrap().len(), 1);

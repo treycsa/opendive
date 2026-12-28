@@ -8,6 +8,9 @@ pub const ROUNDTABLE_MAX_TEXT_CHARS: usize = 600;
 pub const ROUNDTABLE_TTL_MS: u64 = 20 * 60 * 1000;
 pub const ROUNDTABLE_DEFAULT_AGENT_TURNS: u8 = 2;
 pub const ROUNDTABLE_MAX_AGENT_TURNS: u8 = 6;
+pub const ROUNDTABLE_STREAM_IDLE_MS: u64 = 120_000;
+pub const ROUNDTABLE_STREAM_RETENTION_MS: u64 = 30_000;
+pub const ROUNDTABLE_MAX_STREAMS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +45,64 @@ pub struct RoundtableMessage {
     pub speaker: Option<String>,
     pub text: String,
     pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundtableStreamState {
+    Open,
+    Complete,
+    Aborted,
+}
+
+/// One bounded update to a public model turn. This is transient room state, not a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundtableStreamUpdate {
+    pub session_id: String,
+    pub turn_id: String,
+    /// Set by the source node, then replaced or attested by the authenticated Fleet owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<String>,
+    pub model_label: String,
+    pub sequence: u32,
+    /// Appended to the stream text. A complete event may also carry a final replacement.
+    pub delta: String,
+    /// Used only when a reconnect needs to resynchronize a cumulative snapshot.
+    #[serde(default)]
+    pub replace_text: bool,
+    pub state: RoundtableStreamState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// Latest cumulative state for one transient model turn, returned to local pollers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundtableStreamSnapshot {
+    pub cursor: u64,
+    pub session_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<String>,
+    pub model_label: String,
+    pub sequence: u32,
+    pub text: String,
+    pub state: RoundtableStreamState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// True when this desktop received the snapshot through the room owner's Fleet relay.
+    #[serde(default)]
+    pub owner_relayed: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundtableStreamPage {
+    pub updates: Vec<RoundtableStreamSnapshot>,
+    pub cursor: u64,
 }
 
 impl RoundtableMessage {
