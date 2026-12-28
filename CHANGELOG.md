@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.51 - 2026-12-28
+
 - Use local voice activity detection so background noise does not keep hands-free phrases open.
 
 ## 0.1.50 - 2026-12-28
