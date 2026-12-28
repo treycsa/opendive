@@ -5,6 +5,8 @@
 ## 0.1.51 - 2026-12-28
 
 - Use local voice activity detection so background noise does not keep hands-free phrases open.
+- Build Windows with CPU Whisper by default; CUDA remains an opt-in feature for compatible toolchains.
+- Show configured model participants separately from MCP presence in Listen In, and return room status and messages as readable MCP content.
 
 ## 0.1.50 - 2026-12-28
 
