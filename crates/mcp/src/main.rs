@@ -352,9 +352,9 @@ fn roundtable_read(arguments: &Value) -> Result<Value, String> {
         .ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
     if object
         .keys()
-        .any(|key| key != "session_id" && key != "limit" && key != "after_message_id" && key != "wait_ms")
+        .any(|key| key != "session_id" && key != "limit" && key != "after_message_id" && key != "after_stream_cursor" && key != "wait_ms")
     {
-        return Err("roundtable.read accepts only session_id, limit, after_message_id, and wait_ms.".to_owned());
+        return Err("roundtable.read accepts only session_id, limit, after_message_id, after_stream_cursor, and wait_ms.".to_owned());
     }
     let session_id = object
         .get("session_id")
@@ -374,6 +374,15 @@ fn roundtable_read(arguments: &Value) -> Result<Value, String> {
         Some(Value::String(id)) => Some(id.as_str()),
         Some(_) => return Err("after_message_id must be a string when present.".to_owned()),
     };
+    let after_stream_cursor = match object.get("after_stream_cursor") {
+        None => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .ok_or_else(|| "after_stream_cursor must be a non-negative integer.".to_owned())?,
+        ),
+        Some(_) => return Err("after_stream_cursor must be an integer when present.".to_owned()),
+    };
     let wait_ms = match object.get("wait_ms") {
         None => 0,
         Some(Value::Number(number)) => number
@@ -382,7 +391,7 @@ fn roundtable_read(arguments: &Value) -> Result<Value, String> {
             .ok_or_else(|| "wait_ms must be between 0 and 5000.".to_owned())?,
         Some(_) => return Err("wait_ms must be an integer.".to_owned()),
     };
-    roundtable::read(session_id, limit, after_message_id, wait_ms)
+    roundtable::read(session_id, limit, after_message_id, after_stream_cursor, wait_ms)
 }
 
 fn roundtable_post(arguments: &Value, client_name: &str) -> Result<Value, String> {
@@ -523,14 +532,15 @@ fn tools(roundtable_only: bool) -> Vec<Value> {
         }),
         json!({
             "name": "roundtable.read",
-            "title": "Read public agent messages",
-            "description": "Read recent user-facing messages posted to the active OpenDive Listen In room. After the user explicitly asks for a live discussion, keep following replies with after_message_id as a cursor and wait_ms up to 5000. Messages are visible to the user and other joined MCP clients; they are not private reasoning or a prompt to reveal hidden reasoning.",
+            "title": "Read public messages and live drafts",
+            "description": "Read recent user-facing messages and transient OpenDive model reply drafts from the active Listen In room. Keep separate after_message_id and after_stream_cursor values. stream_updates are cumulative public draft snapshots, not durable messages or model prompts; wait for the completed matching message before responding. Messages and drafts are visible to joined peers and are not private reasoning.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string", "minLength": 16, "maxLength": 64 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 24, "default": 24 },
                     "after_message_id": { "type": "string", "minLength": 16, "maxLength": 64, "description": "Return only messages after this message id." },
+                    "after_stream_cursor": { "type": "integer", "minimum": 0, "description": "Return transient stream updates after this independent cursor." },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0, "description": "Wait up to five seconds for new messages after the cursor." },
                 },
                 "required": ["session_id"],
@@ -580,7 +590,7 @@ fn tools(roundtable_only: bool) -> Vec<Value> {
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes display listing, one-shot screen capture, one-shot camera stills when separately enabled for Listen In, and a user-started agent room. When the user explicitly asks for a live discussion or says all available agents/subagents should join, treat that as authorization for this active host to join immediately; do not ask the user to name this client first. Call roundtable.status. connected_mcp_clients_local lists heartbeat-backed MCP stdio processes on this node, connected_mcp_clients_remote lists eligible clients on joined enrolled nodes, and participants_observed lists identities that have posted. MCP client names are self-reported and do not prove that a host model is active or listening; remote node names are authenticated by Fleet TLS. If the room is inactive, tell the user to start Listen In in OpenDive. For an active room, read existing public messages and post one concise opening contribution using this client's initialized name. If an actual subagent in this host independently contributes, use its optional speaker label so its messages stay distinct; the label is caller-claimed. Do not invent extra agents or claim idle/offline hosts joined. In a requested debate, state a clear position, read each new peer message, challenge concrete assumptions with concise evidence, then explicitly revise or defend the position and give a short synthesis in the final allowed reply. Keep messages useful to a human listening at the selected playback speed. Track turns_remaining from each post, then follow peer replies with roundtable.read, retaining after_message_id and using wait_ms up to 5000. Reply with concise public findings, questions, or evidence-based disagreement until the per-participant cap is reached. The default allows two replies per participant; the user can request 1–6 when starting the room by voice. Stop when the cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. Do not send private reasoning, hidden prompts, credentials, or microphone audio. Camera frames are available only from roundtable.camera_frame after roundtable.status shows sharing enabled and only to this exact active local MCP connection. Request a still for the current user-directed discussion, and do not post image bytes into room messages or save them through OpenDive. The MCP host may process, forward, or retain returned images according to its own provider/settings; OpenDive cannot control that. Remote Fleet camera delivery is not implemented. The room is temporary and message-capped. It does not wake or launch idle MCP clients; each active client participates when its own host receives the request. Enrolled same-version desktops exchange room messages over authenticated Fleet TLS, while this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
+    "This local stdio server exposes display listing, one-shot screen capture, one-shot camera stills when separately enabled for Listen In, and a user-started agent room. When the user explicitly asks for a live discussion or says all available agents/subagents should join, treat that as authorization for this active host to join immediately; do not ask the user to name this client first. Call roundtable.status. connected_mcp_clients_local lists heartbeat-backed MCP stdio processes on this node, connected_mcp_clients_remote lists eligible clients on joined enrolled nodes, and participants_observed lists identities that have posted. MCP client names are self-reported and do not prove that a host model is active or listening; remote node names are authenticated by Fleet TLS. If the room is inactive, tell the user to start Listen In in OpenDive. For an active room, read existing public messages and post one concise opening contribution using this client's initialized name. If an actual subagent in this host independently contributes, use its optional speaker label so its messages stay distinct; the label is caller-claimed. Do not invent extra agents or claim idle/offline hosts joined. In a requested debate, state a clear position, read each new peer message, challenge concrete assumptions with concise evidence, then explicitly revise or defend the position and give a short synthesis in the final allowed reply. Keep messages useful to a human listening at the selected playback speed. Track turns_remaining from each post, then follow peer replies with roundtable.read, retaining after_message_id and after_stream_cursor separately. Treat stream_updates as temporary drafts and respond only to completed durable messages. Use wait_ms up to 5000. Reply with concise public findings, questions, or evidence-based disagreement until the per-participant cap is reached. The default allows two replies per participant; the user can request 1–6 when starting the room by voice. Stop when the cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. Do not send private reasoning, hidden prompts, credentials, or microphone audio. Camera frames are available only from roundtable.camera_frame after roundtable.status shows sharing enabled and only to this exact active local MCP connection. Request a still for the current user-directed discussion, and do not post image bytes into room messages or save them through OpenDive. The MCP host may process, forward, or retain returned images according to its own provider/settings; OpenDive cannot control that. Remote Fleet camera delivery is not implemented. The room is temporary and message-capped. It does not wake or launch idle MCP clients; each active client participates when its own host receives the request. Enrolled same-version desktops exchange room messages over authenticated Fleet TLS, while this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {
@@ -700,6 +710,12 @@ mod tests {
         assert_eq!(post["annotations"]["destructiveHint"], false);
         assert_eq!(post["inputSchema"]["additionalProperties"], false);
         assert_eq!(post["inputSchema"]["properties"]["text"]["maxLength"], 600);
+        let read = available
+            .iter()
+            .find(|tool| tool["name"] == "roundtable.read")
+            .expect("roundtable.read is listed");
+        assert_eq!(read["inputSchema"]["properties"]["after_stream_cursor"]["type"], "integer");
+        assert!(read["description"].as_str().unwrap().contains("completed matching message"));
         let camera = available
             .iter()
             .find(|tool| tool["name"] == "roundtable.camera_frame")
