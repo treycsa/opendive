@@ -95,6 +95,22 @@ pub(crate) fn model_context_frame() -> Option<opendive_core::CameraFrame> {
     })
 }
 
+/// Returns a still only for the exact Listen In room whose user separately enabled camera sharing.
+pub(crate) fn roundtable_context_frame(session_id: &str) -> Option<opendive_core::CameraFrame> {
+    let session = model_context_session().lock().unwrap_or_else(|error| error.into_inner()).clone()?;
+    session.roundtable_frame(session_id)
+}
+
+pub(crate) fn set_roundtable_share_enabled(session_id: &str, enabled: bool) -> bool {
+    let session = model_context_session().lock().unwrap_or_else(|error| error.into_inner()).clone();
+    session.is_some_and(|session| session.set_roundtable_share_enabled(session_id, enabled))
+}
+
+pub(crate) fn roundtable_share_enabled(session_id: &str) -> bool {
+    let session = model_context_session().lock().unwrap_or_else(|error| error.into_inner()).clone();
+    session.is_some_and(|session| session.roundtable_share_enabled(session_id))
+}
+
 fn register_session(session: &CameraSession, controller: &str) -> bool {
     let mut sessions = active_sessions().lock().unwrap_or_else(|error| error.into_inner());
     if sessions.contains_key(&session.id) {
@@ -194,6 +210,7 @@ pub struct CameraSession {
     latest: Arc<Mutex<Option<Frame>>>,
     notified: Arc<AtomicBool>,
     model_share_enabled: Arc<AtomicBool>,
+    roundtable_share_id: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for CameraSession {
@@ -225,11 +242,13 @@ impl CameraSession {
             latest: Arc::new(Mutex::new(None)),
             notified: Arc::new(AtomicBool::new(false)),
             model_share_enabled: Arc::new(AtomicBool::new(false)),
+            roundtable_share_id: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn request_stop(&self) {
         self.model_share_enabled.store(false, Ordering::Release);
+        *self.roundtable_share_id.lock().unwrap_or_else(|error| error.into_inner()) = None;
         self.stop.store(true, Ordering::Release);
     }
 
@@ -253,10 +272,55 @@ impl CameraSession {
         true
     }
 
+    pub fn set_roundtable_share_enabled(&self, session_id: &str, enabled: bool) -> bool {
+        let mut shared_session = self.roundtable_share_id.lock().unwrap_or_else(|error| error.into_inner());
+        if enabled && (!self.active() || self.stop_requested() || session_id.trim().is_empty()) {
+            return false;
+        }
+        *shared_session = enabled.then(|| session_id.to_owned());
+        true
+    }
+
+    pub fn roundtable_share_enabled(&self, session_id: &str) -> bool {
+        self.active()
+            && !self.stop_requested()
+            && self
+                .roundtable_share_id
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_deref()
+                == Some(session_id)
+    }
+
+    pub fn roundtable_shared_with_any_room(&self) -> bool {
+        self.active() && !self.stop_requested() && self.roundtable_share_id.lock().unwrap_or_else(|error| error.into_inner()).is_some()
+    }
+
+    pub fn roundtable_frame(&self, session_id: &str) -> Option<opendive_core::CameraFrame> {
+        if !self.roundtable_share_enabled(session_id) {
+            return None;
+        }
+        let frame = self.latest()?;
+        if frame.width == 0
+            || frame.height == 0
+            || frame.width > transport::MAX_CAMERA_WIDTH
+            || frame.height > transport::MAX_CAMERA_HEIGHT
+            || frame.jpeg.len() > transport::MAX_CAMERA_FRAME_BYTES
+        {
+            return None;
+        }
+        Some(opendive_core::CameraFrame {
+            width: frame.width,
+            height: frame.height,
+            jpeg: frame.jpeg,
+        })
+    }
+
     pub(super) fn set_active(&self, active: bool) {
         self.state.store(u8::from(active), Ordering::Release);
         if !active {
             self.model_share_enabled.store(false, Ordering::Release);
+            *self.roundtable_share_id.lock().unwrap_or_else(|error| error.into_inner()) = None;
         }
     }
 
@@ -768,6 +832,25 @@ mod tests {
         assert!(session.model_share_enabled());
         session.request_stop();
         assert!(!session.model_share_enabled());
+    }
+
+    #[test]
+    fn roundtable_camera_consent_is_bound_to_one_active_room_and_clears_on_stop() {
+        let session = CameraSession::new(RunId::from_bytes([10; 16]), "air".into(), "controller".into());
+        assert!(!session.set_roundtable_share_enabled("room-1", true));
+
+        session.set_active(true);
+        assert!(session.set_roundtable_share_enabled("room-1", true));
+        assert!(session.roundtable_share_enabled("room-1"));
+        assert!(session.roundtable_shared_with_any_room());
+        assert!(!session.roundtable_share_enabled("room-2"));
+        assert!(session.set_roundtable_share_enabled("room-1", false));
+        assert!(!session.roundtable_share_enabled("room-1"));
+        assert!(!session.roundtable_shared_with_any_room());
+
+        assert!(session.set_roundtable_share_enabled("room-1", true));
+        session.request_stop();
+        assert!(!session.roundtable_share_enabled("room-1"));
     }
 
     #[test]

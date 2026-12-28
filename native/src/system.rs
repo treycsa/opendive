@@ -97,8 +97,8 @@ impl Screen for SystemScreen {
     }
 }
 
-/// Invites this node's selected model into an already user-started Listen In room. Its worker gets
-/// only the topic and public text transcript; the provider receives no screen, microphone or camera.
+/// Invites this node's selected model into an already user-started Listen In room. The worker gets
+/// only the topic and public transcript, plus a latest camera still when this room has that consent.
 pub(crate) fn start_configured_model_participant(
     roundtable: Arc<AgentRoundtable>,
     settings_path: &Path,
@@ -847,6 +847,10 @@ impl Drop for SystemDesktop {
         if let Some(speech) = locked(&self.speaking).take() {
             speech.stop();
         }
+        if let Some(session_id) = self.roundtable.active_session_id() {
+            crate::fleet::set_roundtable_share_enabled(&session_id, false);
+            crate::camera_bridge::stop(&session_id);
+        }
         self.roundtable.stop();
     }
 }
@@ -1246,8 +1250,23 @@ impl Desktop for SystemDesktop {
         self.listen_in_speech.message(id, identity, text, speed)
     }
 
-    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
+    fn start_roundtable(
+        &self,
+        topic: &str,
+        max_agent_turns: u8,
+        include_configured_models: bool,
+        include_camera: bool,
+    ) -> Result<(), String> {
         let session = self.roundtable.start(topic, max_agent_turns)?;
+        if include_camera && !crate::fleet::set_roundtable_share_enabled(&session.id, true) {
+            self.roundtable.stop();
+            return Err("A live camera preview is required before sharing camera stills with Listen In.".to_owned());
+        }
+        if include_camera && let Err(error) = crate::camera_bridge::start(self.roundtable.clone(), &session.id) {
+            crate::fleet::set_roundtable_share_enabled(&session.id, false);
+            self.roundtable.stop();
+            return Err(error);
+        }
         if include_configured_models {
             if let Err(error) = start_configured_model_participant(
                 self.roundtable.clone(),
@@ -1266,8 +1285,20 @@ impl Desktop for SystemDesktop {
     fn stop_roundtable(&self) {
         if let Some(session_id) = self.roundtable.active_session_id() {
             crate::fleet::stop_listen_in(&session_id, &self.roundtable);
+            crate::fleet::set_roundtable_share_enabled(&session_id, false);
+            crate::camera_bridge::stop(&session_id);
         }
         self.roundtable.stop();
+    }
+
+    fn stop_roundtable_camera_sharing(&self) -> Result<(), String> {
+        let session_id = self
+            .roundtable
+            .active_session_id()
+            .ok_or_else(|| "Listen In is not active.".to_owned())?;
+        crate::fleet::set_roundtable_share_enabled(&session_id, false);
+        crate::camera_bridge::stop(&session_id);
+        Ok(())
     }
 
     fn stop_speaking(&self) {

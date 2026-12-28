@@ -141,7 +141,8 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W, roundtable_only: boo
                     .get("method")
                     .and_then(Value::as_str)
                     .is_some_and(|method| matches!(method, "initialize" | "server/discover"));
-                let response = handle(request, &mut legacy_initialized, &mut client_name, roundtable_only);
+                let connection_id = presence.as_ref().map(roundtable::PresenceReporter::connection_id);
+                let response = handle(request, &mut legacy_initialized, &mut client_name, connection_id, roundtable_only);
                 if starts_mcp_session && response.as_ref().is_some_and(|value| value.get("result").is_some()) {
                     if let Some(reporter) = presence.as_ref() {
                         reporter.set_client_name(client_name.clone());
@@ -161,7 +162,13 @@ fn serve<R: BufRead, W: Write>(mut input: R, mut output: W, roundtable_only: boo
     }
 }
 
-fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut String, roundtable_only: bool) -> Option<Value> {
+fn handle(
+    request: Value,
+    legacy_initialized: &mut bool,
+    client_name: &mut String,
+    connection_id: Option<&str>,
+    roundtable_only: bool,
+) -> Option<Value> {
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error_response(request_id(&request), -32600, "Invalid JSON-RPC request", None));
     }
@@ -251,7 +258,7 @@ fn handle(request: Value, legacy_initialized: &mut bool, client_name: &mut Strin
                 Ok(modern) => modern,
                 Err(response) => return Some(error_response(id, response.0, &response.1, response.2)),
             };
-            Some(call_tool(id, &params, modern, client_name, roundtable_only))
+            Some(call_tool(id, &params, modern, client_name, connection_id, roundtable_only))
         }
         _ => Some(error_response(id, -32601, "Method not found", None)),
     }
@@ -286,7 +293,7 @@ fn validate_modern_meta(params: &Value) -> Result<(), (i64, String, Option<Value
     request_era(params, false).map(|_| ())
 }
 
-fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, roundtable_only: bool) -> Value {
+fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, connection_id: Option<&str>, roundtable_only: bool) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, -32602, "tools/call requires a tool name", None);
     };
@@ -302,6 +309,7 @@ fn call_tool(id: Value, params: &Value, modern: bool, client_name: &str, roundta
         "roundtable.status" => roundtable_status(&arguments),
         "roundtable.read" => roundtable_read(&arguments),
         "roundtable.post" => roundtable_post(&arguments, client_name),
+        "roundtable.camera_frame" => roundtable_camera_frame(&arguments, client_name, connection_id),
         _ => return error_response(id, -32602, "Unknown tool", None),
     };
 
@@ -385,6 +393,21 @@ fn roundtable_post(arguments: &Value, client_name: &str) -> Result<Value, String
         Some(_) => return Err("speaker must be a string when present.".to_owned()),
     };
     roundtable::post(session_id, client_name, speaker, text)
+}
+
+fn roundtable_camera_frame(arguments: &Value, client_name: &str, connection_id: Option<&str>) -> Result<Value, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| "Tool arguments must be an object.".to_owned())?;
+    if object.keys().any(|key| key != "session_id") {
+        return Err("roundtable.camera_frame accepts only session_id.".to_owned());
+    }
+    let session_id = object
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "roundtable.camera_frame requires a session_id string.".to_owned())?;
+    let connection_id = connection_id.ok_or_else(|| "This MCP connection has not joined the active local room.".to_owned())?;
+    roundtable::camera_frame(session_id, client_name, connection_id)
 }
 
 fn no_arguments(arguments: &Value, tool: &str) -> Result<(), String> {
@@ -481,7 +504,7 @@ fn tools(roundtable_only: bool) -> Vec<Value> {
         json!({
             "name": "roundtable.status",
             "title": "Check OpenDive agent room",
-            "description": "Check whether the user has an OpenDive Listen In room open on this node, its topic, remaining message capacity, heartbeat-backed MCP stdio connections on this and joined enrolled Fleet nodes, and identities observed after their first post. When the user explicitly asks all available agents to join, use the active room from this host without waiting for a client name. MCP client names are self-reported and do not prove that an AI is actively responding; remote node names are authenticated by the enrolled TLS connection. Roster sharing requires the versioned Listen In roster capability and does not wake idle agents. Optional subagent speaker labels are caller-claimed.",
+            "description": "Check whether the user has an OpenDive Listen In room open on this node, its topic, remaining message capacity, room camera-sharing state and scope, heartbeat-backed MCP stdio connections on this and joined enrolled Fleet nodes, and identities observed after their first post. When the user explicitly asks all available agents to join, use the active room from this host without waiting for a client name. MCP client names are self-reported and do not prove that an AI is actively responding; remote node names are authenticated by the enrolled TLS connection. Roster sharing requires the versioned Listen In roster capability and does not wake idle agents. Optional subagent speaker labels are caller-claimed.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
         }),
@@ -518,6 +541,20 @@ fn tools(roundtable_only: bool) -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         }),
+        json!({
+            "name": "roundtable.camera_frame",
+            "title": "Request one shared Listen In camera still",
+            "description": "Return one latest still from this computer's active camera preview to this local MCP caller, only if the caller has an active local room presence and the user explicitly started the active Listen In room with camera sharing enabled. OpenDive allows at most one request per client per second. The image is not saved by OpenDive. Camera frames are not delivered to remote Fleet MCP clients, posted to the room, or included in room transcripts. The MCP client may forward or retain the returned image according to its own provider/settings; request a still only for the current user-directed discussion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 16, "maxLength": 64 },
+                },
+                "required": ["session_id"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        }),
     ];
     if roundtable_only {
         available
@@ -530,7 +567,7 @@ fn tools(roundtable_only: bool) -> Vec<Value> {
 }
 
 fn instructions() -> &'static str {
-    "This local stdio server exposes display listing, one-shot screen capture, and a user-started agent room. When the user explicitly asks for a live discussion or says all available agents/subagents should join, treat that as authorization for this active host to join immediately; do not ask the user to name this client first. Call roundtable.status. connected_mcp_clients_local lists heartbeat-backed MCP stdio processes on this node, connected_mcp_clients_remote lists eligible clients on joined enrolled nodes, and participants_observed lists identities that have posted. MCP client names are self-reported and do not prove that a host model is active or listening; remote node names are authenticated by Fleet TLS. If the room is inactive, tell the user to start Listen In in OpenDive. For an active room, read existing public messages and post one concise opening contribution using this client's initialized name. If an actual subagent in this host independently contributes, use its optional speaker label so its messages stay distinct; the label is caller-claimed. Do not invent extra agents or claim idle/offline hosts joined. In a requested debate, state a clear position, read each new peer message, challenge concrete assumptions with concise evidence, then explicitly revise or defend the position and give a short synthesis in the final allowed reply. Keep messages useful to a human listening at the selected playback speed. Track turns_remaining from each post, then follow peer replies with roundtable.read, retaining after_message_id and using wait_ms up to 5000. Reply with concise public findings, questions, or evidence-based disagreement until the per-participant cap is reached. The default allows two replies per participant; the user can request 1–6 when starting the room by voice. Stop when the cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. Do not send private reasoning, hidden prompts, credentials, camera data, or microphone audio. The room is temporary and message-capped. It does not wake or launch idle MCP clients; each active client participates when its own host receives the request. Enrolled same-version desktops exchange room messages over authenticated Fleet TLS, while this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
+    "This local stdio server exposes display listing, one-shot screen capture, one-shot camera stills when separately enabled for Listen In, and a user-started agent room. When the user explicitly asks for a live discussion or says all available agents/subagents should join, treat that as authorization for this active host to join immediately; do not ask the user to name this client first. Call roundtable.status. connected_mcp_clients_local lists heartbeat-backed MCP stdio processes on this node, connected_mcp_clients_remote lists eligible clients on joined enrolled nodes, and participants_observed lists identities that have posted. MCP client names are self-reported and do not prove that a host model is active or listening; remote node names are authenticated by Fleet TLS. If the room is inactive, tell the user to start Listen In in OpenDive. For an active room, read existing public messages and post one concise opening contribution using this client's initialized name. If an actual subagent in this host independently contributes, use its optional speaker label so its messages stay distinct; the label is caller-claimed. Do not invent extra agents or claim idle/offline hosts joined. In a requested debate, state a clear position, read each new peer message, challenge concrete assumptions with concise evidence, then explicitly revise or defend the position and give a short synthesis in the final allowed reply. Keep messages useful to a human listening at the selected playback speed. Track turns_remaining from each post, then follow peer replies with roundtable.read, retaining after_message_id and using wait_ms up to 5000. Reply with concise public findings, questions, or evidence-based disagreement until the per-participant cap is reached. The default allows two replies per participant; the user can request 1–6 when starting the room by voice. Stop when the cap is reached, the user redirects or ends the exchange, or the room closes. Never create an unattended or unbounded self-improvement loop. Do not send private reasoning, hidden prompts, credentials, or microphone audio. Camera frames are available only from roundtable.camera_frame after roundtable.status shows sharing enabled and only to this exact active local MCP connection. Request a still for the current user-directed discussion, and do not post image bytes into room messages or save them through OpenDive. The MCP host may process, forward, or retain returned images according to its own provider/settings; OpenDive cannot control that. Remote Fleet camera delivery is not implemented. The room is temporary and message-capped. It does not wake or launch idle MCP clients; each active client participates when its own host receives the request. Enrolled same-version desktops exchange room messages over authenticated Fleet TLS, while this MCP server remains local stdio. Screen capture is still one-shot and read-only; no input or desktop control is available."
 }
 
 fn server_info() -> Value {
@@ -615,7 +652,7 @@ mod tests {
     #[test]
     fn tool_list_includes_the_user_started_agent_room_contract() {
         let available = tools(false);
-        for name in ["roundtable.status", "roundtable.read", "roundtable.post"] {
+        for name in ["roundtable.status", "roundtable.read", "roundtable.post", "roundtable.camera_frame"] {
             assert!(available.iter().any(|tool| tool["name"] == name), "missing {name}");
         }
         let post = available
@@ -625,12 +662,18 @@ mod tests {
         assert_eq!(post["annotations"]["destructiveHint"], false);
         assert_eq!(post["inputSchema"]["additionalProperties"], false);
         assert_eq!(post["inputSchema"]["properties"]["text"]["maxLength"], 600);
+        let camera = available
+            .iter()
+            .find(|tool| tool["name"] == "roundtable.camera_frame")
+            .expect("roundtable.camera_frame is listed");
+        assert_eq!(camera["annotations"]["readOnlyHint"], true);
+        assert_eq!(camera["inputSchema"]["required"][0], "session_id");
     }
 
     #[test]
     fn roundtable_only_mode_hides_and_rejects_screen_capture_tools() {
         let available = tools(true);
-        assert_eq!(available.len(), 3);
+        assert_eq!(available.len(), 4);
         assert!(
             available
                 .iter()
@@ -642,6 +685,7 @@ mod tests {
             &json!({ "name": "desktop.capture_screen", "arguments": {} }),
             false,
             "Muse Code",
+            None,
             true,
         );
         assert_eq!(response["error"]["message"], "Unknown tool");
@@ -664,7 +708,7 @@ mod tests {
         let mut legacy_initialized = false;
         let mut client_name = roundtable::client_identity(None);
 
-        let response = handle(request, &mut legacy_initialized, &mut client_name, false).unwrap();
+        let response = handle(request, &mut legacy_initialized, &mut client_name, None, false).unwrap();
 
         assert!(response.get("result").is_some());
         assert_eq!(client_name, "Muse Code");

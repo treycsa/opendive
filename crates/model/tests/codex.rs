@@ -75,6 +75,32 @@ fn text_conversation_sends_only_public_text_with_all_codex_tools_disabled() {
 }
 
 #[test]
+fn opted_in_listen_in_answer_sends_a_camera_still_to_codex_without_tools() {
+    let codex = FakeCodex::replying("The camera view can help the discussion.");
+    let mut model = model(&codex, None);
+    let camera = common::camera_frame();
+
+    assert_eq!(
+        model
+            .answer_text_with_camera(
+                "public participant rules",
+                "Topic and public transcript",
+                Some(&camera),
+                &Stop::default()
+            )
+            .unwrap(),
+        "The camera view can help the discussion."
+    );
+    let thread = &codex.asked("thread/start")[0];
+    assert_eq!(thread["environments"], json!([]));
+    let input = &codex.asked("turn/start")[0]["input"];
+    assert_eq!(input.as_array().unwrap().len(), 3);
+    assert_eq!(input[0]["text"], "Topic and public transcript");
+    assert!(input[1]["text"].as_str().unwrap().contains("latest still"));
+    assert!(input[2]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+}
+
+#[test]
 fn the_instructions_the_goal_and_the_picture_are_sent() {
     let codex = FakeCodex::replying("click 10 20");
 

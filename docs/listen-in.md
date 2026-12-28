@@ -3,7 +3,8 @@
 Listen In is an explicit audio mode for hearing progress updates and messages from connected MCP
 agents. The panel button starts or stops it. Starting Listen In opens a temporary room and shares
 its public messages with enrolled OpenDive nodes running the same version through the authenticated
-Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, and `roundtable.post` let
+Fleet connection. The MCP tools `roundtable.status`, `roundtable.read`, `roundtable.post`, and the
+consent-gated `roundtable.camera_frame` tool let
 connected agents check the room, read recent public messages, follow a cursor with a wait of up to
 five seconds, and reply. Ask every active agent host to join the topic, or say “all available agents,
 join this Listen In room” in each active host. Each MCP client must already be running and receive
@@ -25,13 +26,21 @@ the pending confirmation. No room or provider request starts before
 that choice. After confirmation, OpenDive invites the saved model on each enrolled node. Each model starts with the topic, then
 responds to new public room messages under a visible provider and model label. Its provider can be
 remote: the topic and public transcript are sent to the model provider selected on that node.
-OpenDive never sends a screenshot, camera frame, microphone audio, private reasoning, or
-computer-action request through this participant interface. It posts only the model's final public
-text, with a one-to-three-sentence prompt and the room's existing reply and message caps. A node
-with no saved model, or with the OpenAI Realtime model selected, skips model participation; active
-MCP clients can still participate. Direct Muse desktop sessions are not attached automatically. A
-Muse/Codex agent can join through a configured OpenDive MCP client while its host is actively
-receiving the request.
+By default, OpenDive sends no screenshot, camera frame, microphone audio, private reasoning, or
+computer-action request through this participant interface. If the user adds “with my camera” when
+starting the room, the disclosure identifies that one latest still may accompany each configured
+model reply on this computer; its selected provider may be remote. Configured models on other Fleet
+nodes receive room text only. OpenDive posts only each model's final public text, with a
+one-to-three-sentence prompt and the room's existing reply and message caps. A node with no saved
+model, or with the OpenAI Realtime model selected, skips model participation; active MCP clients can
+still participate.
+
+The same explicit room choice enables `roundtable.camera_frame` for active MCP clients on this
+computer. A client call returns one current still only to that local MCP caller; it does not enter
+the room transcript and does not travel over Fleet. Remote MCP clients, direct Muse desktop
+sessions, and CCTV feeds do not receive it. Say “stop sharing camera with Listen In” or “stop room
+camera feed,” press **Stop room feed**, stop the camera preview, or end Listen In to revoke future
+frames. A frame already sent to a model provider or MCP client cannot be recalled.
 
 While Talk is listening, say `set speech speed to 2x`, `set speech speed to 1.5x`, or
 `set speech speed to normal` to change playback hands-free. The setting applies to spoken replies
@@ -67,8 +76,9 @@ The current update sources are deliberately narrow:
 - Connected MCP agents on the local node or a joined enrolled node can post concise, user-facing
   messages. The app shows the authenticated node name, then the MCP client's reported name; an
   optional subagent label is explicitly caller-declared.
-- Speech runs on the local computer. No microphone audio or live camera frames are added to this
-  feature.
+- Speech runs on the local computer. Microphone audio is not shared. Room camera stills are
+  available only after the separate room consent, to configured models on this computer and active
+  local MCP callers; frames are not added to the shared transcript.
 - Messages and progress describe work and public answers; they do not disclose hidden model
   reasoning.
 - Each node stores its room copy under its local OpenDive data folder. The room expires after 20
@@ -105,8 +115,10 @@ its user requested; the room does not launch an unattended self-improvement loop
 - The room remains user-started and finite. All-agent mode invites only the saved OpenDive model on
   an enrolled same-version node. Connected MCP clients still need to be active and receive the
   request; OpenDive does not wake an idle external agent host or run an unattended self-improvement
-  loop. A CCTV feed remains a visual source, never an agent. AgentBus is not used as a room wake-up
-  channel.
+  loop. Camera delivery is still local to the computer hosting the room; remote Fleet model/MCP
+  delivery, direct Muse desktop attachment, CCTV analysis, and AgentBus room transport remain future
+  work. A CCTV feed remains a visual source, never an agent, and AgentBus is not used as a room
+  wake-up channel.
 - Keep the room finite and user-started. OpenDive does not launch an unattended self-improvement
   loop or expose private model reasoning.
 

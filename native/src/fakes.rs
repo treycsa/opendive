@@ -88,7 +88,8 @@ pub struct FakeDesktop {
     /// Spoken phrases, kept separately from request tracking for voice-feedback assertions.
     pub spoken: RefCell<Vec<String>>,
     /// Rooms the panel actually opened, including whether configured providers were authorized.
-    pub roundtables: RefCell<Vec<(String, u8, bool)>>,
+    pub roundtables: RefCell<Vec<(String, u8, bool, bool)>>,
+    pub roundtable_camera_stops: Cell<usize>,
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
     pub selected_microphone: RefCell<Option<Microphone>>,
@@ -147,6 +148,7 @@ impl Default for FakeDesktop {
             requests: RefCell::default(),
             spoken: RefCell::default(),
             roundtables: RefCell::default(),
+            roundtable_camera_stops: Cell::default(),
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone {
                 id: "test:microphone".to_owned(),
@@ -643,10 +645,21 @@ impl Desktop for FakeDesktop {
         Some(self.disclosure_finish_time.get().unwrap_or_else(Instant::now))
     }
 
-    fn start_roundtable(&self, topic: &str, max_agent_turns: u8, include_configured_models: bool) -> Result<(), String> {
+    fn start_roundtable(
+        &self,
+        topic: &str,
+        max_agent_turns: u8,
+        include_configured_models: bool,
+        include_camera: bool,
+    ) -> Result<(), String> {
         self.roundtables
             .borrow_mut()
-            .push((topic.to_owned(), max_agent_turns, include_configured_models));
+            .push((topic.to_owned(), max_agent_turns, include_configured_models, include_camera));
+        Ok(())
+    }
+
+    fn stop_roundtable_camera_sharing(&self) -> Result<(), String> {
+        self.roundtable_camera_stops.set(self.roundtable_camera_stops.get() + 1);
         Ok(())
     }
 
