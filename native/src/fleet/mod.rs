@@ -3,7 +3,7 @@
 mod camera;
 mod transport;
 
-pub(crate) use camera::{CameraInvite, CameraSession};
+pub(crate) use camera::{CameraInvite, CameraSession, model_context_frame};
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

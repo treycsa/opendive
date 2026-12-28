@@ -3,12 +3,23 @@
 //! This is only the question and the answer. `opendive-model` asks a real model over the
 //! network; tests use [`crate::fakes::FakeModel`].
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::Stop;
 use crate::frame::Frame;
 use crate::geometry::Scale;
 use crate::sound::Sound;
+
+/// One current, explicitly shared camera still. Its JPEG bytes are held in memory and are not
+/// written to the roundtable transcript or other files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraFrame {
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Arc<[u8]>,
+}
 
 /// What a model is asked each turn.
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +28,8 @@ pub struct Ask<'a> {
     pub goal: &'a str,
     /// The screen as it is now. Commands point at places on it, on the model's [`Scale`].
     pub picture: &'a Frame,
+    /// The latest camera still when the local user has enabled camera-to-model sharing.
+    pub camera: Option<&'a CameraFrame>,
     /// The controls of the window in front, one a line, that commands can name by number. Empty
     /// when they could not be read.
     pub controls: &'a str,

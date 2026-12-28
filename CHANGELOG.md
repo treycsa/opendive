@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an explicit camera-to-action-model opt-in with hands-free and visible on/off controls; send one latest still per model request and keep Listen In, MCP, and CCTV feeds separate.
+
 ## 0.1.45 - 2026-12-27
 
 - Route typed all-agent Listen In commands through the same bounded roundtable flow as hands-free speech, including topic, reply limit, and playback speed.

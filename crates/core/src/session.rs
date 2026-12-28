@@ -103,6 +103,11 @@ impl<S: Screen, I: Input> Session<S, I> {
         Ok(self.screen.capture_display(self.display_id, max_width)?)
     }
 
+    /// A transient camera still explicitly shared with the configured model.
+    pub fn camera_frame(&self) -> Option<crate::model::CameraFrame> {
+        self.screen.camera_frame()
+    }
+
     /// The controls of the window in front, one a line, with their places on the last picture.
     /// Commands that follow can name them by number. Empty when they cannot be read.
     pub fn list_controls(&mut self) -> String {

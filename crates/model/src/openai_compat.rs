@@ -18,7 +18,7 @@ use opendive_core::prompt::{instructions, question};
 use opendive_core::{Ask, Model, ModelError, Scale};
 use serde_json::{Value, json};
 
-use crate::chat::{picture, sightless};
+use crate::chat::{camera_url, picture, sightless};
 use crate::settings::VisionMode;
 use crate::transport::{HttpTransport, JSON, Transport};
 
@@ -131,14 +131,27 @@ impl<T: Transport> OpenAiCompatModel<T> {
     }
 
     fn body(&self, ask: &Ask<'_>) -> Result<Value, ModelError> {
+        let mut content = vec![
+            json!({ "type": "text", "text": question(ask.goal, ask.controls, ask.past) }),
+            json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", picture(ask.picture)?), "detail": self.vision_mode.detail() } }),
+        ];
+        if let Some(camera) = ask.camera {
+            content.push(
+                json!({ "type": "text", "text": "The next image is a live camera still from the user, separate from the desktop screen." }),
+            );
+            content.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": camera_url(camera, self.vision_mode.frame_width())?,
+                    "detail": self.vision_mode.detail()
+                }
+            }));
+        }
         Ok(json!({
             "model": self.config.model,
             "messages": [
                 { "role": "system", "content": instructions(ask.picture.size(), self.scale()) },
-                { "role": "user", "content": [
-                    { "type": "text", "text": question(ask.goal, ask.controls, ask.past) },
-                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", picture(ask.picture)?), "detail": self.vision_mode.detail() } },
-                ] },
+                { "role": "user", "content": content },
             ],
         }))
     }

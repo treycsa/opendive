@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::command::{Button, Key};
 use crate::frame::Frame;
 use crate::geometry::{Display, Point};
+use crate::model::CameraFrame;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DesktopError {
@@ -27,6 +28,12 @@ pub trait Screen {
 
     /// A picture of one display as it is now.
     fn capture(&self, display: &Display) -> Result<Frame, DesktopError>;
+
+    /// The latest camera still, if the user explicitly shared it with the configured model.
+    /// Implementations must keep it transient and return `None` when sharing is off.
+    fn camera_frame(&self) -> Option<CameraFrame> {
+        None
+    }
 
     /// A picture of the display with this id, or the main one when there is none, at most
     /// `max_width` wide. A system that lists its displays slowly may take it from one listing.

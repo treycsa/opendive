@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 pub use process::{Process, find, find_in};
 
-use crate::chat::picture_url;
+use crate::chat::{camera_url, picture_url};
 
 /// The longest Codex may take to answer anything but a goal's turn.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -311,6 +311,19 @@ impl<W: Wire> Client<W> {
     /// One turn: a new thread, which Codex does not keep, with everything the model needs in it.
     fn ask(&mut self, model: &str, ask: &Ask<'_>, stop: &Stop) -> Result<String, ModelError> {
         let picture = picture_url(ask.picture)?;
+        let camera = ask.camera.map(|camera| camera_url(camera, ask.picture.size().width)).transpose()?;
+        let mut input = vec![
+            json!({ "type": "text", "text": question(ask.goal, ask.controls, ask.past), "text_elements": [] }),
+            json!({ "type": "image", "url": picture, "detail": "high" }),
+        ];
+        if let Some(camera) = camera {
+            input.push(json!({
+                "type": "text",
+                "text": "The next image is a live camera still from the user, separate from the desktop screen.",
+                "text_elements": []
+            }));
+            input.push(json!({ "type": "image", "url": camera, "detail": "high" }));
+        }
         let servers = self.servers_off(stop)?;
         let started = self.request(
             "thread/start",
@@ -334,10 +347,7 @@ impl<W: Wire> Client<W> {
                 "threadId": thread,
                 // The next commands are a small step, and the person is waiting for them.
                 "effort": "low",
-                "input": [
-                    { "type": "text", "text": question(ask.goal, ask.controls, ask.past), "text_elements": [] },
-                    { "type": "image", "url": picture, "detail": "high" },
-                ],
+                "input": input,
             }),
             stop,
         )?;

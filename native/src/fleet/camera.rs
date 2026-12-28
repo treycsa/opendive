@@ -24,6 +24,7 @@ const STOP_RETRY_FOR: Duration = Duration::from_secs(15);
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_FAILURE_REASON_BYTES: usize = 256;
 static ACTIVE_SESSIONS: OnceLock<Mutex<HashMap<RunId, (String, CameraSession)>>> = OnceLock::new();
+static MODEL_CONTEXT_SESSION: OnceLock<Mutex<Option<CameraSession>>> = OnceLock::new();
 
 fn bounded_failure_reason(reason: &str) -> String {
     let mut bounded = String::new();
@@ -50,6 +51,48 @@ fn bounded_failure_reason(reason: &str) -> String {
 
 fn active_sessions() -> &'static Mutex<HashMap<RunId, (String, CameraSession)>> {
     ACTIVE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn model_context_session() -> &'static Mutex<Option<CameraSession>> {
+    MODEL_CONTEXT_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn register_model_context_session(session: &CameraSession) -> bool {
+    let mut active = model_context_session().lock().unwrap_or_else(|error| error.into_inner());
+    if active.as_ref().is_some_and(|current| current.active() && !current.stop_requested()) {
+        return false;
+    }
+    *active = Some(session.clone());
+    true
+}
+
+fn remove_model_context_session(id: RunId) {
+    let mut active = model_context_session().lock().unwrap_or_else(|error| error.into_inner());
+    if active.as_ref().is_some_and(|current| current.id == id) {
+        *active = None;
+    }
+}
+
+/// Returns exactly the latest still from an active camera session after the user enabled sharing.
+pub(crate) fn model_context_frame() -> Option<opendive_core::CameraFrame> {
+    let session = model_context_session().lock().unwrap_or_else(|error| error.into_inner()).clone()?;
+    if !session.model_share_enabled() {
+        return None;
+    }
+    let frame = session.latest()?;
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > transport::MAX_CAMERA_WIDTH
+        || frame.height > transport::MAX_CAMERA_HEIGHT
+        || frame.jpeg.len() > transport::MAX_CAMERA_FRAME_BYTES
+    {
+        return None;
+    }
+    Some(opendive_core::CameraFrame {
+        width: frame.width,
+        height: frame.height,
+        jpeg: frame.jpeg,
+    })
 }
 
 fn register_session(session: &CameraSession, controller: &str) -> bool {
@@ -150,6 +193,7 @@ pub struct CameraSession {
     state: Arc<AtomicU8>,
     latest: Arc<Mutex<Option<Frame>>>,
     notified: Arc<AtomicBool>,
+    model_share_enabled: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for CameraSession {
@@ -180,10 +224,12 @@ impl CameraSession {
             state: Arc::new(AtomicU8::new(0)),
             latest: Arc::new(Mutex::new(None)),
             notified: Arc::new(AtomicBool::new(false)),
+            model_share_enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn request_stop(&self) {
+        self.model_share_enabled.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
     }
 
@@ -195,8 +241,23 @@ impl CameraSession {
         self.state.load(Ordering::Acquire) == 1
     }
 
+    pub fn model_share_enabled(&self) -> bool {
+        self.active() && !self.stop_requested() && self.model_share_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_model_share_enabled(&self, enabled: bool) -> bool {
+        if enabled && (!self.active() || self.stop_requested()) {
+            return false;
+        }
+        self.model_share_enabled.store(enabled, Ordering::Release);
+        true
+    }
+
     pub(super) fn set_active(&self, active: bool) {
         self.state.store(u8::from(active), Ordering::Release);
+        if !active {
+            self.model_share_enabled.store(false, Ordering::Release);
+        }
     }
 
     pub(super) fn publish(&self, frame: Frame, signals: &crate::system::Signals) {
@@ -227,6 +288,16 @@ pub struct CameraInvite {
     received: Instant,
     state: Arc<Mutex<State>>,
     pub session: CameraSession,
+}
+
+struct ModelContextRegistration(CameraSession);
+
+impl Drop for ModelContextRegistration {
+    fn drop(&mut self) {
+        self.0.request_stop();
+        self.0.set_active(false);
+        remove_model_context_session(self.0.id);
+    }
 }
 
 impl std::fmt::Debug for CameraInvite {
@@ -506,6 +577,10 @@ pub(super) fn open_preview(
 
     let session_id = RunId::random()?;
     let session = CameraSession::new(session_id, node.name.clone(), fleet.local.name.clone());
+    if !register_model_context_session(&session) {
+        return Ok(State::Failed);
+    }
+    let _model_context_registration = ModelContextRegistration(session.clone());
     signals.send(crate::system::Signal::Panel(crate::desktop::Message::CameraStarted(
         session.clone(),
     )));
@@ -680,6 +755,19 @@ mod tests {
         assert!(invite.decide(true));
         assert_eq!(invite.state(), State::Running);
         assert!(!invite.decide(false));
+    }
+
+    #[test]
+    fn model_frame_sharing_is_off_by_default_and_ends_with_the_camera_session() {
+        let session = CameraSession::new(RunId::from_bytes([9; 16]), "air".into(), "controller".into());
+        assert!(!session.model_share_enabled());
+        assert!(!session.set_model_share_enabled(true));
+
+        session.set_active(true);
+        assert!(session.set_model_share_enabled(true));
+        assert!(session.model_share_enabled());
+        session.request_stop();
+        assert!(!session.model_share_enabled());
     }
 
     #[test]
