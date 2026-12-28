@@ -172,10 +172,7 @@ fn status_at(root: &Path) -> Result<Value, String> {
             if !seen.insert(identity.clone()) {
                 return None;
             }
-            let turns_used = messages
-                .iter()
-                .filter(|candidate| candidate.client == message.client && candidate.speaker == message.speaker)
-                .count();
+            let turns_used = messages.iter().filter(|candidate| same_participant(candidate, message)).count();
             Some(json!({
                 "identity": identity,
                 "authenticated_node": message.source_node.as_deref(),
@@ -382,7 +379,7 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
     let session = require_session_at(root, session_id)?;
     let turns_used = read_messages_at(root, &session)?
         .iter()
-        .filter(|candidate| candidate.client == message.client && candidate.speaker == message.speaker)
+        .filter(|candidate| same_participant(candidate, &message))
         .count();
 
     Ok(json!({
@@ -395,6 +392,12 @@ fn post_at(root: &Path, session_id: &str, client: &str, speaker: Option<&str>, t
         "turns_used": turns_used,
         "turns_remaining": usize::from(session.max_agent_turns).saturating_sub(turns_used),
     }))
+}
+
+fn same_participant(candidate: &RoundtableMessage, participant: &RoundtableMessage) -> bool {
+    candidate.source_node.as_deref() == participant.source_node.as_deref()
+        && candidate.client == participant.client
+        && candidate.speaker == participant.speaker
 }
 
 pub fn client_identity(value: Option<&str>) -> String {
@@ -595,6 +598,51 @@ mod tests {
         assert_eq!(messages[0].identity(), "Muse Code / Reviewer");
         assert_eq!(response["messages"][0]["identity"], "Muse Code / Reviewer");
         assert_eq!(messages[0].text, "Use the shorter playback queue.");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn participant_turn_counts_are_scoped_to_the_authenticated_node() {
+        let root = test_root();
+        let session = write_session(&root, 8, now_ms() + 60_000);
+        let store = opendive_roundtable_store::RoomStore::new(&root);
+        store
+            .post(
+                &session.id,
+                "OpenDive model",
+                Some("rjs-air"),
+                Some("Qwen · qwen3.5"),
+                "Air model reply.",
+            )
+            .unwrap();
+        store
+            .post(
+                &session.id,
+                "OpenDive model",
+                Some("rjs-tower"),
+                Some("Qwen · qwen3.5"),
+                "Tower model reply.",
+            )
+            .unwrap();
+
+        let local_post = post_at(&root, &session.id, "OpenDive model", Some("Qwen · qwen3.5"), "Local model reply.").unwrap();
+        assert_eq!(local_post["turns_used"], 1);
+        assert_eq!(local_post["turns_remaining"], 1);
+
+        let status = status_at(&root).unwrap();
+        let observed = status["participants_observed"].as_array().unwrap();
+        assert_eq!(observed.len(), 3);
+        for participant in observed {
+            assert_eq!(participant["turns_used"], 1);
+            assert_eq!(participant["turns_remaining"], 1);
+        }
+        let nodes = observed
+            .iter()
+            .filter_map(|participant| participant["authenticated_node"].as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(nodes, HashSet::from(["rjs-air", "rjs-tower"]));
+        assert!(observed.iter().any(|participant| participant["authenticated_node"].is_null()));
+
         let _ = fs::remove_dir_all(root);
     }
 
