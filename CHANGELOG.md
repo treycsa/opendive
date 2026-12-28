@@ -7,6 +7,8 @@
 - Use local voice activity detection so background noise does not keep hands-free phrases open.
 - Build Windows with CPU Whisper by default; CUDA remains an opt-in feature for compatible toolchains.
 - Show configured model participants separately from MCP presence in Listen In, and return room status and messages as readable MCP content.
+- Stream configured model replies in Listen In, show live drafts, and queue sentence-level speech while preserving mute and stop behavior.
+- Relay transient model replies across enrolled Fleet peers with bounded stream frames and separate durable message cursors.
 
 ## 0.1.50 - 2026-12-28
 
