@@ -69,7 +69,7 @@ impl ModelParticipantStatus {
         }
     }
 
-    pub(crate) const fn from_label(label: &str) -> Option<Self> {
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
         match label {
             "starting" => Some(Self::Starting),
             "thinking" => Some(Self::Thinking),
