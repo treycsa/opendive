@@ -105,6 +105,7 @@ pub(crate) fn start_configured_model_participant(
     node_name: Option<String>,
     session: RoundtableSession,
     counter: Counter,
+    signals: Option<Signals>,
 ) -> Result<bool, String> {
     let settings = Settings::read(settings_path).ok_or_else(|| "This desktop has no saved model setup.".to_owned())?;
     let (provider, model_name, model): (&str, String, Box<dyn TextModel>) = match settings.provider {
@@ -142,7 +143,7 @@ pub(crate) fn start_configured_model_participant(
         .filter(|character| !character.is_control())
         .take(80)
         .collect();
-    roundtable.start_text_participant(session, node_name, label, model)
+    roundtable.start_text_participant_with_signals(session, node_name, label, model, signals)
 }
 
 /// Load local speech recognition only when a custom server needs a fallback.
@@ -245,7 +246,7 @@ impl Signals {
         let _ = self.0.unbounded_send(signal);
     }
 
-    fn tell(&self, progress: Progress) {
+    pub(crate) fn tell(&self, progress: Progress) {
         self.send(Signal::Panel(Message::Progress(progress)));
     }
 
@@ -1395,6 +1396,7 @@ impl Desktop for SystemDesktop {
                 None,
                 session.clone(),
                 self.desk.counter(),
+                Some(self.desk.signals.clone()),
             ) {
                 log::write(&format!("local configured model did not join Listen In: {error}"));
             }
@@ -1559,11 +1561,21 @@ fn start_roundtable_feed(roundtable: Arc<AgentRoundtable>, signals: Signals, sto
                         break;
                     }
                     let identity = message.identity();
-                    signals.tell(Progress::AgentMessage {
-                        id: message.id,
-                        identity,
-                        text: message.text,
-                    });
+                    let stream_turn = roundtable.take_streamed_message(&message.id);
+                    if let Some(turn_id) = stream_turn {
+                        signals.tell(Progress::AgentMessageStreamComplete {
+                            id: message.id,
+                            turn_id,
+                            identity,
+                            text: message.text,
+                        });
+                    } else {
+                        signals.tell(Progress::AgentMessage {
+                            id: message.id,
+                            identity,
+                            text: message.text,
+                        });
+                    }
                 }
                 if roster_checked_at.elapsed() >= Duration::from_secs(1) {
                     roster_checked_at = Instant::now();
