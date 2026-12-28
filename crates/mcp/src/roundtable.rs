@@ -1,14 +1,19 @@
 //! A local, bounded room for visible messages from connected MCP agents.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(test)]
 use std::fs::FileTimes;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
 
 #[cfg(test)]
 use opendive_core::roundtable::ROUNDTABLE_DEFAULT_AGENT_TURNS;
@@ -23,11 +28,16 @@ const MAX_SESSION_BYTES: u64 = 16 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024;
 const MAX_CLIENT_CHARS: usize = 80;
 const MAX_SPEAKER_CHARS: usize = 80;
+const MAX_CAMERA_CAPABILITY_BYTES: u64 = 1024;
+const MAX_CAMERA_FRAME_BYTES: usize = 512 * 1024;
+const CAMERA_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+const CAMERA_REQUEST_STATE_MAX: usize = 64;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PRESENCE_ID: AtomicU64 = AtomicU64::new(1);
+static CAMERA_REQUESTS: OnceLock<Mutex<HashMap<(String, String), std::time::Instant>>> = OnceLock::new();
 
 enum PresenceCommand {
     SetClientName(String),
@@ -36,6 +46,7 @@ enum PresenceCommand {
 
 /// Keeps one self-reported MCP process visible while its stdio connection is alive.
 pub struct PresenceReporter {
+    connection_id: String,
     sender: Sender<PresenceCommand>,
     worker: Option<JoinHandle<()>>,
 }
@@ -50,12 +61,20 @@ impl PresenceReporter {
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("opendive-mcp-presence".to_owned())
-            .spawn(move || presence_loop(root, connection_id, client_name, interval, receiver))
+            .spawn({
+                let worker_connection_id = connection_id.clone();
+                move || presence_loop(root, worker_connection_id, client_name, interval, receiver)
+            })
             .ok()?;
         Some(Self {
+            connection_id,
             sender,
             worker: Some(worker),
         })
+    }
+
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
     }
 
     pub fn set_client_name(&self, client_name: String) {
@@ -168,6 +187,7 @@ fn status_at(root: &Path) -> Result<Value, String> {
             }))
         })
         .collect::<Vec<_>>();
+    let camera_sharing_enabled = camera_capability_matches(root, &session.id);
     Ok(json!({
         "active": true,
         "version": session.version,
@@ -178,10 +198,123 @@ fn status_at(root: &Path) -> Result<Value, String> {
         "messages": messages.len(),
         "message_limit": session.max_messages,
         "max_agent_turns": session.max_agent_turns,
+        "camera_sharing_enabled": camera_sharing_enabled,
+        "camera_share_scope": if camera_sharing_enabled { "local host only; remote Fleet camera delivery is unavailable" } else { "off" },
         "connected_mcp_clients_local": connected_mcp_clients_local,
         "connected_mcp_clients_remote": connected_mcp_clients_remote,
         "participants_observed": participants_observed,
     }))
+}
+
+/// Returns one current still only to the active local MCP caller after room camera consent.
+pub fn camera_frame(session_id: &str, client_name: &str, connection_id: &str) -> Result<Value, String> {
+    camera_frame_at(&root(), session_id, client_name, connection_id)
+}
+
+fn camera_frame_at(root: &Path, session_id: &str, client_name: &str, connection_id: &str) -> Result<Value, String> {
+    let session = require_session_at(root, session_id)?;
+    if !camera_capability_matches(root, &session.id) {
+        return Err("Listen In camera sharing is off. The user must explicitly start a room with camera sharing enabled.".to_owned());
+    }
+    let store = opendive_roundtable_store::RoomStore::new(root);
+    if !store.has_connected_client(&session.id, connection_id, client_name)? {
+        return Err("This MCP client is not a currently connected local Listen In participant.".to_owned());
+    }
+    check_camera_request_rate(&session.id, connection_id)?;
+    let path = root.join("camera-capability.json");
+    let metadata = fs::metadata(&path).map_err(|_| "The local camera preview is not available.".to_owned())?;
+    if metadata.len() > MAX_CAMERA_CAPABILITY_BYTES {
+        return Err("The local camera room capability exceeds its size limit.".to_owned());
+    }
+    let bytes = fs::read(&path).map_err(|_| "The local camera preview is not available.".to_owned())?;
+    let capability: Value = serde_json::from_slice(&bytes).map_err(|_| "The local camera room capability is invalid.".to_owned())?;
+    let capability_session_id = capability.get("session_id").and_then(Value::as_str);
+    let port = capability
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok());
+    let token = capability.get("token").and_then(Value::as_str);
+    if capability.as_object().is_none_or(|object| object.len() != 3)
+        || capability_session_id != Some(session.id.as_str())
+        || port.is_none_or(|port| port == 0)
+        || token.is_none_or(|token| token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("The local camera room capability is invalid or expired.".to_owned());
+    }
+    let address = SocketAddr::from(([127, 0, 0, 1], port.expect("validated camera port")));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))
+        .map_err(|_| "The local camera preview is not responding.".to_owned())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| "The local camera preview is not responding.".to_owned())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| "The local camera preview is not responding.".to_owned())?;
+    let request = serde_json::to_vec(&serde_json::json!({ "session_id": session.id, "token": token.expect("validated camera token") }))
+        .map_err(|_| "The local camera request could not be created.".to_owned())?;
+    let request_length = u16::try_from(request.len()).map_err(|_| "The local camera request is too large.".to_owned())?;
+    stream
+        .write_all(&request_length.to_be_bytes())
+        .and_then(|()| stream.write_all(&request))
+        .map_err(|_| "The local camera preview is not responding.".to_owned())?;
+    let mut length = [0u8; 4];
+    stream
+        .read_exact(&mut length)
+        .map_err(|_| "The local camera preview did not return a still.".to_owned())?;
+    let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+    if length < 4 || length > MAX_CAMERA_FRAME_BYTES {
+        return Err("The local camera preview did not return a valid still.".to_owned());
+    }
+    let mut jpeg = vec![0u8; length];
+    stream
+        .read_exact(&mut jpeg)
+        .map_err(|_| "The local camera still could not be read.".to_owned())?;
+    if !jpeg.starts_with(&[0xff, 0xd8]) || !jpeg.ends_with(&[0xff, 0xd9]) {
+        return Err("The local camera preview returned an invalid image.".to_owned());
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    Ok(serde_json::json!({
+        "content": [
+            { "type": "text", "text": "One current camera still from this computer's explicitly shared Listen In room." },
+            { "type": "image", "data": data, "mimeType": "image/jpeg" },
+        ],
+        "structuredContent": { "session_id": session.id, "frame": "latest still", "scope": "local MCP caller" },
+        "isError": false,
+    }))
+}
+
+fn check_camera_request_rate(session_id: &str, connection_id: &str) -> Result<(), String> {
+    let requests = CAMERA_REQUESTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+    requests.retain(|_, at| at.elapsed() <= Duration::from_secs(30));
+    let key = (session_id.to_owned(), connection_id.to_owned());
+    if requests.get(&key).is_some_and(|last| last.elapsed() < CAMERA_REQUEST_INTERVAL) {
+        return Err("Wait one second before requesting another Listen In camera still.".to_owned());
+    }
+    if !requests.contains_key(&key) && requests.len() >= CAMERA_REQUEST_STATE_MAX {
+        return Err("The local camera request limit is full. Try again after an active room ends.".to_owned());
+    }
+    requests.insert(key, std::time::Instant::now());
+    Ok(())
+}
+
+fn camera_capability_matches(root: &Path, session_id: &str) -> bool {
+    let path = root.join("camera-capability.json");
+    let Ok(metadata) = fs::metadata(&path) else { return false };
+    if metadata.len() > MAX_CAMERA_CAPABILITY_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else { return false };
+    let Ok(capability) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(object) = capability.as_object() else { return false };
+    let port = capability.get("port").and_then(Value::as_u64);
+    let token = capability.get("token").and_then(Value::as_str);
+    object.len() == 3
+        && capability.get("session_id").and_then(Value::as_str) == Some(session_id)
+        && port.is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
+        && token.is_some_and(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 pub fn read(session_id: &str, limit: usize, after_message_id: Option<&str>, wait_ms: u64) -> Result<Value, String> {
@@ -486,6 +619,8 @@ mod tests {
         post_at(&root, &session.id, "Codex", None, "A public answer.").unwrap();
 
         let status = status_at(&root).unwrap();
+        assert_eq!(status["camera_sharing_enabled"], false);
+        assert_eq!(status["camera_share_scope"], "off");
         assert_eq!(status["connected_mcp_clients_local"][0]["mcp_client_name"], "Muse Code");
         assert_eq!(status["connected_mcp_clients_local"][0]["identity_source"], "self-reported");
         assert_eq!(status["connected_mcp_clients_remote"][0]["node"], "rjs-air");
@@ -493,6 +628,90 @@ mod tests {
         assert_eq!(status["connected_mcp_clients_remote"][0]["mcp_client_name"], "Claude Code");
         assert_eq!(status["participants_observed"][0]["mcp_client_name"], "Codex");
         assert_eq!(status["connected_mcp_clients_local"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn camera_still_is_returned_once_only_for_an_enabled_local_room() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = test_root();
+        let session = write_session(&root, 2, now_ms() + 60_000);
+        let store = opendive_roundtable_store::RoomStore::new(&root);
+        store
+            .heartbeat_presence(&session.id, "00000000000000000000000000000003", "Muse Code")
+            .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(64);
+        fs::write(
+            root.join("camera-capability.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "session_id": session.id,
+                "port": port,
+                "token": token,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            camera_frame_at(&root, &session.id, "Muse Code", "00000000000000000000000000000004")
+                .unwrap_err()
+                .contains("not a currently connected local")
+        );
+        let expected_session_id = session.id.clone();
+        let expected_token = "a".repeat(64);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request_length = [0u8; 2];
+            stream.read_exact(&mut request_length).unwrap();
+            let mut request = vec![0u8; usize::from(u16::from_be_bytes(request_length))];
+            stream.read_exact(&mut request).unwrap();
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["session_id"], expected_session_id);
+            assert_eq!(request["token"], expected_token);
+            let jpeg = [0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9];
+            stream.write_all(&(jpeg.len() as u32).to_be_bytes()).unwrap();
+            stream.write_all(&jpeg).unwrap();
+        });
+
+        let result = camera_frame_at(&root, &session.id, "Muse Code", "00000000000000000000000000000003").unwrap();
+        server.join().unwrap();
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/jpeg");
+        assert!(result["content"][1]["data"].as_str().is_some());
+        assert_eq!(result["structuredContent"]["scope"], "local MCP caller");
+        let status = status_at(&root).unwrap();
+        assert_eq!(status["camera_sharing_enabled"], true);
+        assert_eq!(
+            status["camera_share_scope"],
+            "local host only; remote Fleet camera delivery is unavailable"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_camera_requests_are_rate_limited_per_room_and_client() {
+        let session_id = unique_id();
+        let connection_id = format!("rate-{session_id}");
+        check_camera_request_rate(&session_id, &connection_id).unwrap();
+        assert!(
+            check_camera_request_rate(&session_id, &connection_id)
+                .unwrap_err()
+                .contains("Wait one second")
+        );
+    }
+
+    #[test]
+    fn camera_still_is_unavailable_when_room_camera_sharing_is_off() {
+        let root = test_root();
+        let session = write_session(&root, 2, now_ms() + 60_000);
+        assert!(
+            camera_frame_at(&root, &session.id, "Muse Code", "00000000000000000000000000000003")
+                .unwrap_err()
+                .contains("camera sharing is off")
+        );
         let _ = fs::remove_dir_all(root);
     }
 

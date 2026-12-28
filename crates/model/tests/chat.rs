@@ -80,6 +80,32 @@ fn text_conversation_uses_only_public_text_and_can_be_stopped() {
 }
 
 #[test]
+fn opted_in_listen_in_answer_sends_the_camera_still_only_with_that_request() {
+    let reply = r#"{"choices":[{"message":{"content":"I can see the user-facing setup."}}]}"#;
+    let transport = FakeTransport::answering(200, reply);
+    let mut model = ChatModel::new(config(), transport.clone());
+    let camera = common::camera_frame();
+
+    assert_eq!(
+        model
+            .answer_text_with_camera("public room rules", "Topic and public transcript", Some(&camera), &Stop::default())
+            .unwrap(),
+        "I can see the user-facing setup."
+    );
+    let request = &transport.posted()[0].body;
+    let content = request["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(content[0]["text"], "Topic and public transcript");
+    assert!(content[1]["text"].as_str().unwrap().contains("latest still"));
+    assert!(
+        content[2]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/")
+    );
+    assert!(request.to_string().find("private").is_none());
+}
+
+#[test]
 fn the_instructions_are_sent_for_the_size_of_the_picture() {
     let transport = FakeTransport::answering(200, REPLY);
 

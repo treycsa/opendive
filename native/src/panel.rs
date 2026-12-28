@@ -59,6 +59,53 @@ fn spoken_command(words: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn stop_listen_in_camera_command(words: &str) -> bool {
+    matches!(
+        spoken_command(words).as_str(),
+        "stop sharing camera with listen in"
+            | "stop sharing my camera with listen in"
+            | "stop sharing camera with the room"
+            | "stop sharing my camera with the room"
+            | "stop listen in camera sharing"
+            | "stop camera sharing in listen in"
+            | "stop room camera feed"
+    )
+}
+
+fn split_roundtable_camera_request(words: &str) -> (String, bool) {
+    let lower = words.to_ascii_lowercase();
+    for marker in [
+        "share my camera with the room",
+        "share one camera still with the room",
+        "share camera with the room",
+        "include my camera in the room",
+        "include one camera still",
+        "with my camera",
+        "using my camera",
+    ] {
+        let Some(start) = lower.find(marker) else { continue };
+        let before = words[..start].trim_end();
+        let before = if before.to_ascii_lowercase().ends_with(" and") {
+            &before[..before.len() - 4]
+        } else {
+            before
+        }
+        .trim_end();
+        let after = words[start + marker.len()..].trim_start();
+        let clean = [before, after]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .trim_end_matches(|character: char| ",.!?".contains(character))
+            .trim()
+            .to_owned();
+        return (clean, true);
+    }
+    (words.to_owned(), false)
+}
+
 fn roundtable_topic(words: &str) -> Option<(&str, Option<u8>, Option<SpeechSpeed>, bool)> {
     let mut words = words.trim().trim_end_matches(|character: char| ",.!?".contains(character)).trim();
     let mut speed = None;
@@ -490,10 +537,12 @@ pub const LEVELS: usize = 60;
 const MODEL_INVITE_CONFIRM_WINDOW: Duration = Duration::from_secs(30);
 const MODEL_INVITE_MAX_WAIT: Duration = Duration::from_secs(90);
 const MODEL_INVITE_DISCLOSURE: &str = "Starting with configured models will send the topic and public room messages to selected providers on enrolled nodes. Some providers may be remote. No microphone, camera, or screen data goes to those models. After reading this disclosure, type no to cancel. To start without configured models or invite configured models, wait until this message finishes; within 30 seconds, say or type MCP only, or say start with configured models or type yes.";
+const CAMERA_ROUNDTABLE_DISCLOSURE: &str = "This room will share its topic and public messages with configured models on enrolled nodes if you invite them; their providers may be remote. Separately, one latest camera still may accompany each configured model reply on this computer, and active MCP clients on this computer may request a still. An MCP client may send or retain an image under its own provider settings. Camera images are not written to the OpenDive room transcript, and no microphone or screen data is shared. Replies become public room messages. Once a provider or MCP client receives data, OpenDive cannot recall it. Type no to cancel. After this disclosure finishes, say or type MCP only to start without configured models, or say start with configured models or type yes to invite them.";
 
 struct PendingModelInvite {
     topic: String,
     max_agent_turns: u8,
+    include_camera: bool,
     speech_ticket: Option<u64>,
     disclosure_finished_at: Option<Instant>,
     expires_at: Instant,
@@ -999,40 +1048,67 @@ impl Panel {
     }
 
     fn start_listen_in(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
+        self.start_listen_in_with_camera(topic, max_agent_turns, include_configured_models, false);
+    }
+
+    fn start_listen_in_with_camera(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool, include_camera: bool) {
         if self.listen_in_active {
             return;
         }
-        if include_configured_models {
+        if include_camera
+            && !self
+                .camera
+                .as_ref()
+                .is_some_and(|camera| camera.active() && !camera.stop_requested() && camera.latest().is_some())
+        {
+            self.desktop
+                .speak("Start a live camera preview before sharing a camera still with Listen In.");
+            self.entries.push(Entry::Note {
+                text: "Listen In camera sharing needs an active camera preview.".into(),
+                about: None,
+            });
+            return;
+        }
+        if include_configured_models || include_camera {
             let speed = self.desktop.voice_preferences().speech_speed;
             self.pending_model_invite = Some(PendingModelInvite {
                 topic: topic.trim().to_owned(),
                 max_agent_turns,
+                include_camera,
                 speech_ticket: None,
                 disclosure_finished_at: None,
                 expires_at: Instant::now() + MODEL_INVITE_MAX_WAIT,
             });
-            let speech_ticket = self.desktop.speak_confirmable(MODEL_INVITE_DISCLOSURE, speed);
+            let disclosure = if include_camera {
+                CAMERA_ROUNDTABLE_DISCLOSURE
+            } else {
+                MODEL_INVITE_DISCLOSURE
+            };
+            let speech_ticket = self.desktop.speak_confirmable(disclosure, speed);
             if let Some(pending) = self.pending_model_invite.as_mut() {
                 pending.speech_ticket = speech_ticket;
             }
             self.entries.push(Entry::Note {
                 text: format!(
-                    "{} Waiting for confirmation before inviting configured models · {}",
-                    MODEL_INVITE_DISCLOSURE,
+                    "{} Waiting for confirmation before starting the room · {}",
+                    disclosure,
                     topic.trim()
                 ),
                 about: None,
             });
             return;
         }
-        self.start_listen_in_now(topic, max_agent_turns, false);
+        self.start_listen_in_now(topic, max_agent_turns, false, false);
     }
 
-    fn start_listen_in_now(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool) {
+    fn start_listen_in_now(&mut self, topic: &str, max_agent_turns: u8, include_configured_models: bool, include_camera: bool) {
         if self.listen_in_active {
             return;
         }
-        if let Err(problem) = self.desktop.start_roundtable(topic, max_agent_turns, include_configured_models) {
+        if let Err(problem) = self
+            .desktop
+            .start_roundtable(topic, max_agent_turns, include_configured_models, include_camera)
+        {
             self.entries.push(Entry::Note {
                 text: problem,
                 about: None,
@@ -1043,10 +1119,24 @@ impl Panel {
         self.listen_in_muted = false;
         self.listen_in_roster = None;
         let speed = self.desktop.voice_preferences().speech_speed;
-        let model_notice = if include_configured_models {
+        let model_notice = if include_camera && include_configured_models {
+            " The latest camera still may be sent with configured model replies on this computer, and active local MCP clients can request a still. Providers may be remote. Camera images are not stored in the room transcript."
+        } else if include_camera {
+            " Active local MCP room clients may request the latest camera still, and their providers or settings may forward or retain it. It is not stored in the OpenDive room transcript."
+        } else if include_configured_models {
             " Configured models on enrolled nodes may send the topic and public room text to their selected providers, which may be remote. No screen, microphone, or camera is sent to those models."
         } else {
             " Microphone audio and camera frames stay local."
+        };
+        let model_suffix = if include_configured_models {
+            " · configured models invited; providers may be remote"
+        } else {
+            ""
+        };
+        let camera_suffix = if include_camera {
+            " · Listen In camera sharing enabled"
+        } else {
+            ""
         };
         self.desktop.speak_at_speed(
             &format!("Listen-in is on. Each participant can post up to {max_agent_turns} replies. Agent messages are shared with enrolled same-version OpenDive nodes and spoken at your selected speed.{model_notice} Press M to mute, or say stop listen-in."),
@@ -1054,13 +1144,8 @@ impl Panel {
         );
         self.entries.push(Entry::Note {
             text: format!(
-                "Listen-in on · {} · {max_agent_turns} replies per participant{}",
+                "Listen-in on · {} · {max_agent_turns} replies per participant{model_suffix}{camera_suffix}",
                 topic.trim(),
-                if include_configured_models {
-                    " · configured models invited; providers may be remote"
-                } else {
-                    ""
-                }
             ),
             about: None,
         });
@@ -1078,12 +1163,17 @@ impl Panel {
             });
             return true;
         }
-        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+        if stop_listen_in_camera_command(words) {
+            self.stop_listen_in_camera_sharing();
+            return true;
+        }
+        let (camera_free_words, include_camera) = split_roundtable_camera_request(words);
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(&camera_free_words) {
             if let Some(max_agent_turns) = max_agent_turns {
                 if let Some(speed) = speed {
                     self.set_speech_speed(speed);
                 }
-                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+                self.start_listen_in_with_camera(topic, max_agent_turns, include_configured_models, include_camera);
             } else {
                 self.desktop.speak("Choose between one and six agent replies per participant.");
             }
@@ -1235,6 +1325,9 @@ impl Panel {
                     self.pending_camera = None;
                 }
                 if was_active {
+                    if self.listen_in_active {
+                        let _ = self.desktop.stop_roundtable_camera_sharing();
+                    }
                     self.camera = None;
                     self.entries.push(Entry::Note {
                         text: match state {
@@ -1629,9 +1722,10 @@ impl Panel {
 
     fn resolve_pending_model_invite(&mut self, response: &str, spoken: bool) -> Option<bool> {
         let pending = self.pending_model_invite.as_ref()?;
-        let (topic, max_agent_turns, speech_ticket, known_finished_at, hard_expires_at) = (
+        let (topic, max_agent_turns, include_camera, speech_ticket, known_finished_at, hard_expires_at) = (
             pending.topic.clone(),
             pending.max_agent_turns,
+            pending.include_camera,
             pending.speech_ticket,
             pending.disclosure_finished_at,
             pending.expires_at,
@@ -1664,7 +1758,7 @@ impl Panel {
                 return if spoken { Some(true) } else { Some(false) };
             }
             self.pending_model_invite = None;
-            self.start_listen_in_now(&topic, max_agent_turns, true);
+            self.start_listen_in_now(&topic, max_agent_turns, true, include_camera);
             Some(true)
         } else if matches!(
             command.as_str(),
@@ -1674,7 +1768,7 @@ impl Panel {
                 return if spoken { Some(true) } else { Some(false) };
             }
             self.pending_model_invite = None;
-            self.start_listen_in_now(&topic, max_agent_turns, false);
+            self.start_listen_in_now(&topic, max_agent_turns, false, include_camera);
             Some(true)
         } else if is_no(response) || matches!(command.as_str(), "cancel" | "cancel listen in" | "stop") {
             self.pending_model_invite = None;
@@ -1735,12 +1829,17 @@ impl Panel {
             });
             return;
         }
-        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(words) {
+        if stop_listen_in_camera_command(words) {
+            self.stop_listen_in_camera_sharing();
+            return;
+        }
+        let (camera_free_words, include_camera) = split_roundtable_camera_request(words);
+        if let Some((topic, max_agent_turns, speed, include_configured_models)) = roundtable_topic(&camera_free_words) {
             if let Some(max_agent_turns) = max_agent_turns {
                 if let Some(speed) = speed {
                     self.set_speech_speed(speed);
                 }
-                self.start_listen_in(topic, max_agent_turns, include_configured_models);
+                self.start_listen_in_with_camera(topic, max_agent_turns, include_configured_models, include_camera);
             } else {
                 self.desktop.speak("Choose between one and six agent replies per participant.");
             }
@@ -2067,6 +2166,32 @@ impl Panel {
         self.camera.as_ref().is_some_and(crate::fleet::CameraSession::model_share_enabled)
     }
 
+    pub fn listen_in_camera_sharing_enabled(&self) -> bool {
+        self.camera
+            .as_ref()
+            .is_some_and(crate::fleet::CameraSession::roundtable_shared_with_any_room)
+    }
+
+    pub fn stop_listen_in_camera_sharing(&mut self) {
+        match self.desktop.stop_roundtable_camera_sharing() {
+            Ok(()) => {
+                let text = "Listen In camera sharing stopped. The camera preview stays on.";
+                self.entries.push(Entry::Note {
+                    text: text.to_owned(),
+                    about: None,
+                });
+                self.desktop.speak(text);
+            }
+            Err(problem) => {
+                self.entries.push(Entry::Note {
+                    text: problem.clone(),
+                    about: None,
+                });
+                self.desktop.speak(&problem);
+            }
+        }
+    }
+
     pub fn set_camera_model_sharing(&mut self, enabled: bool) {
         let Some(session) = &self.camera else {
             self.desktop.speak("Start a camera preview before changing camera model sharing.");
@@ -2078,7 +2203,7 @@ impl Panel {
             return;
         }
         let text = if enabled {
-            "Camera context is on for computer-action model requests on this node. One latest still may be sent with each request, and the selected provider may be remote. Listen In participants and MCP clients do not receive camera frames. Say stop sharing camera with the model to turn this off."
+            "Camera context is on for computer-action model requests on this node. One latest still may be sent with each request, and the selected provider may be remote. Listen In camera sharing is separate and stays off unless enabled for that room. Say stop sharing camera with the model to turn this off."
         } else {
             "Camera context is off for computer-action model requests. The local preview stays on."
         };
@@ -2175,6 +2300,9 @@ impl Panel {
     }
 
     pub fn stop_camera(&mut self) {
+        if self.listen_in_active {
+            let _ = self.desktop.stop_roundtable_camera_sharing();
+        }
         if let Some(session) = &self.camera {
             session.request_stop();
         }
@@ -2820,6 +2948,7 @@ mod listen_in_command_tests {
 
     use super::{
         Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, camera_model_sharing_command, listen_in_command, roundtable_topic,
+        split_roundtable_camera_request, stop_listen_in_camera_command,
     };
     use crate::fakes::FakeDesktop;
 
@@ -2855,6 +2984,58 @@ mod listen_in_command_tests {
             assert_eq!(camera_model_sharing_command(phrase), Some(false), "not recognized: {phrase}");
         }
         assert_eq!(camera_model_sharing_command("share camera with the roundtable"), None);
+    }
+
+    #[test]
+    fn listen_in_camera_share_phrase_stays_out_of_the_discussion_topic() {
+        assert_eq!(
+            split_roundtable_camera_request("Have all agents discuss OpenDive parity with my camera for six rounds at 2x speed"),
+            (
+                "Have all agents discuss OpenDive parity for six rounds at 2x speed".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            split_roundtable_camera_request("Start a live conversation between all AIs about OpenDive parity"),
+            ("Start a live conversation between all AIs about OpenDive parity".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn listen_in_camera_sharing_has_typed_and_hands_free_stop_phrases() {
+        for phrase in [
+            "stop sharing camera with Listen In",
+            "stop sharing my camera with the room",
+            "stop Listen In camera sharing",
+            "stop room camera feed",
+        ] {
+            assert!(stop_listen_in_camera_command(phrase), "not recognized: {phrase}");
+        }
+        assert!(!stop_listen_in_camera_command("start Listen In with my camera"));
+
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+        panel.listen_in_active = true;
+        panel.hear_audio(true, "stop sharing camera with the room", None);
+        assert_eq!(desktop.roundtable_camera_stops.get(), 1);
+
+        assert!(panel.handle_listen_in_command("stop room camera feed"));
+        assert_eq!(desktop.roundtable_camera_stops.get(), 2);
+    }
+
+    #[test]
+    fn listen_in_camera_sharing_requires_a_live_preview_before_disclosure() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+
+        panel.start_listen_in_with_camera("OpenDive parity", 2, true, true);
+
+        assert!(desktop.roundtables.borrow().is_empty());
+        assert!(panel.pending_model_invite.is_none());
+        assert!(panel.entries.iter().any(|entry| matches!(
+            entry,
+            super::Entry::Note { text, .. } if text.contains("needs an active camera preview")
+        )));
     }
 
     #[test]
@@ -2969,7 +3150,10 @@ mod listen_in_command_tests {
         panel.type_line("yes");
         panel.submit();
         assert!(panel.listen_in_active());
-        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 3, true)]);
+        assert_eq!(
+            desktop.roundtables.borrow().as_slice(),
+            &[("OpenDive parity".to_owned(), 3, true, false)]
+        );
     }
 
     #[test]
@@ -2990,7 +3174,10 @@ mod listen_in_command_tests {
         panel.submit();
 
         assert!(panel.listen_in_active());
-        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 6, true)]);
+        assert_eq!(
+            desktop.roundtables.borrow().as_slice(),
+            &[("OpenDive parity".to_owned(), 6, true, false)]
+        );
         assert!(desktop.sent("send ").is_empty());
     }
     #[test]
@@ -3042,7 +3229,10 @@ mod listen_in_command_tests {
         assert!(desktop.roundtables.borrow().is_empty());
         desktop.disclosure_finished.set(true);
         panel.hear(true, "MCP only");
-        assert_eq!(desktop.roundtables.borrow().as_slice(), &[("OpenDive parity".to_owned(), 2, false)]);
+        assert_eq!(
+            desktop.roundtables.borrow().as_slice(),
+            &[("OpenDive parity".to_owned(), 2, false, false)]
+        );
 
         let desktop = Rc::new(FakeDesktop::default());
         let mut panel = Panel::new(desktop.clone(), false);

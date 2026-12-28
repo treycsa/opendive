@@ -182,15 +182,39 @@ impl<T: Transport> Model for ChatModel<T> {
 
 impl<T: Transport + Send> TextModel for ChatModel<T> {
     fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        self.answer_text_with_camera(system, prompt, None, stop)
+    }
+
+    fn answer_text_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
         if stop.asked() {
             return Err(ModelError::Stopped);
         }
+        let user_content = match camera {
+            Some(camera) => json!([
+                { "type": "text", "text": prompt },
+                { "type": "text", "text": "The next image is the latest still from the user's camera, shared for this Listen In room." },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": camera_url(camera, self.config.vision_mode.frame_width())?,
+                        "detail": self.config.vision_mode.detail()
+                    }
+                }
+            ]),
+            None => json!(prompt),
+        };
         let request = json!({
             "model": self.config.model,
             "stream": true,
             "messages": [
                 { "role": "system", "content": system },
-                { "role": "user", "content": prompt },
+                { "role": "user", "content": user_content },
             ],
         });
         let bytes = request.to_string();

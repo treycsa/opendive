@@ -8,6 +8,7 @@
 //! them with no window and no waiting. [`fakes`] stands in for the computer.
 
 pub mod agentbus;
+mod camera_bridge;
 pub mod cctv;
 pub mod fleet;
 pub mod chrome_companion;

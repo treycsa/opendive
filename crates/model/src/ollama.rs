@@ -4,7 +4,7 @@
 //! model be told not to think first, and be given room for everything it is sent.
 
 use opendive_core::prompt::{instructions, question};
-use opendive_core::{Ask, Model, ModelError, Scale, Stop, TextModel};
+use opendive_core::{Ask, CameraFrame, Model, ModelError, Scale, Stop, TextModel};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -272,9 +272,27 @@ impl<T: Transport> Model for OllamaModel<T> {
 
 impl<T: Transport + Send> TextModel for OllamaModel<T> {
     fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
+        self.answer_text_with_camera(system, prompt, None, stop)
+    }
+
+    fn answer_text_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
         if stop.asked() {
             return Err(ModelError::Stopped);
         }
+        let user_message = match camera {
+            Some(camera) => {
+                let content =
+                    format!("{prompt}\n\nThe next image is the latest still from the user's camera, shared for this Listen In room.");
+                json!({ "role": "user", "content": content, "images": [camera_picture(camera, self.frame_width())?] })
+            }
+            None => json!({ "role": "user", "content": prompt }),
+        };
         let body = json!({
             "model": self.model,
             "stream": true,
@@ -283,7 +301,7 @@ impl<T: Transport + Send> TextModel for OllamaModel<T> {
             "options": { "num_ctx": ROOM, "num_predict": 256 },
             "messages": [
                 { "role": "system", "content": system },
-                { "role": "user", "content": prompt },
+                user_message,
             ],
         })
         .to_string();

@@ -135,6 +135,23 @@ pub trait Model {
 /// and public transcript. `stop` is shared with the room lifecycle and cancels an in-flight answer.
 pub trait TextModel: Send {
     fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError>;
+
+    /// Answers a public room turn with the latest camera still when the user enabled room sharing.
+    /// Text-only implementations fail closed rather than silently ignoring an explicitly shared image.
+    fn answer_text_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
+        if camera.is_some() {
+            return Err(ModelError::Unreadable(
+                "This Listen In model cannot receive camera images.".to_owned(),
+            ));
+        }
+        self.answer_text(system, prompt, stop)
+    }
 }
 
 /// Lets an agent be given whichever model was chosen while the app runs.
@@ -182,5 +199,15 @@ impl<M: Model + ?Sized> Model for Box<M> {
 impl<M: TextModel + ?Sized> TextModel for Box<M> {
     fn answer_text(&mut self, system: &str, prompt: &str, stop: &Stop) -> Result<String, ModelError> {
         (**self).answer_text(system, prompt, stop)
+    }
+
+    fn answer_text_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+    ) -> Result<String, ModelError> {
+        (**self).answer_text_with_camera(system, prompt, camera, stop)
     }
 }

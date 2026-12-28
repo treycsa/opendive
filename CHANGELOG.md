@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.47 - 2026-12-28
+
+- Add separate per-room camera consent for Listen In. Configured local models may receive one latest still per public reply, and active MCP clients on the same computer may request one still through a loopback capability; remote Fleet camera delivery and CCTV-frame access remain unavailable.
+- Add visible and hands-free stop controls for Listen In camera sharing, and report its local-only scope through MCP room status.
+
 ## 0.1.46 - 2026-12-28
 
 - Add an explicit camera-to-action-model opt-in with hands-free and visible on/off controls; send one latest still per model request and keep Listen In, MCP, and CCTV feeds separate.
