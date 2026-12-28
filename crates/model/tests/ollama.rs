@@ -281,7 +281,8 @@ fn warming_a_local_model_sends_no_prompt_or_picture_and_keeps_it_loaded() {
     assert_eq!(posted.key, None);
     assert_eq!(posted.body["model"], "sees:4b");
     assert_eq!(posted.body["keep_alive"], "10m");
-    assert_eq!(posted.body.as_object().unwrap().len(), 2, "{:#}", posted.body);
+    assert_eq!(posted.body["options"]["num_ctx"], 16_384);
+    assert_eq!(posted.body.as_object().unwrap().len(), 3, "{:#}", posted.body);
 }
 
 #[test]
