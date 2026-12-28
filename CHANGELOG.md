@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.50 - 2026-12-28
+
+- Use CUDA on Windows and Metal on macOS for local Whisper speech recognition, with automatic CPU fallback when an accelerator is unavailable.
+
 ## 0.1.49 - 2026-12-28
 
 - Let users list and assign Listen In voices to exact participant identities by typed or hands-free command; apply changes to queued and future speech on the local computer.

@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let started = Instant::now();
     let mut whisper = Whisper::open(model, &[])?;
-    println!("opened in {} ms", started.elapsed().as_millis());
+    println!("opened in {} ms on {}", started.elapsed().as_millis(), whisper.backend());
     for file in files {
         let bytes = std::fs::read(file)?;
         let rate = bytes.get(24..28).ok_or("That is not a WAV file.")?;

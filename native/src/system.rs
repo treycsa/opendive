@@ -155,7 +155,11 @@ fn local_writer(path: PathBuf, languages: Vec<String>, language: Option<String>)
             return None;
         }
     };
-    log::write(&format!("local Whisper loaded in {} ms", started.elapsed().as_millis()));
+    log::write(&format!(
+        "local Whisper loaded in {} ms on {}",
+        started.elapsed().as_millis(),
+        whisper.backend()
+    ));
     Some(Box::new(move |sound, purpose| {
         let started = Instant::now();
         let stop_only = purpose == SpeechPurpose::LocalStopOnly;
