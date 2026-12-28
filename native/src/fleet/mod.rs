@@ -696,7 +696,33 @@ fn start_listen_in_on(
     }
     let Ok(report) = read::<Report>(&mut status_stream) else { return };
     drop(status_stream);
-    if report.version != VERSION || !report.capabilities.contains(&Capability::ListenInRoom) {
+    if report.version != VERSION {
+        let node_name = node
+            .name
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(80)
+            .collect::<String>();
+        let reported_version = report
+            .version
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+'))
+            .take(32)
+            .collect::<String>();
+        crate::log::write(&format!(
+            "Listen In skipped enrolled node {node_name}: OpenDive {reported_version} is running, but the room owner requires {VERSION}."
+        ));
+        return;
+    }
+    if !report.capabilities.contains(&Capability::ListenInRoom) {
+        crate::log::write(&format!(
+            "Listen In skipped enrolled node {}: it does not advertise Listen In room support.",
+            node.name
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(80)
+                .collect::<String>()
+        ));
         return;
     }
     let supports_roster = supports_remote_roster(fleet, node);
