@@ -152,6 +152,26 @@ pub trait TextModel: Send {
         }
         self.answer_text(system, prompt, stop)
     }
+
+    /// Streams newly generated public reply text while answering a room turn.
+    ///
+    /// Existing implementations remain compatible: by default their completed answer is emitted
+    /// once after success. A streaming implementation may emit text before a later cancellation or
+    /// error, so callers must only persist the returned answer after this method succeeds.
+    fn answer_text_stream_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, ModelError> {
+        let answer = self.answer_text_with_camera(system, prompt, camera, stop)?;
+        if !answer.is_empty() {
+            on_delta(&answer);
+        }
+        Ok(answer)
+    }
 }
 
 /// Lets an agent be given whichever model was chosen while the app runs.
@@ -209,5 +229,16 @@ impl<M: TextModel + ?Sized> TextModel for Box<M> {
         stop: &Stop,
     ) -> Result<String, ModelError> {
         (**self).answer_text_with_camera(system, prompt, camera, stop)
+    }
+
+    fn answer_text_stream_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, ModelError> {
+        (**self).answer_text_stream_with_camera(system, prompt, camera, stop, on_delta)
     }
 }

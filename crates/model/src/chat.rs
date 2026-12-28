@@ -192,6 +192,17 @@ impl<T: Transport + Send> TextModel for ChatModel<T> {
         camera: Option<&CameraFrame>,
         stop: &Stop,
     ) -> Result<String, ModelError> {
+        self.answer_text_stream_with_camera(system, prompt, camera, stop, &mut |_| {})
+    }
+
+    fn answer_text_stream_with_camera(
+        &mut self,
+        system: &str,
+        prompt: &str,
+        camera: Option<&CameraFrame>,
+        stop: &Stop,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, ModelError> {
         if stop.asked() {
             return Err(ModelError::Stopped);
         }
@@ -229,7 +240,7 @@ impl<T: Transport + Send> TextModel for ChatModel<T> {
                 bytes.as_bytes(),
                 &mut |chunk| {
                     if parse_error.is_none()
-                        && let Err(error) = stream.push(chunk, &mut |_| {})
+                        && let Err(error) = stream.push(chunk, on_delta)
                     {
                         parse_error = Some(error);
                     }
@@ -258,13 +269,13 @@ impl<T: Transport + Send> TextModel for ChatModel<T> {
                 (self.on_spent)(spent);
             }
             let reply = reply_text(&body).ok_or_else(|| answer.unreadable())?;
-            return if reply.trim().is_empty() {
-                Err(ModelError::Blank)
-            } else {
-                Ok(reply)
-            };
+            if reply.trim().is_empty() {
+                return Err(ModelError::Blank);
+            }
+            on_delta(&reply);
+            return Ok(reply);
         }
-        stream.finish(&mut |_| {})?;
+        stream.finish(on_delta)?;
         if let Some(body) = stream.usage.as_ref()
             && let Some(spent) = Spent::on(body, self.config.provider)
         {
