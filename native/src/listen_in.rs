@@ -63,6 +63,32 @@ impl Default for ListenInSpeechQueue {
 }
 
 impl ListenInSpeechQueue {
+    /// Assign one of the supported voices to this speaker for this OpenDive app session.
+    pub fn set_voice_slot(&self, identity: &str, voice_slot: u8) -> Result<(), &'static str> {
+        let identity = bounded(identity, MAX_IDENTITY_CHARS);
+        if identity.is_empty() {
+            return Err("A participant name is required.");
+        }
+        if voice_slot >= SPEAKER_VOICE_COUNT {
+            return Err("That Listen In voice is unavailable.");
+        }
+
+        let mut state = locked(&self.inner.state);
+        if state.closed {
+            return Err("Listen In speech is closed.");
+        }
+        if !state.speaker_voice_slots.contains_key(&identity) && state.speaker_voice_slots.len() == MAX_SPEAKERS {
+            return Err("The app session already has the maximum number of assigned participant voices.");
+        }
+        state.speaker_voice_slots.insert(identity.clone(), voice_slot);
+        for request in &mut state.pending {
+            if request.identity == identity {
+                request.voice_slot = voice_slot;
+            }
+        }
+        Ok(())
+    }
+
     /// Keep the newest pending progress update from each source, so speech does not trail behind
     /// the desktop when many status changes arrive quickly. A newer update also invalidates stale
     /// progress the worker already dequeued but has not started playing.
@@ -272,8 +298,12 @@ fn speaker_voice_slot(state: &mut State, identity: &str) -> u8 {
     if state.speaker_voice_slots.len() == MAX_SPEAKERS {
         return stable_overflow_voice_slot(identity);
     }
-    let slot = state.next_speaker_voice_slot % SPEAKER_VOICE_COUNT;
-    state.next_speaker_voice_slot = state.next_speaker_voice_slot.wrapping_add(1);
+    let start = state.next_speaker_voice_slot % SPEAKER_VOICE_COUNT;
+    let slot = (0..SPEAKER_VOICE_COUNT)
+        .map(|offset| (start + offset) % SPEAKER_VOICE_COUNT)
+        .find(|candidate| !state.speaker_voice_slots.values().any(|assigned| *assigned == *candidate))
+        .unwrap_or(start);
+    state.next_speaker_voice_slot = (slot + 1) % SPEAKER_VOICE_COUNT;
     state.speaker_voice_slots.insert(identity.to_owned(), slot);
     slot
 }
@@ -444,6 +474,39 @@ mod tests {
         assert_eq!(second.voice_slot, 1);
         assert_eq!(third.voice_slot, 2);
         assert_eq!(fourth.voice_slot, first.voice_slot);
+    }
+
+    #[test]
+    fn user_voice_assignment_changes_queued_and_future_messages_for_one_identity() {
+        let queue = ListenInSpeechQueue::default();
+        assert!(queue.message("1", "Muse", "already queued", SpeechSpeed::Normal));
+
+        queue.set_voice_slot("Muse", 4).unwrap();
+        assert_eq!(queue.next().unwrap().voice_slot, 4);
+
+        assert!(queue.message("2", "Muse", "later reply", SpeechSpeed::Normal));
+        assert_eq!(queue.next().unwrap().voice_slot, 4);
+        assert!(queue.message("3", "Claude Code", "other reply", SpeechSpeed::Normal));
+        assert_eq!(queue.next().unwrap().voice_slot, 1);
+    }
+
+    #[test]
+    fn automatic_voice_slots_skip_an_explicitly_assigned_voice() {
+        let queue = ListenInSpeechQueue::default();
+        queue.set_voice_slot("Muse", 2).unwrap();
+
+        assert!(queue.message("1", "Muse", "assigned", SpeechSpeed::Normal));
+        assert!(queue.message("2", "Claude Code", "automatic", SpeechSpeed::Normal));
+        assert_eq!(queue.next().unwrap().voice_slot, 2);
+        assert_eq!(queue.next().unwrap().voice_slot, 0);
+    }
+
+    #[test]
+    fn user_voice_assignment_rejects_empty_names_and_unknown_slots() {
+        let queue = ListenInSpeechQueue::default();
+        assert!(queue.set_voice_slot("  ", 1).is_err());
+        assert!(queue.set_voice_slot("Muse", SPEAKER_VOICE_COUNT).is_err());
+        assert!(queue.pending().is_empty());
     }
 
     #[test]

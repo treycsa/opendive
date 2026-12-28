@@ -305,6 +305,53 @@ fn speech_speed_command(words: &str) -> Option<SpeechSpeed> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ListenInVoiceCommand {
+    List,
+    Assign { identity: String, voice_slot: u8 },
+}
+
+const LISTEN_IN_VOICE_NAMES: [&str; 5] = ["Default", "Talia", "Elara", "Alicia", "Maisie"];
+
+fn listen_in_voice_command(words: &str) -> Option<ListenInVoiceCommand> {
+    let command = spoken_command(words);
+    if matches!(
+        command.as_str(),
+        "list listen in voices" | "show listen in voices" | "what voices are available for listen in"
+    ) {
+        return Some(ListenInVoiceCommand::List);
+    }
+
+    let words = words.trim();
+    let prefix_len = ["set listen in voice for ", "set listen-in voice for ", "set voice for "]
+        .into_iter()
+        .find(|prefix| words.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix)))?
+        .len();
+    let rest = words.get(prefix_len..)?;
+    let split = rest.to_ascii_lowercase().rfind(" to ")?;
+    let identity = rest[..split].trim().trim_matches(['\"', '\'']).trim();
+    if identity.is_empty() || identity.chars().any(char::is_control) {
+        return None;
+    }
+    let voice = spoken_command(&rest[split + 4..]);
+    let voice_slot = match voice.as_str() {
+        "default" | "default voice" | "configured default" | "configured default voice" => 0,
+        "talia" => 1,
+        "elara" => 2,
+        "alicia" => 3,
+        "maisie" => 4,
+        _ => return None,
+    };
+    Some(ListenInVoiceCommand::Assign {
+        identity: identity.to_owned(),
+        voice_slot,
+    })
+}
+
+fn listen_in_voice_label(voice_slot: u8) -> &'static str {
+    LISTEN_IN_VOICE_NAMES[usize::from(voice_slot).min(LISTEN_IN_VOICE_NAMES.len() - 1)]
+}
+
 fn camera_model_sharing_command(words: &str) -> Option<bool> {
     match spoken_command(words).as_str() {
         "share camera with the current model"
@@ -1153,6 +1200,10 @@ impl Panel {
 
     /// Handles typed Listen In requests before they reach the computer-control model.
     fn handle_listen_in_command(&mut self, words: &str) -> bool {
+        if let Some(command) = listen_in_voice_command(words) {
+            self.apply_listen_in_voice_command(command);
+            return true;
+        }
         if let Some(speed) = speech_speed_command(words) {
             self.set_speech_speed(speed);
             let label = speech_speed_label(speed);
@@ -1216,6 +1267,29 @@ impl Panel {
             }
             _ => false,
         }
+    }
+
+    fn apply_listen_in_voice_command(&mut self, command: ListenInVoiceCommand) {
+        let message = match command {
+            ListenInVoiceCommand::List => {
+                let voices = LISTEN_IN_VOICE_NAMES.join(", ");
+                format!(
+                    "Listen In voices on this computer: {voices}. Set one with ‘set Listen In voice for [exact participant name] to [voice]’. Assignments last for this OpenDive app session."
+                )
+            }
+            ListenInVoiceCommand::Assign { identity, voice_slot } => {
+                let voice = listen_in_voice_label(voice_slot);
+                match self.desktop.assign_listen_in_voice(&identity, voice_slot) {
+                    Ok(()) => format!("{identity} will use the {voice} voice for Listen In on this computer."),
+                    Err(problem) => problem,
+                }
+            }
+        };
+        self.desktop.speak(&message);
+        self.entries.push(Entry::Note {
+            text: message,
+            about: None,
+        });
     }
 
     fn speak_live_update(&self, identity: &str, text: &str) {
@@ -1819,6 +1893,10 @@ impl Panel {
             return;
         }
         self.desktop.stop_speaking();
+        if let Some(command) = listen_in_voice_command(words) {
+            self.apply_listen_in_voice_command(command);
+            return;
+        }
         if let Some(speed) = speech_speed_command(words) {
             self.set_speech_speed(speed);
             let label = speech_speed_label(speed);
@@ -2947,8 +3025,8 @@ mod listen_in_command_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, camera_model_sharing_command, listen_in_command, roundtable_topic,
-        split_roundtable_camera_request, stop_listen_in_camera_command,
+        ListenInVoiceCommand, Panel, Progress, ROUNDTABLE_DEFAULT_AGENT_TURNS, SpeechSpeed, camera_model_sharing_command,
+        listen_in_command, listen_in_voice_command, roundtable_topic, split_roundtable_camera_request, stop_listen_in_camera_command,
     };
     use crate::fakes::FakeDesktop;
 
@@ -2964,6 +3042,79 @@ mod listen_in_command_tests {
             assert!(listen_in_command(phrase), "not recognized: {phrase}");
         }
         assert!(!listen_in_command("stop listen in"));
+    }
+
+    #[test]
+    fn listen_in_voice_commands_list_and_assign_by_exact_participant_identity() {
+        assert_eq!(listen_in_voice_command("list Listen In voices"), Some(ListenInVoiceCommand::List));
+        assert_eq!(
+            listen_in_voice_command("set Listen In voice for \"RJ Air · Muse Code\" to Maisie"),
+            Some(ListenInVoiceCommand::Assign {
+                identity: "RJ Air · Muse Code".to_owned(),
+                voice_slot: 4,
+            })
+        );
+        assert_eq!(
+            listen_in_voice_command("set voice for Muse to configured default"),
+            Some(ListenInVoiceCommand::Assign {
+                identity: "Muse".to_owned(),
+                voice_slot: 0,
+            })
+        );
+        assert_eq!(listen_in_voice_command("set voice for Muse to Unknown"), None);
+    }
+
+    #[test]
+    fn listen_in_voice_assignments_are_acknowledged_and_sent_to_the_desktop() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+
+        assert!(panel.handle_listen_in_command("set Listen In voice for Muse to Talia"));
+        assert_eq!(*desktop.listen_in_voice_assignments.borrow(), vec![("Muse".to_owned(), 1)]);
+        assert!(
+            desktop
+                .spoken
+                .borrow()
+                .last()
+                .is_some_and(|line| line.contains("Muse will use the Talia voice"))
+        );
+
+        assert!(panel.handle_listen_in_command("show listen in voices"));
+        assert!(
+            desktop
+                .spoken
+                .borrow()
+                .last()
+                .is_some_and(|line| line.contains("Default, Talia, Elara, Alicia, Maisie"))
+        );
+    }
+
+    #[test]
+    fn hands_free_voice_commands_are_applied_and_assignment_errors_are_spoken() {
+        let desktop = Rc::new(FakeDesktop::default());
+        let mut panel = Panel::new(desktop.clone(), false);
+
+        panel.hear_audio(true, "set Listen In voice for Muse Code to Elara", None);
+        assert_eq!(*desktop.listen_in_voice_assignments.borrow(), vec![("Muse Code".to_owned(), 2)]);
+        assert!(
+            desktop
+                .spoken
+                .borrow()
+                .last()
+                .is_some_and(|line| line.contains("Muse Code will use the Elara voice"))
+        );
+
+        desktop
+            .listen_in_voice_problem
+            .replace("The app session already has the maximum number of assigned participant voices.".to_owned());
+        panel.hear_audio(true, "set Listen In voice for Muse Code to Maisie", None);
+        assert!(
+            desktop
+                .spoken
+                .borrow()
+                .last()
+                .is_some_and(|line| line.contains("maximum number of assigned participant voices"))
+        );
     }
 
     #[test]

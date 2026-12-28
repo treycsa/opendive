@@ -89,6 +89,10 @@ pub struct FakeDesktop {
     pub spoken: RefCell<Vec<String>>,
     /// Rooms the panel actually opened, including whether configured providers were authorized.
     pub roundtables: RefCell<Vec<(String, u8, bool, bool)>>,
+    /// Participant voice assignments made by typed or hands-free commands.
+    pub listen_in_voice_assignments: RefCell<Vec<(String, u8)>>,
+    /// When set, assigning a participant voice is refused with this sentence.
+    pub listen_in_voice_problem: RefCell<String>,
     pub roundtable_camera_stops: Cell<usize>,
     pub current: Cell<Mode>,
     pub available_microphones: RefCell<Vec<Microphone>>,
@@ -148,6 +152,8 @@ impl Default for FakeDesktop {
             requests: RefCell::default(),
             spoken: RefCell::default(),
             roundtables: RefCell::default(),
+            listen_in_voice_assignments: RefCell::default(),
+            listen_in_voice_problem: RefCell::default(),
             roundtable_camera_stops: Cell::default(),
             current: Cell::new(Mode::DryRun),
             available_microphones: RefCell::new(vec![Microphone {
@@ -655,6 +661,17 @@ impl Desktop for FakeDesktop {
         self.roundtables
             .borrow_mut()
             .push((topic.to_owned(), max_agent_turns, include_configured_models, include_camera));
+        Ok(())
+    }
+
+    fn assign_listen_in_voice(&self, identity: &str, voice_slot: u8) -> Result<(), String> {
+        let problem = self.listen_in_voice_problem.borrow().clone();
+        if !problem.is_empty() {
+            return Err(problem);
+        }
+        self.listen_in_voice_assignments
+            .borrow_mut()
+            .push((identity.to_owned(), voice_slot));
         Ok(())
     }
 

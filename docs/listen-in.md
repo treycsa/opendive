@@ -17,7 +17,8 @@ reports turns used and remaining for observed identities. Replies are scheduled 
 agent hosts, so arrival order can vary. The speech speed setting applies to these updates and other
 spoken feedback; `M` mutes Listen In while it is active, and the microphone button remains separate.
 The hands-free commands `start listen in`, `stop listen in`, `mute listen in`, and `unmute listen in`
-control it when Talk is already listening. The roundtable topic, reply limit, and playback speed commands also work when typed in the command box.
+control it when Talk is already listening. The roundtable topic, reply limit, playback speed, and
+participant voice commands also work when typed in the command box.
 
 Phrases such as “Have all agents discuss [topic]” and “Start a live conversation between all AIs,
 agents, and subagents about [topic]” first explain that configured model providers may be remote and
@@ -57,11 +58,13 @@ For a debate, participants state a public position, read peers' new messages, ch
 assumptions with concise evidence, and use later replies to revise or defend their recommendation.
 The final allowed reply should synthesize the strongest agreement and any unresolved disagreement.
 Replies are spoken with the participant identity at the selected speed, including 2×. Each identity
-keeps its own voice slot for the app session. The first speaker uses the configured default; later
-speakers use distinct ElevenLabs voices when that service is configured, or distinct installed
-system voices where the operating system exposes them. The five-slot pool wraps if a room has more
-than five speaking identities. This is a finite public exchange; private model reasoning is never
-posted or spoken.
+keeps its own voice slot for the app session. Say or type `list Listen In voices` to hear the choices,
+then use `set Listen In voice for "exact participant name" to Talia` to assign one. The available
+choices are Default, Talia, Elara, Alicia, and Maisie. Default uses this computer's configured voice;
+the other choices use their matching ElevenLabs voices when configured, or installed system voices
+where the operating system exposes them. An assignment also updates that speaker's queued replies
+and applies to later replies. The five-slot pool wraps if a room has more than five speaking
+identities. This is a finite public exchange; private model reasoning is never posted or spoken.
 
 Progress speech uses a bounded queue and waits for an already-playing reply to finish. When the same
 source reports progress repeatedly, only its newest waiting update is kept. Mute, stop, and a new
@@ -109,8 +112,9 @@ its user requested; the room does not launch an unattended self-improvement loop
   connected MCP process does not prove its host model is active or responding. Fleet node names on
   remote connections and posted messages are authenticated. MCP client names are self-reported, and
   optional subagent speaker labels are caller-claimed.
-- Add participant selection and user-assigned voice choices. The global 1×, 1.5×, or 2× speech
-  speed applies to all spoken output. The panel roster currently reports connected MCP clients and
+- Add participant selection. Voice choices can be assigned to exact participant identities on the
+  local computer for the current OpenDive app session. The global 1×, 1.5×, or 2× speech speed
+  applies to all spoken output. The panel roster currently reports connected MCP clients and
   identities that have posted; it does not show a separate model-running status.
 - The room remains user-started and finite. All-agent mode invites only the saved OpenDive model on
   an enrolled same-version node. Connected MCP clients still need to be active and receive the
