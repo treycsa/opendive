@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use opendive_core::roundtable::ROUNDTABLE_DEFAULT_AGENT_TURNS;
 use opendive_core::roundtable::{
-    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_TTL_MS, ROUNDTABLE_VERSION,
-    RoundtableMessage, RoundtableSession,
+    ROUNDTABLE_MAX_AGENT_TURNS, ROUNDTABLE_MAX_MESSAGES, ROUNDTABLE_MAX_STREAMS, ROUNDTABLE_MAX_TEXT_CHARS, ROUNDTABLE_TTL_MS,
+    ROUNDTABLE_VERSION, RoundtableMessage, RoundtableSession, RoundtableStreamPage, RoundtableStreamSnapshot, RoundtableStreamState,
+    RoundtableStreamUpdate,
 };
 use opendive_core::{CameraFrame, ModelError, Stop, TextModel};
 
@@ -34,6 +35,8 @@ pub(crate) struct AgentRoundtable {
     lifecycle: Mutex<()>,
     state: Mutex<State>,
     streamed_messages: Mutex<HashMap<String, String>>,
+    speech_started_messages: Mutex<HashMap<String, String>>,
+    stream_cursors: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -97,6 +100,8 @@ impl AgentRoundtable {
             lifecycle: Mutex::default(),
             state: Mutex::new(State::default()),
             streamed_messages: Mutex::default(),
+            speech_started_messages: Mutex::default(),
+            stream_cursors: Mutex::default(),
         }
     }
 
@@ -155,6 +160,8 @@ impl AgentRoundtable {
             state.remote_model_participants.clear();
         }
         locked(&self.streamed_messages).clear();
+        locked(&self.speech_started_messages).clear();
+        locked(&self.stream_cursors).clear();
         Ok(session)
     }
 
@@ -331,6 +338,111 @@ impl AgentRoundtable {
             .filter(|session| session.id == session_id && session.expires_at_ms > now_ms() && self.heartbeat_is_fresh(session))
     }
 
+    pub fn is_local_owner(&self, session_id: &str) -> bool {
+        let state = locked(&self.state);
+        state.active_id.as_deref() == Some(session_id) && state.remote_owner.is_none()
+    }
+
+    pub fn poll_stream_updates(&self) -> Vec<RoundtableStreamSnapshot> {
+        let Some(session) = self.active_session_id().and_then(|id| self.active_session(&id)) else {
+            locked(&self.stream_cursors).clear();
+            return Vec::new();
+        };
+        let mut cursors = locked(&self.stream_cursors);
+        let cursor = cursors.get(&session.id).copied();
+        let Ok(page) = opendive_roundtable_store::RoomStore::new(&self.root).read_stream_after(&session.id, cursor) else {
+            return Vec::new();
+        };
+        cursors.insert(session.id, page.cursor);
+        let updates = page.updates;
+        drop(cursors);
+        for update in &updates {
+            if update.state == RoundtableStreamState::Complete
+                && let Some(message_id) = update.message_id.as_deref()
+            {
+                self.mark_streamed_message(message_id, &update.turn_id);
+            }
+        }
+        updates
+    }
+
+    pub fn append_model_stream_update(&self, update: &RoundtableStreamUpdate) -> Result<bool, String> {
+        let _lifecycle = locked(&self.lifecycle);
+        if !self.is_active(&update.session_id) {
+            return Err("The OpenDive Listen In room is no longer active.".to_owned());
+        }
+        Ok(opendive_roundtable_store::RoomStore::new(&self.root)
+            .append_stream_update(update, None, false)?
+            .is_some())
+    }
+
+    pub fn complete_model_stream(
+        &self,
+        session_id: &str,
+        node_name: Option<&str>,
+        model_label: &str,
+        turn_id: &str,
+        final_text: &str,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        let page = store.read_stream_after(session_id, None)?;
+        let source_node = node_name.map(str::to_owned);
+        let (sequence, replace_text) = page
+            .updates
+            .iter()
+            .find(|snapshot| snapshot.turn_id == turn_id && snapshot.source_node == source_node)
+            .map_or((1, true), |snapshot| (snapshot.sequence.saturating_add(1), false));
+        Ok(store
+            .append_stream_update(
+                &RoundtableStreamUpdate {
+                    session_id: session_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    source_node,
+                    model_label: model_label.to_owned(),
+                    sequence,
+                    delta: String::new(),
+                    replace_text,
+                    state: RoundtableStreamState::Complete,
+                    final_text: Some(final_text.to_owned()),
+                    message_id: Some(message_id.to_owned()),
+                },
+                None,
+                false,
+            )?
+            .is_some())
+    }
+
+    pub fn abort_model_stream(&self, session_id: &str, node_name: Option<&str>, model_label: &str, turn_id: &str) {
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        let source_node = node_name.map(str::to_owned);
+        let page = store.read_stream_after(session_id, None).ok();
+        let sequence = page
+            .as_ref()
+            .and_then(|page| {
+                page.updates
+                    .iter()
+                    .find(|snapshot| snapshot.turn_id == turn_id && snapshot.source_node == source_node)
+            })
+            .map_or(1, |snapshot| snapshot.sequence.saturating_add(1));
+        let _ = store.append_stream_update(
+            &RoundtableStreamUpdate {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                source_node,
+                model_label: model_label.to_owned(),
+                sequence,
+                delta: String::new(),
+                replace_text: false,
+                state: RoundtableStreamState::Aborted,
+                final_text: None,
+                message_id: None,
+            },
+            None,
+            false,
+        );
+    }
+
     pub fn local_mcp_clients(&self, session_id: &str) -> Result<Vec<opendive_roundtable_store::McpClientSummary>, String> {
         if !self.is_active(session_id) {
             return Err("The OpenDive Listen In room is no longer active.".to_owned());
@@ -484,9 +596,14 @@ impl AgentRoundtable {
         grant: &str,
         after_id: Option<&str>,
         messages: &[RoundtableMessage],
-    ) -> Result<opendive_roundtable_store::MessagePage, String> {
+        streams: &[RoundtableStreamUpdate],
+        after_stream_cursor: u64,
+    ) -> Result<(opendive_roundtable_store::MessagePage, RoundtableStreamPage), String> {
         if messages.len() > 8 {
             return Err("The remote Listen In sync frame exceeds its message limit.".to_owned());
+        }
+        if streams.len() > 24 {
+            return Err("The remote Listen In sync frame exceeds its transient stream limit.".to_owned());
         }
         let _lifecycle = locked(&self.lifecycle);
         let authenticated = {
@@ -499,10 +616,21 @@ impl AgentRoundtable {
             return Err("This enrolled node does not have an active Listen In grant.".to_owned());
         }
         let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        for update in streams {
+            if store.append_stream_update(update, Some(node_name), false)?.is_some()
+                && update.state == RoundtableStreamState::Complete
+                && let Some(message_id) = update.message_id.as_deref()
+            {
+                self.mark_streamed_message(message_id, &update.turn_id);
+            }
+        }
         for message in messages {
             store.ingest_authenticated(session_id, node_name, message)?;
         }
-        store.read_after(session_id, after_id, 8)
+        Ok((
+            store.read_after(session_id, after_id, 8)?,
+            store.read_stream_after(session_id, Some(after_stream_cursor))?,
+        ))
     }
 
     pub fn remote_page(
@@ -511,11 +639,29 @@ impl AgentRoundtable {
         owner_id: &str,
         grant: &str,
         after_id: Option<&str>,
+        limit: usize,
     ) -> Result<opendive_roundtable_store::MessagePage, String> {
+        let _lifecycle = locked(&self.lifecycle);
         if !self.is_remote_owner(session_id, owner_id, grant) {
             return Err("The remote OpenDive Listen In room is no longer active.".to_owned());
         }
-        opendive_roundtable_store::RoomStore::new(&self.root).read_after(session_id, after_id, 8)
+        opendive_roundtable_store::RoomStore::new(&self.root).read_after(session_id, after_id, limit)
+    }
+
+    pub fn remote_stream_page(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        grant: &str,
+        after_cursor: u64,
+    ) -> Result<RoundtableStreamPage, String> {
+        if !self.is_remote_owner(session_id, owner_id, grant) {
+            return Err("The remote OpenDive Listen In room is no longer active.".to_owned());
+        }
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        let mut page = store.read_stream_after(session_id, Some(after_cursor))?;
+        page.updates.retain(|stream| !stream.owner_relayed);
+        Ok(page)
     }
 
     pub fn ingest_owner_messages(
@@ -534,6 +680,33 @@ impl AgentRoundtable {
             store.ingest_owner_relay(session_id, owner_name, message)?;
         }
         Ok(())
+    }
+
+    pub fn ingest_owner_stream_updates(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        grant: &str,
+        owner_name: &str,
+        streams: &[RoundtableStreamUpdate],
+    ) -> Result<(), String> {
+        if streams.len() > 24 || !self.is_remote_owner(session_id, owner_id, grant) {
+            return Err("The remote OpenDive Listen In stream frame is invalid.".to_owned());
+        }
+        let store = opendive_roundtable_store::RoomStore::new(&self.root);
+        for update in streams {
+            if store.append_stream_update(update, Some(owner_name), true)?.is_some()
+                && update.state == RoundtableStreamState::Complete
+                && let Some(message_id) = update.message_id.as_deref()
+            {
+                self.mark_streamed_message(message_id, &update.turn_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn abort_streams_from_node(&self, session_id: &str, node_name: &str) {
+        let _ = opendive_roundtable_store::RoomStore::new(&self.root).abort_streams_from_node(session_id, node_name);
     }
 
     pub fn leave_remote(&self, session_id: &str, owner_id: &str, grant: &str) {
@@ -558,6 +731,8 @@ impl AgentRoundtable {
         state.model_participants.clear();
         state.remote_model_participants.clear();
         locked(&self.streamed_messages).clear();
+        locked(&self.speech_started_messages).clear();
+        locked(&self.stream_cursors).clear();
     }
 
     /// Adds a public message after the caller has authenticated its Fleet node identity.
@@ -585,6 +760,7 @@ impl AgentRoundtable {
             state.model_grants.clear();
             state.model_participants.clear();
             state.remote_model_participants.clear();
+            locked(&self.stream_cursors).clear();
             return Vec::new();
         };
         let now = now_ms();
@@ -598,6 +774,7 @@ impl AgentRoundtable {
             state.model_grants.clear();
             state.model_participants.clear();
             state.remote_model_participants.clear();
+            locked(&self.stream_cursors).clear();
             return Vec::new();
         }
 
@@ -769,14 +946,46 @@ impl AgentRoundtable {
         }
     }
 
-    fn mark_streamed_message(&self, message_id: &str, turn_id: &str) {
+    pub(crate) fn mark_streamed_message(&self, message_id: &str, turn_id: &str) {
         if valid_id(message_id) && valid_id(turn_id) {
-            locked(&self.streamed_messages).insert(message_id.to_owned(), turn_id.to_owned());
+            let state = locked(&self.state);
+            if state.seen.contains(message_id) {
+                return;
+            }
+            let mut messages = locked(&self.streamed_messages);
+            if !messages.contains_key(message_id) && messages.len() >= ROUNDTABLE_MAX_STREAMS {
+                if let Some(oldest) = messages.keys().next().cloned() {
+                    messages.remove(&oldest);
+                }
+            }
+            messages.insert(message_id.to_owned(), turn_id.to_owned());
+            drop(state);
+        }
+    }
+
+    pub(crate) fn mark_speech_started_message(&self, message_id: &str, turn_id: &str) {
+        if valid_id(message_id) && valid_id(turn_id) {
+            let state = locked(&self.state);
+            if state.seen.contains(message_id) {
+                return;
+            }
+            let mut messages = locked(&self.speech_started_messages);
+            if !messages.contains_key(message_id) && messages.len() >= ROUNDTABLE_MAX_STREAMS {
+                if let Some(oldest) = messages.keys().next().cloned() {
+                    messages.remove(&oldest);
+                }
+            }
+            messages.insert(message_id.to_owned(), turn_id.to_owned());
+            drop(state);
         }
     }
 
     pub fn take_streamed_message(&self, message_id: &str) -> Option<String> {
         locked(&self.streamed_messages).remove(message_id)
+    }
+
+    pub fn take_speech_started_message(&self, message_id: &str) -> Option<String> {
+        locked(&self.speech_started_messages).remove(message_id)
     }
 
     fn cleanup_orphan_sessions(&self) {
@@ -884,8 +1093,19 @@ fn run_text_participant(
                 );
                 let camera = crate::fleet::roundtable_context_frame(&session.id);
                 roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Thinking);
-                match stream_model_answer(node_name, model_label, model, SYSTEM, &prompt, camera.as_ref(), stop, signals) {
-                    Ok((answer, turn_id)) => {
+                match stream_model_answer(
+                    roundtable,
+                    session,
+                    node_name,
+                    model_label,
+                    model,
+                    SYSTEM,
+                    &prompt,
+                    camera.as_ref(),
+                    stop,
+                    signals,
+                ) {
+                    Ok((answer, turn_id, speech_started)) => {
                         if let Err(error) = post_model_answer(
                             roundtable,
                             &store,
@@ -893,8 +1113,10 @@ fn run_text_participant(
                             node_name,
                             model_label,
                             &answer,
-                            signals.is_some().then_some(turn_id.as_str()),
+                            &turn_id,
+                            speech_started,
                         ) {
+                            roundtable.abort_model_stream(&session.id, node_name, model_label, &turn_id);
                             abort_model_stream(signals, &turn_id);
                             return Err(error);
                         }
@@ -927,8 +1149,19 @@ fn run_text_participant(
         );
         let camera = crate::fleet::roundtable_context_frame(&session.id);
         roundtable.set_model_participant_status(&session.id, node_name, model_label, ModelParticipantStatus::Thinking);
-        match stream_model_answer(node_name, model_label, model, SYSTEM, &prompt, camera.as_ref(), stop, signals) {
-            Ok((answer, turn_id)) => {
+        match stream_model_answer(
+            roundtable,
+            session,
+            node_name,
+            model_label,
+            model,
+            SYSTEM,
+            &prompt,
+            camera.as_ref(),
+            stop,
+            signals,
+        ) {
+            Ok((answer, turn_id, speech_started)) => {
                 if let Err(error) = post_model_answer(
                     roundtable,
                     &store,
@@ -936,8 +1169,10 @@ fn run_text_participant(
                     node_name,
                     model_label,
                     &answer,
-                    signals.is_some().then_some(turn_id.as_str()),
+                    &turn_id,
+                    speech_started,
                 ) {
+                    roundtable.abort_model_stream(&session.id, node_name, model_label, &turn_id);
                     abort_model_stream(signals, &turn_id);
                     return Err(error);
                 }
@@ -952,30 +1187,56 @@ fn run_text_participant(
 }
 
 struct LiveModelReply<'a> {
+    roundtable: &'a AgentRoundtable,
+    session_id: &'a str,
+    node_name: Option<&'a str>,
+    model_label: &'a str,
     turn_id: String,
     identity: String,
     signals: Option<&'a Signals>,
     text: String,
+    pending_delta: String,
+    resync_needed: bool,
     speech_buffer: String,
+    speech_started: bool,
     sequence: u32,
+    stream_sequence: u32,
     last_update: Option<std::time::Instant>,
     started_at: std::time::Instant,
     logged_first_delta: bool,
 }
 
 impl<'a> LiveModelReply<'a> {
-    fn new(turn_id: String, identity: String, signals: Option<&'a Signals>) -> Self {
-        Self {
+    fn new(
+        roundtable: &'a AgentRoundtable,
+        session_id: &'a str,
+        node_name: Option<&'a str>,
+        model_label: &'a str,
+        turn_id: String,
+        identity: String,
+        signals: Option<&'a Signals>,
+    ) -> Self {
+        let mut live = Self {
+            roundtable,
+            session_id,
+            node_name,
+            model_label,
             turn_id,
             identity,
             signals,
             text: String::new(),
+            pending_delta: String::new(),
+            resync_needed: false,
             speech_buffer: String::new(),
+            speech_started: false,
             sequence: 0,
+            stream_sequence: 0,
             last_update: None,
             started_at: std::time::Instant::now(),
             logged_first_delta: false,
-        }
+        };
+        live.publish(String::new(), RoundtableStreamState::Open, None, None);
+        live
     }
 
     fn push(&mut self, delta: &str) {
@@ -992,6 +1253,7 @@ impl<'a> LiveModelReply<'a> {
             ));
         }
         self.text.push_str(&accepted);
+        self.pending_delta.push_str(&accepted);
         self.speech_buffer.push_str(&accepted);
         let punctuated = accepted.chars().any(|character| matches!(character, '.' | '?' | '!' | '\n'));
         if self
@@ -1009,12 +1271,21 @@ impl<'a> LiveModelReply<'a> {
         let answer: String = answer.chars().take(ROUNDTABLE_MAX_TEXT_CHARS).collect();
         if self.text.is_empty() {
             self.text = answer.clone();
+            self.pending_delta = answer.clone();
             self.speech_buffer = answer;
         } else if answer.starts_with(&self.text) {
-            self.speech_buffer.push_str(&answer[self.text.len()..]);
+            let suffix = &answer[self.text.len()..];
+            self.pending_delta.push_str(suffix);
+            self.speech_buffer.push_str(suffix);
             self.text = answer;
         } else if self.text != answer {
             self.text = answer;
+            self.pending_delta.clear();
+            self.resync_needed = true;
+            self.speech_buffer.clear();
+            if !self.speech_started {
+                self.speech_buffer.push_str(&self.text);
+            }
         }
         self.emit_delta();
         while let Some(chunk) = take_speech_chunk(&mut self.speech_buffer, true) {
@@ -1023,20 +1294,26 @@ impl<'a> LiveModelReply<'a> {
     }
 
     fn emit_delta(&mut self) {
-        if self.text.trim().is_empty() {
-            return;
+        if !self.text.trim().is_empty() {
+            self.last_update = Some(std::time::Instant::now());
+            if let Some(signals) = self.signals {
+                signals.tell(Progress::AgentMessageDelta {
+                    turn_id: self.turn_id.clone(),
+                    identity: self.identity.clone(),
+                    text: self.text.clone(),
+                });
+            }
         }
-        self.last_update = Some(std::time::Instant::now());
-        if let Some(signals) = self.signals {
-            signals.tell(Progress::AgentMessageDelta {
-                turn_id: self.turn_id.clone(),
-                identity: self.identity.clone(),
-                text: self.text.clone(),
-            });
+        if !self.pending_delta.is_empty() || self.resync_needed {
+            let pending_delta = std::mem::take(&mut self.pending_delta);
+            self.publish(pending_delta, RoundtableStreamState::Open, None, None);
         }
     }
 
     fn emit_speech(&mut self, text: &str) {
+        if !self.roundtable.is_local_owner(self.session_id) {
+            return;
+        }
         if let Some(signals) = self.signals {
             signals.tell(Progress::AgentMessageSpeech {
                 turn_id: self.turn_id.clone(),
@@ -1044,17 +1321,47 @@ impl<'a> LiveModelReply<'a> {
                 identity: self.identity.clone(),
                 text: text.to_owned(),
             });
+            self.speech_started = true;
             self.sequence = self.sequence.wrapping_add(1);
         }
     }
 
     fn abort(&mut self) {
         self.emit_delta();
+        self.publish(String::new(), RoundtableStreamState::Aborted, None, None);
         abort_model_stream(self.signals, &self.turn_id);
+    }
+
+    fn publish(&mut self, delta: String, state: RoundtableStreamState, final_text: Option<String>, message_id: Option<String>) {
+        let sequence = self.stream_sequence;
+        self.stream_sequence = self.stream_sequence.saturating_add(1);
+        let replace_text = self.resync_needed;
+        let update = RoundtableStreamUpdate {
+            session_id: self.session_id.to_owned(),
+            turn_id: self.turn_id.clone(),
+            source_node: self.node_name.map(str::to_owned),
+            model_label: self.model_label.to_owned(),
+            sequence,
+            delta: if replace_text { self.text.clone() } else { delta },
+            replace_text,
+            state,
+            final_text,
+            message_id,
+        };
+        match self.roundtable.append_model_stream_update(&update) {
+            Ok(true) => self.resync_needed = false,
+            Ok(false) => self.resync_needed = true,
+            Err(error) => {
+                self.resync_needed = true;
+                crate::log::write(&format!("Listen In transient model stream update failed: {error}"));
+            }
+        }
     }
 }
 
 fn stream_model_answer(
+    roundtable: &AgentRoundtable,
+    session: &RoundtableSession,
     node_name: Option<&str>,
     model_label: &str,
     model: &mut dyn TextModel,
@@ -1063,13 +1370,13 @@ fn stream_model_answer(
     camera: Option<&CameraFrame>,
     stop: &Stop,
     signals: Option<&Signals>,
-) -> Result<(String, String), ModelError> {
+) -> Result<(String, String, bool), ModelError> {
     let turn_id = unique_id();
     let identity = format!(
         "{}OpenDive model / {model_label}",
         node_name.map(|node| format!("{node} · ")).unwrap_or_default()
     );
-    let mut live = LiveModelReply::new(turn_id.clone(), identity, signals);
+    let mut live = LiveModelReply::new(roundtable, &session.id, node_name, model_label, turn_id.clone(), identity, signals);
     match model.answer_text_stream_with_camera(system, prompt, camera, stop, &mut |delta| {
         if !stop.asked() {
             live.push(delta);
@@ -1081,7 +1388,7 @@ fn stream_model_answer(
                 return Err(ModelError::Stopped);
             }
             live.finish(&answer);
-            Ok((answer, turn_id))
+            Ok((answer, turn_id, live.speech_started))
         }
         Err(error) => {
             live.abort();
@@ -1098,7 +1405,7 @@ fn abort_model_stream(signals: Option<&Signals>, turn_id: &str) {
     }
 }
 
-fn take_speech_chunk(buffer: &mut String, finish: bool) -> Option<String> {
+pub(crate) fn take_speech_chunk(buffer: &mut String, finish: bool) -> Option<String> {
     if buffer.trim().is_empty() {
         buffer.clear();
         return None;
@@ -1148,18 +1455,30 @@ fn post_model_answer(
     node_name: Option<&str>,
     model_label: &str,
     answer: &str,
-    stream_turn: Option<&str>,
+    turn_id: &str,
+    speech_started: bool,
 ) -> Result<(), String> {
-    let text = answer.trim();
-    let text: String = text.chars().take(ROUNDTABLE_MAX_TEXT_CHARS).collect();
+    let normalized = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = normalized.chars().take(ROUNDTABLE_MAX_TEXT_CHARS).collect();
     if text.trim().is_empty() {
         return Err("The configured model returned an empty public contribution.".to_owned());
     }
-    // Keep the feed from observing this local write before its no-duplicate speech marker exists.
+    // Keep the feed from observing this local write until its accepted stream completion is linked.
     let _lifecycle = locked(&roundtable.lifecycle);
     let message = store.post(&session.id, "OpenDive model", node_name, Some(model_label), &text)?;
-    if let Some(turn_id) = stream_turn {
-        roundtable.mark_streamed_message(&message.id, turn_id);
+    match roundtable.complete_model_stream(&session.id, node_name, model_label, turn_id, &message.text, &message.id) {
+        Ok(true) => roundtable.mark_streamed_message(&message.id, turn_id),
+        Ok(false) => {
+            if speech_started {
+                roundtable.mark_speech_started_message(&message.id, turn_id);
+            }
+        }
+        Err(error) => {
+            crate::log::write(&format!("Listen In stream completion was not stored: {error}"));
+            if speech_started {
+                roundtable.mark_speech_started_message(&message.id, turn_id);
+            }
+        }
     }
     Ok(())
 }
@@ -1507,13 +1826,22 @@ mod tests {
             created_at_ms: now_ms(),
         };
         assert!(
-            room.sync_from_node(&session.id, "different-node-123456", "air", &grant, None, &[])
+            room.sync_from_node(&session.id, "different-node-123456", "air", &grant, None, &[], &[], 0)
                 .is_err()
         );
         let page = room
-            .sync_from_node(&session.id, node_id, "rjs-air", &grant, None, std::slice::from_ref(&message))
+            .sync_from_node(
+                &session.id,
+                node_id,
+                "rjs-air",
+                &grant,
+                None,
+                std::slice::from_ref(&message),
+                &[],
+                0,
+            )
             .unwrap();
-        assert_eq!(page.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+        assert_eq!(page.0.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
 
         room.stop();
         assert!(!room.claim_model_grant(&session.id, node_id, &model_grant));
@@ -1564,23 +1892,124 @@ mod tests {
             .post(&session.id, "Muse Code", None, Some("Reviewer"), "Node message reaches the owner.")
             .unwrap();
         let owner_page = owner
-            .sync_from_node(&session.id, node_id, "rjs-air", &grant, None, std::slice::from_ref(&node_message))
+            .sync_from_node(
+                &session.id,
+                node_id,
+                "rjs-air",
+                &grant,
+                None,
+                std::slice::from_ref(&node_message),
+                &[],
+                0,
+            )
             .unwrap();
-        assert_eq!(owner_page.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
+        assert_eq!(owner_page.0.messages[0].identity(), "rjs-air · Muse Code / Reviewer");
 
         let owner_message = opendive_roundtable_store::RoomStore::new(&owner_local.join("roundtable"))
             .post(&session.id, "Codex", None, None, "The owner reply reaches the node.")
             .unwrap();
         let reply = owner
-            .sync_from_node(&session.id, node_id, "rjs-air", &grant, Some(&node_message.id), &[])
+            .sync_from_node(
+                &session.id,
+                node_id,
+                "rjs-air",
+                &grant,
+                Some(&node_message.id),
+                &[],
+                &[],
+                owner_page.1.cursor,
+            )
             .unwrap();
-        assert_eq!(reply.messages, vec![owner_message.clone()]);
-        node.ingest_owner_messages(&session.id, "tailscale-owner-abcdefghij", &grant, "teespc", &reply.messages)
+        assert_eq!(reply.0.messages, vec![owner_message.clone()]);
+        node.ingest_owner_messages(&session.id, "tailscale-owner-abcdefghij", &grant, "teespc", &reply.0.messages)
             .unwrap();
         let mirrored = node.poll();
         assert_eq!(
             mirrored.iter().find(|message| message.id == owner_message.id).unwrap().identity(),
             "teespc · Codex"
+        );
+
+        owner.stop();
+        node.leave_remote(&session.id, "tailscale-owner-abcdefghij", &grant);
+        let _ = fs::remove_dir_all(owner_local);
+        let _ = fs::remove_dir_all(node_local);
+    }
+
+    #[test]
+    fn stream_sync_authenticates_peer_source_and_marks_owner_relays() {
+        let owner_local = temp_root();
+        let node_local = temp_root();
+        let owner = AgentRoundtable::new(&owner_local);
+        let node = AgentRoundtable::new(&node_local);
+        let session = owner.start("Stream source attribution", ROUNDTABLE_DEFAULT_AGENT_TURNS).unwrap();
+        let node_id = "tailscale-node-abcdefghij";
+        let grant = owner.grant_to_node(&session.id, node_id).unwrap();
+        node.join_remote(&session, "tailscale-owner-abcdefghij", &grant).unwrap();
+
+        let peer_stream = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: "00000000000000000000000000000011".to_owned(),
+            source_node: None,
+            model_label: "Remote Qwen".to_owned(),
+            sequence: 0,
+            delta: "Peer draft".to_owned(),
+            replace_text: false,
+            state: RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        let (_, owner_stream_page) = owner
+            .sync_from_node(
+                &session.id,
+                node_id,
+                "rjs-air",
+                &grant,
+                None,
+                &[],
+                std::slice::from_ref(&peer_stream),
+                0,
+            )
+            .unwrap();
+        assert_eq!(owner_stream_page.updates[0].source_node.as_deref(), Some("rjs-air"));
+        assert!(!owner_stream_page.updates[0].owner_relayed);
+
+        let owner_stream = RoundtableStreamUpdate {
+            session_id: session.id.clone(),
+            turn_id: "00000000000000000000000000000012".to_owned(),
+            source_node: None,
+            model_label: "Owner Qwen".to_owned(),
+            sequence: 0,
+            delta: "Owner draft".to_owned(),
+            replace_text: false,
+            state: RoundtableStreamState::Open,
+            final_text: None,
+            message_id: None,
+        };
+        owner.append_model_stream_update(&owner_stream).unwrap();
+        node.ingest_owner_stream_updates(
+            &session.id,
+            "tailscale-owner-abcdefghij",
+            &grant,
+            "teespc",
+            std::slice::from_ref(&owner_stream),
+        )
+        .unwrap();
+        let node_page = opendive_roundtable_store::RoomStore::new(node_local.join("roundtable"))
+            .read_stream_after(&session.id, None)
+            .unwrap();
+        let mirrored_owner = node_page
+            .updates
+            .iter()
+            .find(|stream| stream.turn_id == owner_stream.turn_id)
+            .unwrap();
+        assert_eq!(mirrored_owner.source_node.as_deref(), Some("teespc"));
+        assert!(mirrored_owner.owner_relayed);
+        assert_eq!(
+            node.remote_stream_page(&session.id, "tailscale-owner-abcdefghij", &grant, 0)
+                .unwrap()
+                .updates
+                .len(),
+            0
         );
 
         owner.stop();
