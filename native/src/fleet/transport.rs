@@ -74,7 +74,7 @@ impl Fleet {
         anyhow::ensure!(actual.id == local.id && actual.addresses.contains(&local.address));
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(fs::read(folder.join("ca.der"))?))?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert = vec![CertificateDer::from(local.certificate.clone())];
         let key_path = folder.join("identity.pk8");
         #[cfg(unix)]
