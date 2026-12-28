@@ -850,7 +850,7 @@ fn says_why_the_account_page_could_not_be_opened() {
 
 #[test]
 fn minimizes_and_closes_its_window() {
-    let window = open();
+    let mut window = open();
 
     window.panel.minimize();
     window.panel.close();
