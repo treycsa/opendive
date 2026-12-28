@@ -37,7 +37,7 @@ opendive-roundtable-store.workspace = true
 opendive-whisper.workspace = true
 opendive-window.workspace = true
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true
