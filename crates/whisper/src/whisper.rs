@@ -51,6 +51,8 @@ const LIKELY_NOTHING: f32 = 0.4;
 
 pub struct Whisper {
     model: model::Whisper,
+    device: Device,
+    backend: &'static str,
     config: Config,
     filters: Vec<f32>,
     pieces: Vec<Vec<u8>>,
@@ -83,7 +85,8 @@ impl Whisper {
         if config.vocab_size != VOCABULARY || pieces.len() < END as usize {
             return Err(WhisperError::File("it is for another kind of model".to_owned()));
         }
-        let weights = VarBuilder::from_tensors(weights, DType::F32, &Device::Cpu);
+        let (device, backend) = inference_device();
+        let weights = VarBuilder::from_tensors(weights, DType::F32, &device);
         let model = model::Whisper::load(&weights, config.clone()).map_err(|error| WhisperError::File(error.to_string()))?;
         let languages = selected.map_or_else(|| language::spoken(locales), |number| vec![number]);
         let mut opening = Vec::new();
@@ -95,12 +98,19 @@ impl Whisper {
         opening.push(START);
         Ok(Self {
             model,
+            device,
+            backend,
             config,
             filters,
             pieces,
             languages,
             opening,
         })
+    }
+
+    /// The accelerator selected for local speech recognition, or CPU after a safe fallback.
+    pub fn backend(&self) -> &'static str {
+        self.backend
     }
 
     pub fn supports_language(language: &str) -> bool {
@@ -184,17 +194,35 @@ impl Whisper {
     fn look(&mut self, samples: &[f32], seconds: usize) -> candle_core::Result<Tensor> {
         let looks = audio::pcm_to_mel(&self.config, samples, &self.filters);
         let shape = (1, self.config.num_mel_bins, looks.len() / self.config.num_mel_bins);
-        let looks = Tensor::from_vec(looks, shape, &Device::Cpu)?.narrow(2, 0, seconds * LOOKS)?;
+        let looks = Tensor::from_vec(looks, shape, &self.device)?.narrow(2, 0, seconds * LOOKS)?;
         self.model.encoder.forward(&looks, true)
     }
 
     /// How likely each piece and mark is to come after those `written`.
     fn after(&mut self, written: &[u32], seen: &Tensor, new_sound: bool) -> candle_core::Result<Tensor> {
-        let written = Tensor::new(written, &Device::Cpu)?.unsqueeze(0)?;
+        let written = Tensor::new(written, &self.device)?.unsqueeze(0)?;
         let thought = self.model.decoder.forward(&written, seen, new_sound)?;
         let last = thought.dim(1)? - 1;
         self.model.decoder.final_linear(&thought.i((.., last..))?)?.i((0, 0))
     }
+}
+
+fn inference_device() -> (Device, &'static str) {
+    #[cfg(target_os = "windows")]
+    if let Ok(device) = Device::cuda_if_available(0)
+        && !device.is_cpu()
+    {
+        return (device, "CUDA");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(device) = Device::metal_if_available(0)
+        && !device.is_cpu()
+    {
+        return (device, "Metal");
+    }
+
+    (Device::Cpu, "CPU")
 }
 
 /// The numbers of the pieces that spell `text`, taking the longest that fits each time.
