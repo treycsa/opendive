@@ -107,15 +107,15 @@ its user requested; the room does not launch an unattended self-improvement loop
 
 - `roundtable.status` separates identities observed after a post from MCP stdio connections with a
   fresh heartbeat on the local node and same-version enrolled nodes that support the roster
-  capability. The desktop panel shows roster changes and speaks newly connected clients, while
-  labeling client names as self-reported presence; it also lists identities that have posted. A
-  connected MCP process does not prove its host model is active or responding. Fleet node names on
-  remote connections and posted messages are authenticated. MCP client names are self-reported, and
+  capability. The desktop panel separately lists MCP clients, identities that have posted, and
+  configured OpenDive model participants from nodes that support model status. Model status is
+  starting, thinking, replied, or unavailable; `replied` means that model has posted public text into
+  the room. MCP connection status remains presence only and does not prove its host model is active
+  or responding. Fleet node names on remote connections and posted messages are authenticated. MCP client names are self-reported, and
   optional subagent speaker labels are caller-claimed.
 - Add participant selection. Voice choices can be assigned to exact participant identities on the
   local computer for the current OpenDive app session. The global 1×, 1.5×, or 2× speech speed
-  applies to all spoken output. The panel roster currently reports connected MCP clients and
-  identities that have posted; it does not show a separate model-running status.
+  applies to all spoken output.
 - The room remains user-started and finite. All-agent mode invites only the saved OpenDive model on
   an enrolled same-version node. Connected MCP clients still need to be active and receive the
   request; OpenDive does not wake an idle external agent host or run an unattended self-improvement

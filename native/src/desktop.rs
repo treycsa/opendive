@@ -239,6 +239,7 @@ pub enum Progress {
         active: bool,
         connected: Vec<String>,
         observed: Vec<String>,
+        models: Vec<String>,
     },
     /// What push-to-talk wrote down, left in the command box for review.
     PushToTalkHeard(String),
